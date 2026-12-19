@@ -108,6 +108,15 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
             (200, json!({ "outputs": state.outputs.to_json() }))
         }
         ("GET", ["api", "snmp"]) => (200, snmp_json(state)),
+        ("POST", ["api", "command"]) => {
+            if body.trim().is_empty() {
+                return (400, json!({ "error": "request body is empty" }));
+            }
+            match crate::protocol::handle_command(state, body).into_iter().next() {
+                Some(reply) => (200, reply),
+                None => (200, json!({ "replies": [] })),
+            }
+        }
         _ => {
             if known_path(parts.as_slice()) {
                 (405, json!({ "error": "method not allowed" }))
@@ -127,6 +136,7 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "workers"]
             | ["api", "outputs", "config"]
             | ["api", "snmp"]
+            | ["api", "command"]
     ) || matches!(
         parts,
         ["api", "channels", id, action]
