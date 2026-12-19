@@ -1971,7 +1971,36 @@ enum RequestError {
 /// switched back to blocking mode before handling.
 pub fn serve(state: &mut AppState, listener: TcpListener) -> io::Result<()> {
     listener.set_nonblocking(true)?;
+    let mut etcd_last_rev: Option<i64> = None;
+    if let Some(client) = etcd_client() {
+        if let Ok(kvs) = client.range(ETCD_STATE_KEY, "") {
+            if let Some(kv) = kvs.first() {
+                etcd_last_rev = Some(kv.mod_revision);
+            }
+        }
+    }
+    let mut poll_tick: u32 = 0;
     loop {
+        if etcd_last_rev.is_some() && poll_tick % 5 == 0 {
+            if let Some(client) = etcd_client() {
+                if let Ok(kvs) = client.range(ETCD_STATE_KEY, "") {
+                    if let Some(kv) = kvs.first() {
+                        let rev = kv.mod_revision;
+                        if etcd_last_rev != Some(rev) {
+                            if let Ok(value) = serde_json::from_slice::<Value>(&kv.value) {
+                                if let Ok(mut loaded) = AppState::from_persist_json(&value) {
+                                    loaded.state_path = state.state_path.clone();
+                                    *state = loaded;
+                                    eprintln!("ocstream: state reloaded from etcd revision {rev}");
+                                }
+                            }
+                            etcd_last_rev = Some(rev);
+                        }
+                    }
+                }
+            }
+        }
+        poll_tick = poll_tick.wrapping_add(1);
         let started = state.tick_schedules(now_epoch_ms());
         if !started.is_empty() {
             if let Err(err) = state.save() {
