@@ -111,7 +111,7 @@ impl MediaPipelineConfig {
     /// Encode policy with h264 as the default codec when unspecified.
     pub fn encode_options(&self) -> crate::hwaccel::EncodeOptions {
         let mut opts = self.encode.clone().unwrap_or_default();
-        if opts.codec.is_none() {
+        if opts.codec.is_none() && opts.encoder.is_none() {
             opts.codec = Some("h264".into());
         }
         opts
@@ -188,6 +188,9 @@ impl MediaPipelineConfig {
             "-c:v".into(),
             encoder.to_string(),
         ];
+        if let Ok(extra) = opts.encoder_args(encoder) {
+            out.extend(extra);
+        }
         if !hardware && (encoder == "libx264" || encoder == "libx265") {
             out.extend(["-preset".into(), "ultrafast".into(), "-pix_fmt".into(), "yuv420p".into()]);
         }
@@ -253,6 +256,7 @@ struct PipelineProc {
     encoder: String,
     hardware: bool,
     vendor: String,
+    _permit: crate::hwaccel::JobPermit,
 }
 
 impl PipelineProc {
@@ -359,8 +363,9 @@ impl MediaPipelines {
             .map_err(|err| format!("create {}: {err}", config.output_dir.display()))?;
         let program = ffmpeg_bin();
         let encode_opts = config.encode_options();
-        let codec = encode_opts.codec.clone().unwrap_or_else(|| "h264".into());
+        let codec = crate::hwaccel::requested_codec(&encode_opts).unwrap_or_else(|| "h264".into());
         let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, &encode_opts)?;
+        let permit = crate::hwaccel::acquire_job(&encoder, encode_opts.threads, None)?;
         let spawn_once = |encoder: &str, hardware: bool| -> Result<Child, String> {
             let mut command = Command::new(&program);
             command
@@ -416,6 +421,7 @@ impl MediaPipelines {
             encoder,
             hardware,
             vendor,
+            _permit: permit,
         };
         let mut map = self.lock();
         if let Some(mut old) = map.insert(config.channel_id, proc) {
@@ -741,6 +747,8 @@ mod tests {
         let opts = crate::hwaccel::EncodeOptions {
             codec: Some("h264".into()),
             prefer: "amd".into(),
+            encoder: None,
+            device: None,
             force_gpu: true,
             threads: 2,
             filter_threads: 1,

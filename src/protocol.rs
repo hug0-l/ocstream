@@ -91,7 +91,7 @@ fn parse_data_encode(data: &Value) -> Result<Option<crate::hwaccel::EncodeOption
     }
     let Some(obj) = data.as_object() else { return Ok(None) };
     let mut policy = serde_json::Map::new();
-    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority"] {
+    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority", "encoder", "device", "gpu"] {
         if let Some(v) = obj.get(key) {
             policy.insert(key.to_string(), v.clone());
         }

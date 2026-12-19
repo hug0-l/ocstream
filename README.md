@@ -689,11 +689,19 @@ WebSocket from the browser.
   optional `OCSTREAM_PUSH_QUEUE_PREFIX`, `OCSTREAM_PUSH_QUEUE_INTERVAL_MS`) also runs the queue
   from the `serve` loop.
 - **Hardware acceleration**: `GET /api/hwaccel` / `GET /api/hwaccel/probe` report the selected
-  encoder and probe results (Intel QSV, AMD AMF, NVIDIA NVENC, Microsoft MF, VAAPI). Channel
-  create/update accepts an optional `encode` object (or top-level `codec`, `prefer`, `force_gpu`,
-  `threads`, `filter_threads`, `bitrate`, `low_priority`; `prefer` = `auto`/`nvidia`/`amd`/`intel`/
-  `microsoft`/`vaapi`/`cpu`). The channel HLS segmenter resolves the encoder with an active probe,
-  fails HTTP 400 on `force_gpu` without usable hardware, and falls back to CPU when a hardware
-  encoder exits during startup; the pipeline snapshot reports `encoder`, `hardware` and `vendor`.
-  Workers pass `-threads`/`-filter_threads` (env `OC_ENCODE_THREADS`/`OC_FILTER_THREADS`) and run
-  at Windows below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`.
+  encoder, probe results (Intel QSV, AMD AMF, NVIDIA NVENC, Microsoft MF, VAAPI), per-codec
+  `choices` (CPU + usable hardware encoders) and a live `capacity` snapshot. Channel create/update
+  accepts an optional `encode` object (or top-level `codec`, `prefer`, `encoder`, `device`/`gpu`,
+  `force_gpu`, `threads`, `filter_threads`, `bitrate`, `low_priority`; `prefer` = string or array/
+  comma-separated vendor order `auto`/`nvidia`/`amd`/`intel`/`microsoft`/`vaapi`/`cpu`, explicit
+  `encoder` and NVENC `device` index supported). The channel HLS segmenter resolves the encoder
+  with an active probe, fails on `force_gpu` without usable hardware, holds a capacity permit for
+  the life of the child, and falls back to CPU when a hardware encoder exits during startup; the
+  pipeline snapshot reports `encoder`, `hardware` and `vendor`. Admission limits: CPU load 70%,
+  GPU load 85% when measurable, free memory reserve 512 MB, total jobs `clamp(cpus/4, 1, 4)`,
+  hardware sessions per encoder 2, CPU thread budget; over-capacity starts return HTTP 429 with a
+  `capacity:` error after the queue timeout (`OC_HWACCEL_MAX_JOBS`,
+  `OC_HWACCEL_MAX_ENCODER_JOBS`, `OC_HWACCEL_MAX_CPU_PERCENT`, `OC_HWACCEL_MAX_GPU_PERCENT`,
+  `OC_HWACCEL_MIN_FREE_MEMORY_MB`, `OC_HWACCEL_QUEUE_WAIT_MS`). Workers pass
+  `-threads`/`-filter_threads` (env `OC_ENCODE_THREADS`/`OC_FILTER_THREADS`) and run at Windows
+  below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`.

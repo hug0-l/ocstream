@@ -1264,7 +1264,7 @@ fn parse_channel_encode(obj: &Map<String, Value>) -> Result<Option<crate::hwacce
     }
     // Also accept encode-policy keys at the top level of the channel body.
     let mut policy = Map::new();
-    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority"] {
+    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority", "encoder", "device", "gpu"] {
         if let Some(v) = obj.get(key) {
             policy.insert(key.to_string(), v.clone());
         }
@@ -2744,10 +2744,13 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
         Err(err @ ChannelError::IllegalTransition { .. }) => {
             (409, json!({ "error": err.to_string() }))
         }
-        Err(ChannelError::WorkerSpawn(message)) => (
-            500,
-            json!({ "error": format!("worker spawn failed: {message}") }),
-        ),
+        Err(ChannelError::WorkerSpawn(message)) => {
+            let status = if message.contains("capacity:") { 429 } else { 500 };
+            (
+                status,
+                json!({ "error": format!("worker spawn failed: {message}") }),
+            )
+        }
     }
 }
 
