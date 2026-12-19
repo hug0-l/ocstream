@@ -64,7 +64,22 @@ publisher; no capture-card/NDI/ST2110 ingest pipeline yet):
       `srt`, `rist`, `mpegts` (TCP/UDP), `udp`, `rtp` (`rtp_mpegts`) and `tcp`; jobs honor the
       hwaccel encoder/capacity policy with CPU fallback for hardware init failures, expose
       PID/status/exit code/args/bounded stderr, enforce a concurrency bound, history cap and hard
-      per-job timeout watchdog, and kill/reap children on stop, cancel, timeout or drop
+      per-job timeout watchdog, and kill/reap children on stop, cancel, timeout or drop; `rtmps`
+      accepts an optional `tls_ca_file` PEM bundle passed to ffmpeg as `-ca_file`
+- [x] Outbound event webhooks (`webhooks.rs`, M2 P1): persisted subscriptions
+      (`GET/POST /api/webhooks`, `GET/PUT/DELETE /api/webhooks/{id}`,
+      `POST /api/webhooks/{id}/test`, `GET /api/webhooks/{deliveries|{id}/deliveries}`,
+      `GET /api/webhooks/events`) with validated `http://`/`https://` URLs, per-webhook signing
+      secret (write-only: never returned by list/get/create/update/delete responses), event filter
+      (`*` or the nine known event types), enabled flag, created/updated timestamps and delivery
+      statistics; JSON envelope `{"id","type","timestamp","timestamp_ms","data"}` signed with
+      `X-OCStream-Signature: sha256=<HMAC-SHA256(secret, body)>`, explicit 5 s connect/read/write
+      timeouts, bounded request/response/log/queue sizes, `rustls` HTTPS verification using the
+      same trust logic as S3 push (platform roots + optional `OCSTREAM_TLS_CA_FILE`), background
+      bounded single-worker queue (no mutex held across network I/O) and at most 3 attempts with
+      bounded 200/500 ms backoff for transport errors, `5xx` and `429` (other `4xx`/`3xx` are
+      final after one attempt); events fire on package materialization completed/failed, live
+      publish started/completed/failed/stopped, channel created/started/stopped
 - [x] SNMP agent configuration validation and a configurable clean-room placeholder OID map
       (`snmp.rs`)
 - [x] Std-only HTTP/1.1 JSON server, Content-Length body parsing and the control API
@@ -98,13 +113,16 @@ publisher; no capture-card/NDI/ST2110 ingest pipeline yet):
       SegmentTemplate/Timeline, SegmentList, SegmentBase, multi-Period timelines, `ContentProtection`
       DRM detection, XLink references and EventStream/Event events) and rendition switching for HLS
       variants, alternate audio/subtitles and DASH Representations, editable Packages/outputs
-      configuration, seven-tab editable Settings with an English / Traditional Chinese (`zh-Hant`)
+      configuration, eight-tab editable Settings (including the Webhooks tab with subscription
+      form, test delivery, stats and bounded delivery history) with an English / Traditional Chinese (`zh-Hant`)
       language selector (`localStorage`) including dynamic toasts/statuses/tooltips, real
       configuration import/export, real asset upload and real `POST /api/command` Protocol Console
 - [x] Restart persistence: full `AppState` (channels incl. state/workers, sources, programs,
       packages incl. variants, encoders incl. streams, schedules incl. recurrence fields + `fired`
-      + `next_schedule_id`, settings, outputs incl. `region`, SNMP, OIDs, `users` and `auth`; not
-      asset bytes, materialized package files, transient push state or runtime login sessions)
+      + `next_schedule_id`, settings, outputs incl. `region`, SNMP, OIDs, `users`, `auth` and
+      `webhooks` subscriptions incl. signing secrets and delivery stats; not asset bytes,
+      materialized package files, transient push state, runtime login sessions, live publish jobs
+      or the webhook delivery log/queue)
       serialized to `./data/ocstream-state.json`
       (override: `OCSTREAM_STATE_PATH`), loaded on startup via `AppState::load_or_new`, saved
       atomically after every successful mutating HTTP route and protocol command with in-memory
@@ -131,17 +149,21 @@ Not in this slice: media capture/encode/preview orchestration beyond the documen
 pipeline helpers, gRPC, a Windows service/MSI installer, inbound TLS/HTTPS listeners (the HTTP API
 and WebSocket listener still speak plain HTTP/WS on loopback; outbound `https://` S3 push has real
 verified TLS, inbound TLS listeners remain a gap), SNMP packet processing beyond the documented
-agent, and loading a generated `gen-config` document into `serve`. Outbound live publishing was
-verified locally with loopback peers for RTMP, SRT, UDP, TCP and RTP; `rtmps` and `rist` publish
-commands are validated/built and covered by argument tests in this build, but no local TLS-RTMP or
-RIST listener peer is exercised by the automated tests, and `rtmps` server-certificate trust comes
-from the installed ffmpeg build's protocol stack (there is no separate OCSTREAM TLS option for
-`rtmps` publishing). `serve` and `serve-ws` load the JSON state file and bind loopback only;
+agent, and loading a generated `gen-config` document into `serve`. Outbound live publishing is
+verified locally with loopback peers for RTMP, SRT, RIST, UDP, TCP and RTP, and for RTMPS through a
+local `rustls` TLS 1.3 terminator in front of an ffmpeg RTMP receiver (the installed ffmpeg's
+`rtmps` protocol refuses listen mode with `rtmp_listen not available for rtmps`); the RTMPS test
+trusts an ephemeral test CA through `tls_ca_file` and keeps certificate/hostname verification on.
+Without `tls_ca_file`, `rtmps` server-certificate trust comes from the installed ffmpeg build's
+protocol stack (there is no global OCSTREAM TLS option for `rtmps` publishing; no switch disables
+verification). `serve` and `serve-ws` load the JSON state file and bind loopback only;
 uploaded assets are decoded and written to `data/assets/` on disk as separate files (their bytes
 are not stored in the state JSON) and materialized package files live under `data/packages/<id>/`
 (also not stored in the state JSON). The standalone WebSocket command listener is started
-separately with `serve-ws <port>`. Runtime login sessions, the push queue, live publish jobs and
-`last_push` are held in memory only and are not persisted, so restarting the server clears them.
+separately with `serve-ws <port>`. Runtime login sessions, the push queue, live publish jobs,
+the webhook delivery log and pending webhook queue, and `last_push` are held in memory only and
+are not persisted, so restarting the server clears them (webhook subscriptions and their
+persisted delivery statistics survive restarts).
 
 ## Build and run
 
@@ -258,10 +280,18 @@ and return HTML, JavaScript and CSS instead.
 | PUT/POST | `/api/outputs/config` | outputs object (or `{"outputs":{...}}`); `region` optional, defaults to `us-east-1`, and a region-less update keeps the current region | 200 | `{"ok":true,"outputs":{...}}` |
 | POST | `/api/outputs/push` | `{"file_name":"index.m3u8","content_base64":"..."}` or `{"file_name":"seg.ts","path":"/path/to/seg.ts"}`, optional `"object":"key"` / `"s3_path":"prefix"`, `"compress_manifest"?:bool` | 200 | `{"ok":true,"file_name":"...","push":{S3PushState},"result":{"status":200,"region":"us-east-1","key":"...","url":"http://host/bucket/key or https://host/bucket/key","etag":...,"bytes_sent":N,"payload_sha256":"...","amz_date":"...","authorization":"AWS4-HMAC-SHA256 ..."}}`; `https://` uses verified TLS (`OCSTREAM_TLS_CA_FILE` adds an extra CA PEM; TLS/hostname failures return 502 with a clear `TLS ...` error) |
 | GET | `/api/live/publish` | – | 200 | `{"ok":true,"jobs":[{"id","name","package_id","protocol","muxer","target","input","status":"running\|exited\|failed\|stopped\|cancelled\|timed_out","running":bool,"pid","exit_code","started_ms","finished_ms","elapsed_ms","timeout_secs","encoder","hardware","vendor","args":[...],"stderr":"...","stderr_truncated":bool,"stderr_bytes":N}],"running_count":N,"max_running":N,"max_history":N,"protocols":["rtmp","rtmps","srt","rist","mpegts","udp","rtp","tcp"]}` |
-| POST | `/api/live/publish` | `{"protocol"?:"rtmp\|rtmps\|srt\|rist\|mpegts\|udp\|rtp\|tcp","target":"<scheme>://...","source_file"?: "<path>" \| "source_url"?: "<url>\|lavfi:<graph>", "loop"?:bool,"timeout_secs"?:1..=86400 (default 3600),"video_bitrate"?:"2500k","audio_bitrate"?:"128k","keyframe_secs"?:1..=60,"package_id"?:id,"name"?:"...","encode"?:{...} or top-level "prefer"/"threads"/"low_priority"/"encoder"/"codec"/...}` | 201 | `{"ok":true,"job":{...}}`; validation errors 400, concurrency/capacity bound 429, spawn failure 500. RTMP/RTMPS require an `app/stream` path and H.264/AAC (`-f flv`); SRT/RIST/MPEG-TS/UDP/TCP use `-f mpegts`; RTP uses `-f rtp_mpegts`; targets must include explicit host:port except RTMP/RTMPS and contain no whitespace/control characters. Arguments are passed as an argv vector (no shell) |
+| POST | `/api/live/publish` | `{"protocol"?:"rtmp\|rtmps\|srt\|rist\|mpegts\|udp\|rtp\|tcp","target":"<scheme>://...","source_file"?: "<path>" \| "source_url"?: "<url>\|lavfi:<graph>", "loop"?:bool,"timeout_secs"?:1..=86400 (default 3600),"video_bitrate"?:"2500k","audio_bitrate"?:"128k","keyframe_secs"?:1..=60,"package_id"?:id,"name"?:"...","tls_ca_file"?:"<PEM CA path, rtmps only>","encode"?:{...} or top-level "prefer"/"threads"/"low_priority"/"encoder"/"codec"/...}` | 201 | `{"ok":true,"job":{...}}`; validation errors 400, concurrency/capacity bound 429, spawn failure 500. RTMP/RTMPS require an `app/stream` path and H.264/AAC (`-f flv`); `rtmps` accepts an optional readable `tls_ca_file` passed to ffmpeg as `-ca_file` (certificate/hostname verification stays enabled); SRT/RIST/MPEG-TS/UDP/TCP use `-f mpegts`; RTP uses `-f rtp_mpegts`; targets must include explicit host:port except RTMP/RTMPS and contain no whitespace/control characters. Arguments are passed as an argv vector (no shell) |
 | GET | `/api/live/publish/{id}` | – | 200 | `{"ok":true,"job":{...}}` (refreshes live status; unknown id 404, bad id 400) |
 | POST | `/api/live/publish/{id}/stop` | ignored | 200 | `{"ok":true,"stopped":bool,"already_finished":bool,"job":{...}}` (sends `q` to ffmpeg stdin, waits up to 2 s, then kills/reaps; finished jobs unchanged) |
 | POST | `/api/live/publish/{id}/cancel` | ignored | 200 | `{"ok":true,"cancelled":bool,"already_finished":bool,"job":{...}}` (immediate kill/reap) |
+| GET | `/api/webhooks` | – | 200 | `{"ok":true,"webhooks":[{"id","name","url","events","enabled","has_secret":true,"created_ms","updated_ms","stats":{"attempts","delivered","failed","dropped","last_status","last_error","last_attempt_ms","last_success_ms"}}],"events":[...9 known event types...],"test_event":"webhook.test","signature_header":"X-OCStream-Signature","max_attempts":3,"retry_backoff_ms":[200,500],"delivery_timeout_secs":5,"log_bound":200,"queue_bound":256}` (signing secrets are never returned) |
+| POST | `/api/webhooks` | `{"name","url":"http://...\|https://...","secret":"8..=256 chars","events"? :["*"] \| ["channel.created",...],"enabled"?:true}` | 201 | `{"ok":true,"webhook":{...redacted...}}`; `400` on invalid name/url/secret/unknown event/empty filter |
+| GET | `/api/webhooks/{id}` | – | 200 | `{"ok":true,"webhook":{...redacted...}}`; `404` unknown, `400` bad id |
+| PUT/POST | `/api/webhooks/{id}` | partial `{"name"?,"url"?,"secret"?,"events"?,"enabled"?}`; omitted or blank `secret` keeps the stored signing secret, a non-empty one rotates it | 200 | `{"ok":true,"webhook":{...redacted...}}` |
+| DELETE | `/api/webhooks/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...redacted...}}` |
+| POST | `/api/webhooks/{id}/test` | optional `{"note":"..."}` | 202 | `{"ok":true,"queued":bool,"webhook_id":1,"delivery_id":"dlv_...","event_id":"evt_...","event":{envelope}}`; queues a `webhook.test` delivery to that hook regardless of enabled/filter |
+| GET | `/api/webhooks/deliveries`, `/api/webhooks/{id}/deliveries` | optional `?limit=N` (1..=200, default 50) | 200 | `{"ok":true,"deliveries":[{"id","webhook_id","webhook_name","event_id","event_type","url","test":bool,"status":"delivered\|failed\|dropped","success":bool,"attempts":N,"http_status":N\|null,"error":null\|"...","duration_ms","enqueued_ms","completed_ms","attempt_log":[{"attempt","http_status","error","retryable","duration_ms"}]}],"retained":N,"bound":200,"limit":N}` newest first; in-memory bounded log (cleared on restart) |
+| GET | `/api/webhooks/events` | – | 200 | `{"ok":true,"events":[...],"test_event":"webhook.test","signature_header":"X-OCStream-Signature","events_headers":["X-OCStream-Event","X-OCStream-Delivery","X-OCStream-Timestamp"]}` |
 | POST | `/api/config/import` | `{"outputs"?,"settings"?,"sources"?,"programs"?,"schedules"?}` | 200 | `{"ok":true,"applied":[...],"counts":{...}}` |
 | POST | `/api/command` | command envelope JSON | 200 | protocol reply envelope (see below) |
 | GET | `/api/snmp` | – | 200 | `{"snmp":{...},"snmp_oids":{...},"valid":true,"error":null}` |
@@ -419,10 +449,15 @@ Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/complete"
   `month_day`, `timezone`, `tz_offset_minutes`, `monthly_mode`, `ordinal`, `end_ms`,
   `range_start_ms`, `range_end_ms`, `time_start`, `time_end`, `title`),
   `next_schedule_id`, `settings`, `outputs` (including `region`), `snmp`, `oids`, `users`
-  (GUID identifiers + PBKDF2 `password_hash`) and `auth` (`require_api_token`). Asset bytes,
-  materialized package files, the last push state and runtime login sessions are not included.
+  (GUID identifiers + PBKDF2 `password_hash`), `auth` (`require_api_token`) and `webhooks`
+  (`{"next_id","items":[{"id","name","url","secret","events","enabled","created_ms","updated_ms","stats":{...}}]}`;
+  signing secrets are stored here so delivery keeps working after restart, and the state file is
+  the only place the secret is written; API responses never include it). Asset bytes,
+  materialized package files, the last push state, runtime login sessions, live publish jobs
+  and the in-memory webhook delivery log/queue are not included.
   A state document written before `packages`/`encoders`/`region`/variant/schedule-event fields
-  existed still loads: missing `packages` or `encoders` is an empty store, missing `variants` is
+  existed still loads: missing `webhooks` is an empty store (next id 1), missing `packages` or
+  `encoders` is an empty store, missing `variants` is
   `[]`, missing event fields default to a one-off activation (`recurrence: "once"`,
   `weekdays: []`, null `month_day`/`timezone`/`ordinal` and bounds/title; monthly `anchor_day`
   schedules derive `month_day` from the local date of `start_ms` in `timezone` when set, missing
@@ -529,6 +564,58 @@ git-ignored.
 - There is no option to disable certificate or hostname verification and no plaintext fallback for
   `https://` endpoints. Inbound TLS listeners for the REST/WebSocket server are separate and remain
   unimplemented.
+
+### Outbound event webhooks (M2 P1)
+
+- **Endpoints and secrets:** `GET/POST /api/webhooks`, `GET/PUT/DELETE /api/webhooks/{id}`,
+  `POST /api/webhooks/{id}/test`, `GET /api/webhooks/deliveries` (+ `/{id}/deliveries`, optional
+  `?limit=1..=200`) and `GET /api/webhooks/events`. Subscriptions have a validated name, an
+  `http://` or `https://` URL (lowercase scheme, host required, optional port/path/query, no
+  userinfo/fragment/whitespace/control/backslash), an 8..=256 character signing secret, an event
+  filter (`["*"]` = all events, or a non-empty subset of the nine known types or `"webhook.test"`),
+  an `enabled` flag, `created_ms`/`updated_ms` and persisted `stats` (`attempts`, `delivered`,
+  `failed`, `dropped`, `last_status`, `last_error`, `last_attempt_ms`, `last_success_ms`).
+  List/get/create/update/delete responses expose `"has_secret": true` and never the secret value;
+  `PUT/POST /api/webhooks/{id}` with no `secret` (or a blank one) preserves the stored secret,
+  and a new non-empty secret rotates it.
+- **Event envelope and signature:** each event body is compact JSON
+  `{"id":"evt_...","type":"<event>","timestamp":"<RFC3339 UTC ms>","timestamp_ms":N,"data":{...}}`
+  (bounded to 65 536 bytes). The request is `POST <url path?query> HTTP/1.1` with `Content-Type:
+  application/json`, `User-Agent: ocstream/<version>`, `X-OCStream-Event`, `X-OCStream-Delivery`,
+  `X-OCStream-Timestamp` (the envelope `timestamp_ms`), `X-OCStream-Attempt` and
+  `X-OCStream-Signature: sha256=<lowercase hex HMAC-SHA256(secret, raw body)>` (pure-std
+  `sigv4::hmac_sha256`; RFC 4231 vectors are unit-tested). Retries reuse the identical signed body.
+  Deliveries are genuine `POST` requests; no shell is ever invoked.
+- **Events wired to real actions:** `package.materialization.completed` (after a successful
+  `POST /api/packages/{id}/materialize`, with package id/type/directory/files), and
+  `package.materialization.failed` (failed materialization, with the error);
+  `live.publish.started` (job accepted), `live.publish.completed` (natural exit code 0),
+  `live.publish.failed` (request validation/start failure, non-zero exit or timeout watchdog) and
+  `live.publish.stopped` (graceful stop/cancel via the API; terminal transitions come from the
+  publisher watchdog/refresh/stop/cancel paths, so completion fires even without status polling);
+  `channel.created`, `channel.started` and `channel.stopped`.
+- **Delivery engine:** each `WebhookStore` lazily starts one background worker thread fed by a
+  bounded `sync_channel` (256 queued deliveries). Emitting an event only locks the store briefly to
+  snapshot matching enabled subscriptions and `try_send` jobs; queue overflow is recorded as
+  `dropped` (never blocks the HTTP route or live publisher) and no lock is ever held across network
+  I/O. Each attempt has a 5 s connect/read/write timeout and reads at most 16 KiB of response
+  headers; redirects are not followed. At most 3 attempts are made, with bounded backoff of 200 ms
+  then 500 ms, for transport failures (DNS/connect/timeout/TLS/protocol) and HTTP `5xx` or `429`;
+  every other non-2xx response (including `400`, `404`, other `4xx` and `3xx`) is final after one
+  attempt. `https://` uses the same `rustls` client configuration and trust store as S3 push
+  (platform roots + optional `OCSTREAM_TLS_CA_FILE`, hostname verification always on, no plaintext
+  fallback or verification switch).
+- **History and persistence:** the delivery log keeps the newest 200 finished deliveries in memory
+  (newest first; entries include attempt log, status, HTTP status, error, durations; no secrets or
+  signatures) and is cleared on restart. Subscription statistics are updated when each delivery
+  finishes and are written to the state file on the next successful state save. `POST
+  /api/webhooks/{id}/test` queues a `webhook.test` envelope to any existing hook regardless of its
+  enabled flag/filter and returns `202` immediately; poll `GET /api/webhooks/deliveries`.
+- **UI:** the Settings dialog has a new eighth **Webhooks** tab with the subscription form
+  (name, endpoint URL, write-only signing secret, enabled flag, per-event checkboxes, save/reset),
+  the subscription list with Edit / Test delivery / Remove and delivery statistics, and a Recent
+  deliveries table (time, event, status, attempts, HTTP, detail) with Refresh. All new labels,
+  validation messages and toasts have Traditional Chinese (`zh-Hant`) entries and dynamic rules.
 
 ## Web GUI
 
@@ -943,7 +1030,22 @@ OIDs strictly beneath the configured base.
   receiver (MPEG-TS sync/ffprobe/decode), UDP and TCP with local ffmpeg receivers, RTP captured
   by a local UDP socket (RTP v2, payload type 33, reconstructed MPEG-TS ffprobe h264/aac), and a
   real timeout watchdog test that kills/reaps a long-running job (`timed_out`) plus terminal
-  stop/cancel semantics.
+  stop/cancel semantics; RTMPS through a local in-process `rustls` TLS 1.3 terminator (ephemeral
+  `rcgen` CA supplied via `tls_ca_file`) in front of `ffmpeg -listen 1 rtmp://` (FLV magic,
+  ffprobe h264/aac, decode, negotiated TLS version/handshake recorded) and RIST through a local
+  `ffmpeg -i rist://@127.0.0.1:<port>` librist listener writing probeable H.264/AAC MPEG-TS before
+  the job is stopped through the API;
+- **webhook tests** (`tests/webhooks_test.rs` + `src/webhooks.rs`): CRUD/validation, secret
+  redaction in every API reply, secret preserved on partial/blank-secret update and after state
+  reload, legacy state without `webhooks` loading as an empty store, signed envelope verification
+  against a local HTTP receiver (independent `sigv4::hmac_sha256` recomputation, envelope fields,
+  headers, identical signed body on retries, `X-OCStream-Attempt`), retry policy (500→200 retried,
+  400 tried once and never retried, 429→204 retried, 503×3 stops at 3 attempts, closed port
+  transport retried 3 times), delivery log bound/order/filter, stats updates and persistence,
+  HTTPS delivery with a trusted local `rustls`/`rcgen` receiver and rejection of an untrusted
+  chain with a clear `TLS ...` error and no request delivered, and real action-triggered events
+  for channel create/start/stop, package materialization completed/failed, live publish
+  started/completed/failed/stopped plus an event-filter check.
 
 A live browser smoke test (Firefox via the DevTools MCP) was also run against a compiled `ocstream
 serve` instance: sign-in, source/program creation, channel dialog create, schedule quick-add and
@@ -1190,3 +1292,69 @@ Extended commands (all persisted when the state is bound to a state file):
   not part of the persisted state document.
 - **Verification**: run `cargo test -q` with `CARGO_TARGET_DIR` set; the new test files are
   `tests/tls_push_test.rs`, `tests/media_outputs_test.rs` and `tests/live_publish_test.rs`.
+
+## M2 P1 round: signed outbound webhooks and RTMPS/RIST peer verification (2026-12-19)
+
+- **Webhook subscriptions** (`src/webhooks.rs`, `src/http.rs`, `src/lib.rs`): persisted
+  `WebhookStore` (shared handle in `AppState.webhooks`) with `next_id`/`items`, per-subscription
+  name, validated `http://`/`https://` URL, 8..=256-char signing secret, event filter (`*` or
+  known events), enabled flag, created/updated timestamps and delivery statistics. The state
+  document gains an optional `webhooks` section (`to_persist_json`/`from_persist_json`); state
+  files without it load as an empty store, and the subscription snapshot is rolled back alongside
+  the rest of `AppState` if a state save fails. API: `GET/POST /api/webhooks`,
+  `GET/PUT/DELETE /api/webhooks/{id}` (PUT and POST both update), `POST /api/webhooks/{id}/test`,
+  `GET /api/webhooks/deliveries`, `GET /api/webhooks/{id}/deliveries` (`?limit=1..=200`),
+  `GET /api/webhooks/events`. Secrets are stored in the state file (like the S3 secret key) but
+  every API response returns `has_secret: true` without the value; omitted/blank `secret` on
+  update preserves the stored secret and a non-empty one rotates it. Reserved literal ids
+  (`events`/`deliveries`) reject update/delete with `405`.
+- **Signed delivery engine**: JSON envelope `{"id","type","timestamp","timestamp_ms","data"}`
+  serialized once per event (64 KiB bound); `X-OCStream-Signature: sha256=<HMAC-SHA256(secret,
+  body)>` using the existing pure-std `sigv4::hmac_sha256`/`hex_encode` (no new crates, no
+  `Cargo.toml`/`Cargo.lock`/notice changes), plus `X-OCStream-Event`, `X-OCStream-Delivery`,
+  `X-OCStream-Timestamp` and per-attempt `X-OCStream-Attempt` headers. One lazily started
+  background worker thread per store consumes a bounded `sync_channel` (256); enqueue is
+  non-blocking `try_send` and overflow records a `dropped` log entry/stats; no store lock is held
+  during network I/O. 5 s connect/read/write timeouts; 16 KiB response-header bound; no redirects
+  followed; `https://` reuses `s3push::build_tls_client_config` (platform roots +
+  `OCSTREAM_TLS_CA_FILE`, hostname verification on) and the shared `TLS ...` error classification.
+  Up to 3 attempts with 200 ms then 500 ms backoff for transport errors and `5xx`/`429`; all other
+  non-2xx responses fail after one attempt. Newest 200 finished deliveries are kept in a bounded
+  in-memory log (not persisted; restart clears it); subscription stats are persisted with the
+  next state save.
+- **Events wired**: `package.materialization.completed`/`.failed` from
+  `materialize_package`; `live.publish.started` and live publish request/start failures from
+  `live_publish_start_route`; `live.publish.completed`/`.failed`/`.stopped` from
+  `LivePublisher` terminal transitions (new `PublishEvent`/`PublishEventSink` hooked in the
+  watchdog, status/list refresh, stop and cancel paths, wired to the store in
+  `live_publisher_with_webhooks`); `channel.created` from `create_channel` and
+  `channel.started`/`.stopped` from `channel_action`. `src/live_publish.rs` also adds an optional
+  `tls_ca_file` request field (RTMPS only, validated readable file, passed to ffmpeg as
+  `-ca_file`, one argv entry, no shell).
+- **RTMPS/RIST local peer verification** (`tests/live_publish_test.rs`):
+  `live_publish_rtmps_and_rist_real_loopback_peers` starts the real `/api/live/publish` job for
+  RTMPS against a local in-process `rustls` TLS terminator (ephemeral `rcgen` CA/server cert for
+  `localhost`, test CA passed through `tls_ca_file`) that forwards decrypted RTMP to
+  `ffmpeg -listen 1 rtmp://127.0.0.1:<inner>/live/key` writing FLV; the test asserts negotiated
+  TLS 1.2/1.3 with a full handshake, FLV magic, ffprobe H.264/AAC and clean decode. The installed
+  ffmpeg 9.0.2 (`--enable-gnutls`, `--enable-librist`, `--enable-libsrt`) cannot itself accept
+  RTMPS connections: `ffmpeg -listen 1 -i rtmps://...` fails with `rtmp_listen not available for
+  rtmps` (the `rtmps` protocol only wraps the client-side `tls://` connection), and without a
+  trusted CA the publisher rejects a self-signed peer (`Peer certificate failed verification`) —
+  hence the in-process TLS terminator plus `tls_ca_file`. RIST is verified with the ffmpeg librist
+  listener (`-i rist://@127.0.0.1:<port>`) receiving looped MPEG-TS from the publish job until
+  ffprobe reports H.264/AAC, then stopping the job through the API and checking TS sync bytes.
+  Deterministic validation/argv tests cover `rtmps`/`rist` commands and `tls_ca_file` rules.
+- **UI and i18n**: Settings gains an eighth **Webhooks** tab (subscription form with name, URL,
+  write-only secret, enabled flag and event checkboxes, subscription list with Edit / Test
+  delivery / Remove / stats, Recent deliveries table with status/attempts/HTTP/detail and Refresh),
+  backed by `/api/webhooks*`. English labels live in `ui/index.html`/`ui/app.js` with matching
+  Traditional Chinese (`zh-Hant`) dictionary entries and dynamic rewrite rules for statuses,
+  validation messages and toasts. `src/ui.rs` tab-order test updated to eight tabs and asserts the
+  new controls and translations.
+- **Remaining gaps**: webhook delivery is at-least-once from a single worker with no durable
+  outbox: queued/in-flight deliveries and the delivery log are lost on process restart, and there
+  is no per-event ordering guarantee across restarts or a dead-letter store; redirects are not
+  followed; statistics persist on the next state save rather than on every delivery; inbound TLS
+  listeners remain unimplemented; RTMPS publishing without `tls_ca_file` still relies on the
+  ffmpeg build's trust store; there is no way to disable RTMPS certificate verification.

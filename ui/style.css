@@ -3153,3 +3153,26 @@ a.btn[hidden] { display: none !important; }
 }
 .caption-cues li { cursor: pointer; }
 .caption-cues li.is-current { background: rgba(255, 180, 84, 0.08); }
+
+/* Outbound event webhooks (Settings tab) */
+.fieldset-plain {
+  border: 0;
+  margin: 0 0 12px;
+  padding: 0;
+}
+.fieldset-plain legend {
+  font-weight: 600;
+  margin-bottom: 6px;
+  padding: 0;
+}
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 4px 14px;
+}
+.webhook-events {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-word;
+}

@@ -1336,6 +1336,7 @@
           <button class="settings-tab is-active" role="tab" id="settings-tab-network" aria-selected="true" aria-controls="settings-panel-network" data-settings-tab="network" type="button">Network Configuration</button>
           <button class="settings-tab" role="tab" id="settings-tab-external" aria-selected="false" aria-controls="settings-panel-external" data-settings-tab="external" type="button" tabindex="-1">External Resources</button>
           <button class="settings-tab" role="tab" id="settings-tab-notifications" aria-selected="false" aria-controls="settings-panel-notifications" data-settings-tab="notifications" type="button" tabindex="-1">Notifications</button>
+          <button class="settings-tab" role="tab" id="settings-tab-webhooks" aria-selected="false" aria-controls="settings-panel-webhooks" data-settings-tab="webhooks" type="button" tabindex="-1">Webhooks</button>
           <button class="settings-tab" role="tab" id="settings-tab-thumbnails" aria-selected="false" aria-controls="settings-panel-thumbnails" data-settings-tab="thumbnails" type="button" tabindex="-1">Thumbnails</button>
           <button class="settings-tab" role="tab" id="settings-tab-social" aria-selected="false" aria-controls="settings-panel-social" data-settings-tab="social" type="button" tabindex="-1">Social Media Accounts</button>
           <button class="settings-tab" role="tab" id="settings-tab-audio" aria-selected="false" aria-controls="settings-panel-audio" data-settings-tab="audio" type="button" tabindex="-1">Audio Descriptions</button>
@@ -1419,6 +1420,62 @@
             <label class="check-row"><input id="settings-notify-snmp" type="checkbox"><span>SNMP traps (trap target is configured read-only on the SNMP screen)</span></label>
             <div class="field"><label for="settings-notify-email">Notification email</label><input id="settings-notify-email" type="email" placeholder="ops@example.invalid" maxlength="200"></div>
             <p class="note">Saved through POST /api/settings; no notifications are sent by this build.</p>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-webhooks" aria-labelledby="settings-tab-webhooks" data-settings-panel="webhooks" hidden>
+            <h3>Event Webhooks</h3>
+            <p class="note">Outbound signed HTTP(S) event deliveries. Each POST is signed with HMAC-SHA256 (X-OCStream-Signature: sha256=…) using the subscription secret; failed transport, 5xx and 429 responses are retried up to 3 attempts with bounded backoff, other 4xx responses are not retried. Secrets are write-only and never returned by the API.</p>
+            <form id="webhook-form" class="config-form" autocomplete="off" novalidate>
+              <input type="hidden" id="webhook-id" value="">
+              <div class="field-grid">
+                <div class="field">
+                  <label for="webhook-name">Name</label>
+                  <input id="webhook-name" type="text" maxlength="120" placeholder="Ops notifications">
+                </div>
+                <div class="field">
+                  <label for="webhook-url">Endpoint URL</label>
+                  <input id="webhook-url" type="url" maxlength="2048" placeholder="hooks.example.invalid/events">
+                </div>
+                <div class="field">
+                  <label for="webhook-secret">Signing secret</label>
+                  <input id="webhook-secret" type="password" maxlength="256" autocomplete="new-password" placeholder="At least 8 characters">
+                </div>
+                <div class="field">
+                  <label class="check-row" for="webhook-enabled"><input id="webhook-enabled" type="checkbox" checked><span>Enabled</span></label>
+                </div>
+              </div>
+              <fieldset class="fieldset-plain">
+                <legend>Events</legend>
+                <div class="check-grid" id="webhook-events"></div>
+              </fieldset>
+              <div class="toolbar-actions">
+                <button class="btn btn-sm btn-primary" type="submit" id="webhook-save">Save webhook</button>
+                <button class="btn btn-sm" type="button" id="webhook-reset">Clear form</button>
+              </div>
+              <p class="form-msg" id="webhook-msg" role="status" aria-live="polite"></p>
+            </form>
+            <h4>Subscriptions</h4>
+            <ul class="entity-list" id="webhook-list" aria-label="Webhook subscriptions"></ul>
+            <div class="empty small" id="webhook-empty"><strong>No webhooks configured</strong>Add an endpoint URL and signing secret above to receive signed event deliveries.</div>
+            <div class="card-head">
+              <div>
+                <p class="panel-kicker">Delivery history · bounded 200 entries</p>
+                <h4 class="card-title">Recent deliveries</h4>
+              </div>
+              <div class="toolbar-actions">
+                <span class="pill pill-quiet" id="webhook-count">0</span>
+                <button class="btn btn-sm" type="button" id="webhook-refresh">Refresh</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="webhook-deliveries-table">
+                <thead>
+                  <tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">HTTP</th><th scope="col">Detail</th></tr>
+                </thead>
+                <tbody id="webhook-deliveries-body"></tbody>
+              </table>
+            </div>
+            <p class="status-line" id="webhook-deliveries-note">Loading delivery history…</p>
           </section>
 
           <section class="settings-panel" role="tabpanel" id="settings-panel-thumbnails" aria-labelledby="settings-tab-thumbnails" data-settings-panel="thumbnails" hidden>

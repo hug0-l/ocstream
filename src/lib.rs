@@ -52,6 +52,7 @@ pub mod snmp_agent;
 pub mod store;
 pub mod ui;
 pub mod users;
+pub mod webhooks;
 pub mod worker;
 pub mod ws;
 pub mod ws_commands;

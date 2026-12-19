@@ -644,13 +644,15 @@ mod tests {
             );
         }
 
-        // Settings dialog has exactly the seven documented tabs in order.
+        // Settings dialog has exactly the eight documented tabs in order
+        // (the Webhooks tab was added in M2 P1).
         let tab_marker = "data-settings-tab=\"";
-        assert_eq!(INDEX_HTML.matches(tab_marker).count(), 7);
+        assert_eq!(INDEX_HTML.matches(tab_marker).count(), 8);
         let tabs = [
             ("network", "Network Configuration"),
             ("external", "External Resources"),
             ("notifications", "Notifications"),
+            ("webhooks", "Webhooks"),
             ("thumbnails", "Thumbnails"),
             ("social", "Social Media Accounts"),
             ("audio", "Audio Descriptions"),
@@ -671,6 +673,23 @@ mod tests {
             );
             assert!(INDEX_HTML.contains(&format!("id=\"settings-panel-{key}\"")));
         }
+        // Webhooks panel carries the subscribe form, list and delivery table;
+        // app.js holds the English -> zh-Hant strings for the new controls.
+        for marker in [
+            "id=\"webhook-form\"",
+            "id=\"webhook-name\"",
+            "id=\"webhook-url\"",
+            "id=\"webhook-secret\"",
+            "id=\"webhook-events\"",
+            "id=\"webhook-list\"",
+            "id=\"webhook-deliveries-body\"",
+            "id=\"webhook-refresh\"",
+        ] {
+            assert!(INDEX_HTML.contains(marker), "missing webhook UI marker {marker}");
+        }
+        assert!(APP_JS.contains("Event Webhooks"));
+        assert!(APP_JS.contains("事件 Webhook"));
+        assert!(APP_JS.contains("/api/webhooks"));
 
         // Upload Assets is enabled and wired to the assets dialog/API.
         let upload_pos = INDEX_HTML.find("id=\"menu-upload-assets\"").unwrap();

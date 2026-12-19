@@ -56,23 +56,25 @@ Design boundaries for this slice:
 | `src/outputs.rs` | S3-compatible push/deploy output config shape (incl. configurable `region`, default `us-east-1`) and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError`, `DEFAULT_REGION` |
 | `src/sigv4.rs` | Pure-std SHA-256, HMAC-SHA256, AWS URI encoding, AMZ timestamps and AWS Signature Version 4 request signing | `sha256()`, `hmac_sha256()`, `hex_encode()`, `uri_encode()`, `format_amz_date()`, `SigningInput`, `SignedRequest`, `sign_request()`, `signing_key()` |
 | `src/s3push.rs` | `S3PushState` push model + built-in path-style SigV4 `PUT` client: `http://` over `TcpStream`, `https://` over verified `rustls` TLS (native public roots + optional `OCSTREAM_TLS_CA_FILE` CA PEM), clear TLS/hostname error classification, retry/failure recording | `S3PushState`, `PushError`, `HttpPushResult`, `put_object()`, `put_object_with_headers()`, `put_manifest()`, `push_file()`, `validate_object_key()`, `build_canonical_uri()`, `TLS_CA_FILE_ENV`, `MAX_PUSH_FILE_BYTES` |
-| `src/live_publish.rs` | Bounded outbound ffmpeg live publisher: validated `PublishRequest` (rtmp/rtmps FLV H.264/AAC, srt/rist/mpegts/udp/tcp MPEG-TS, rtp `rtp_mpegts`), argv construction with no shell, hwaccel encoder/capacity policy + CPU fallback, concurrent/history bounds, timeout watchdog, bounded stderr tail, job status and stop/cancel/drop child cleanup | `LivePublisher`, `PublishRequest`, `PublishProtocol`, `PublishInput`, `JobStatus`, `LivePublishError`, `PROTOCOLS`, `TARGET_KEYS`, `configured_target()`, `MAX_JOBS_ENV`, `MAX_HISTORY_ENV`, `MAX_STDERR_BYTES` |
+| `src/webhooks.rs` | Persisted outbound event webhook subscriptions (`name`, validated `http://`/`https://` URL, write-only signing secret, event filter, enabled flag, created/updated timestamps, delivery stats), bounded in-memory delivery log (200), per-store lazy background worker with bounded `sync_channel` (256), JSON envelope builder, `X-OCStream-Signature: sha256=<HMAC-SHA256(secret, body)>` signing, plain HTTP + verified `rustls` HTTPS delivery with 5 s timeouts, 3-attempt bounded-backoff retry policy, `PublishEvent` sink adapter | `WebhookStore`, `WebhookCreate`, `WebhookPatch`, `WebhookError`, `WebhookStats`, `KNOWN_EVENTS`, `TEST_EVENT`, `EVENT_*`, `SIGNATURE_HEADER`, `EVENT_HEADER`, `DELIVERY_HEADER`, `TIMESTAMP_HEADER`, `signature_header()`, `build_envelope()`, `format_rfc3339_ms()`, `live_publish_event_sink()`, `MAX_ATTEMPTS`, `RETRY_BACKOFF_MS`, `DELIVERY_TIMEOUT`, `MAX_LOG_ENTRIES`, `MAX_QUEUE`, `MAX_RESPONSE_BYTES`, `MAX_ENVELOPE_BYTES` |
+| `src/live_publish.rs` | Bounded outbound ffmpeg live publisher: validated `PublishRequest` (rtmp/rtmps FLV H.264/AAC, optional `tls_ca_file` -> `-ca_file` for rtmps, srt/rist/mpegts/udp/tcp MPEG-TS, rtp `rtp_mpegts`), argv construction with no shell, hwaccel encoder/capacity policy + CPU fallback, concurrent/history bounds, timeout watchdog, bounded stderr tail, job status and stop/cancel/drop child cleanup, terminal event sink (`PublishEvent` completed/failed/stopped emitted from watchdog/refresh/stop/cancel) | `LivePublisher`, `PublishRequest`, `PublishProtocol`, `PublishInput`, `PublishEvent`, `PublishEventSink`, `JobStatus`, `LivePublishError`, `PROTOCOLS`, `TARGET_KEYS`, `configured_target()`, `MAX_JOBS_ENV`, `MAX_HISTORY_ENV`, `MAX_STDERR_BYTES` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
 | `src/store.rs` | Source/program stores (incl. program copy and structured rendition editing through `ProgramStore::update`), schedule model with structured recurrence event fields, weekday/month-day anchors, optional IANA `timezone` (chrono-tz DST-aware; spring-forward gaps / fall-back overlaps) with legacy `tz_offset_minutes` fallback, monthly modes `anchor_day` / `nth_weekday` with signed `ordinal` / `all_matching_weekdays`, local occurrence search (overnight windows, month-end clamping, leap years), seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel` (event fields incl. `tz_offset_minutes`, `validate_event`, `next_occurrence_after`, `first_occurrence_at_or_after`, `window_end_ms`, `matches_day`, `month_day`), `advance_occurrence()`, `utc_day_of_month()`, `local_day_of_month()`, `MAX_TZ_OFFSET_MINUTES`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
-| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels incl. preview with `preview_available`/`preview_url` + captions upload/parse/clear, sources, programs incl. copy/conditions/audio-tracks, encoders + streams/presets, packages + variants/preview/materialization + materialize, live publish job list/start/status/stop/cancel, assets, schedules + edit/tick + `tz_offset_minutes`, settings, outputs config + push, import, command, `POST /api/qr` with `ecc`), per-variant materialized artifact serving (`/packages/<id>/variants/<vid>/<file>`), live channel preview serving (`/channels/<id>/live/<file>`), caption route SPA fallback, schedule executor honoring local wall-clock recurrence/weekdays/overnight windows/misses/range bounds, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState` (incl. `packages`, `encoders`, `last_push`, runtime `push_queue` and `live_publisher`), `route()`, `route_http()`, `HttpResponse`, `ResponseBody` (incl. `File`), `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `apply_schedule_fields()`, `package_status_json()`, `default_state_path()`, `now_epoch_ms()` |
+| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels incl. preview with `preview_available`/`preview_url` + captions upload/parse/clear, sources, programs incl. copy/conditions/audio-tracks, encoders + streams/presets, packages + variants/preview/materialization + materialize, live publish job list/start/status/stop/cancel, webhook CRUD/test/deliveries/events + event emission, assets, schedules + edit/tick + `tz_offset_minutes`, settings, outputs config + push, import, command, `POST /api/qr` with `ecc`), per-variant materialized artifact serving (`/packages/<id>/variants/<vid>/<file>`), live channel preview serving (`/channels/<id>/live/<file>`), caption route SPA fallback, schedule executor honoring local wall-clock recurrence/weekdays/overnight windows/misses/range bounds, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState` (incl. `packages`, `encoders`, `last_push`, runtime `push_queue`, `live_publisher` and `webhooks`), `route()`, `route_http()`, `HttpResponse`, `ResponseBody` (incl. `File`), `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `apply_schedule_fields()`, `package_status_json()`, `default_state_path()`, `now_epoch_ms()` |
 | `src/protocol.rs` | Command protocol handlers for channels (incl. captions), sources, programs + program depth, encoders/streams, packages + variants, schedules (incl. structured `AddSchedule`/`UpdateSchedule`/`UpdateCalendarEvent`), package materialize/preview/status and `GenerateQr`/`CreateQr`, settings/version/auth; extended command dispatch + persistence for every mutating command | `handle_command()`, `extended_command()`, `MUTATING_COMMANDS` (all base + extended mutating commands) |
 | `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
 | `src/ui.rs` | Embedded Web GUI + standalone preview assets (`include_str!`), content types, asset lookup; locally vendored hls.js 1.7.5 / dash.js 5.3.0 under `ui/vendor/` with license notices in `THIRD_PARTY_NOTICES.md` and `licenses/` | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `PREVIEW_HLS_HTML`, `PREVIEW_DASH_HTML`, `PREVIEW_JS`, `PREVIEW_PARSE_JS`, `PREVIEW_CSS`, `VENDOR_HLS_JS`, `VENDOR_DASH_JS`, `INDEX`, `APP`, `STYLE`, `PREVIEW_HLS`, `PREVIEW_DASH`, `PREVIEW_SCRIPT`, `PREVIEW_PARSE_SCRIPT`, `PREVIEW_STYLE`, `VENDOR_HLS`, `VENDOR_DASH`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, hidden `worker --kind program\|encode\|preview --channel <id> [--id <guid>]` |
 | `ui/index.html`, `ui/app.js`, `ui/style.css`, `ui/preview-hls.html`, `ui/preview-dash.html`, `ui/preview-parse.js`, `ui/preview.js`, `ui/preview.css` | Handwritten control-room SPA markup (nested Programs editor, Encoder streams/presets, Package variants/preview with standards-compliant QR canvas + ECC selector, caption track SCC/WebVTT import/timeline dialog with styled overlay + live HLS preview binding, captioning screen, structured schedule event editor sending local timezone offset, English/zh-Hant dictionary + dynamic rewrite rules incl. common errors/statuses, persistent `localStorage` session fallback), vanilla JS and CSS, plus shared pure-JS HLS/DASH manifest parsers (`OCPreviewParse`: HLS `EXT-X-MEDIA` alternate renditions; DASH BaseURL/SegmentTemplate/Timeline/SegmentList/SegmentBase/multi-Period/DRM) and the two standalone preview pages with parsed details/segment/variant/period fallback (no external assets) | - |
 | `tests/ui_features_test.rs`, `tests/followup_test.rs`, `tests/followup2_test.rs`, `tests/preview_parse_test.js` | Integration coverage for program depth routes, encoders/streams, package variants/preview/materialization/artifact serving, preview pages, caption route, structured recurring schedules; follow-up coverage for weekday/time-window recurrence, per-variant materialization + source_file fallback, QR endpoint, caption upload/preview and extended protocol commands + persistence; final follow-up coverage for timezone recurrence, monthly weekday filters, all-ECC/version-40 QR + UTF-8 ECI, SCC + WebVTT metadata captions + live channel preview route, variant ladder transcode checks, structured schedule/package protocol commands and Node-run preview parser fixtures | - |
+| `tests/webhooks_test.rs` | Webhook subscription CRUD/redaction/validation/state round-trip, local HTTP and HTTPS (`rustls` + `rcgen` CA) delivery receivers, signature/envelope/retry-policy assertions, bounded log, and real action-triggered events (channels, package materialization, live publish lifecycle) | - |
 | `tests/cli.rs` | Binary-level CLI integration tests | – |
 | `tests/workers_test.rs` | Real worker child-process, `serve` and `serve-ws` CLI integration tests | - |
 | `tests/packages_test.rs` | Package routes/CRUD/materialization/persistence/protocol integration tests | - |
 | `tests/push_test.rs` | SigV4 HTTP push route integration tests against a local mock S3 TCP server | - |
 | `tests/tls_push_test.rs` | Real loopback `rustls` TLS server + `rcgen` test CA: trusted `https://` push (path/headers/body/SigV4), untrusted chain and hostname mismatch rejection, missing/invalid `OCSTREAM_TLS_CA_FILE` validation, push route over HTTPS and 502 mapping | - |
 | `tests/media_outputs_test.rs` | Real ffmpeg materialization for TS/MP3 (with encoder fallback)/CMAF plus HLS/DASH/MP4, magic-byte/box structure/ffprobe/decode verification, route status/serving, live platform descriptor honesty and target refusal | - |
-| `tests/live_publish_test.rs` | `/api/live/publish` validation/error mapping; real loopback publishing over RTMP (local ffmpeg listener, FLV), SRT (libsrt listener, MPEG-TS), UDP/TCP (ffmpeg receivers), RTP (UDP socket RTP v2/PT 33 + reconstructed MPEG-TS), and timeout watchdog cleanup | - |
+| `tests/live_publish_test.rs` | `/api/live/publish` validation/error mapping; real loopback publishing over RTMP (local ffmpeg listener, FLV), RTMPS (in-process `rustls` TLS 1.3 terminator with ephemeral `rcgen` CA via `tls_ca_file` in front of an ffmpeg RTMP receiver, FLV), SRT (libsrt listener, MPEG-TS), RIST (ffmpeg librist listener `rist://@127.0.0.1:<port>`, probeable H.264/AAC MPEG-TS, API stop), UDP/TCP (ffmpeg receivers), RTP (UDP socket RTP v2/PT 33 + reconstructed MPEG-TS), and timeout watchdog cleanup | - |
 
 Dependency graph (all arrows point from higher-level modules to lower-level ones):
 
@@ -255,14 +257,20 @@ is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
   `schedules` (`id`, `channel_id`, `start_ms`, `note`, `fired`, `recurrence`, `weekdays`,
   `month_day`, `tz_offset_minutes`, `end_ms`, `range_start_ms`, `range_end_ms`, `time_start`,
   `time_end`, `title`), `next_schedule_id`, `settings`,
-  `outputs` (incl. `region`), `snmp` and `oids`. It contains no asset bytes, materialized package
-  files or transient push state. `from_persist_json()` validates every section: channels and
+  `outputs` (incl. `region`), `snmp`, `oids`, `users`, `auth` and `webhooks`
+  (`{"next_id","items"}`, each item carrying the signing secret and delivery `stats`; the state
+  file is the only persisted place the secret appears). It contains no asset bytes, materialized
+  package files, transient push state, live publish jobs or the webhook delivery log/queue.
+  `from_persist_json()` validates every section: channels and
   stores parse their saved ids, states, workers, package types and next ids (next id is at least
   max existing id + 1 / max schedule id + 1); duplicate ids, schedules pointing at missing
   channels, invalid settings, invalid outputs, unknown package types and unsupported
   `format_version` are rejected. Unknown fields at any object level are ignored; a missing
   schedule `fired` defaults to `false`. For backward compatibility a missing `packages` section
-  loads as an empty package store and a missing `outputs.region` defaults to `us-east-1`.
+  loads as an empty package store, a missing `webhooks` section loads as an empty
+  `WebhookStore` (next id 1) and a missing `outputs.region` defaults to `us-east-1`. Because
+  `WebhookStore` is a shared `Arc<Mutex<..>>` handle, `route_with_token` also snapshots the
+  persisted subscriptions separately and restores them on a failed state save.
 - **Load:** `AppState::load_or_new(path)` returns defaults bound to `path` when the file does not
   exist. An existing file is read and parsed; read errors, malformed JSON or invalid state return
   `Err(String)` and the file is never modified. `serve`/`serve-ws` call this before binding and
@@ -330,7 +338,9 @@ current epoch milliseconds) and returns `{"ok":true,"now_ms":N,"started":[channe
 | `GET/POST /api/programs`, `PUT/DELETE /api/programs/{id}` | Program CRUD; `description` string, `renditions` JSON array | 200/201; 400 bad input; 404 missing |
 | `GET/POST /api/packages`, `GET/PUT/DELETE /api/packages/{id}` | Package CRUD; `name` non-empty, `package_type` one of the 11 lowercase strings, optional `channel_id` (positive int or null), `config` JSON object; JSON `{"id","name","package_type","channel_id","config"}` | 200/201; 400 bad input; 404 missing; 405 wrong method |
 | `POST /api/packages/{id}/materialize` | With a readable `source_file` run ffmpeg for real HLS/DASH/MP4/TS/MP3/CMAF outputs under `packages_dir()/<id>/` (plus per-variant dirs and HLS `master.m3u8`); without a source write minimal placeholders (HLS `index.m3u8` + 188-byte `seg000000.ts`, DASH `manifest.mpd`, other types `descriptor.json`); live/platform types emit only an explicit destination `descriptor.json` (`media_produced:false`) when untargeted and refuse when a target is configured; returns `{"ok","id","package_type","directory","files","written","package"}` | 200; 400 bad id; 404 missing; 500 write/ffmpeg error or targeted live/platform type refusal |
-| `GET/POST /api/live/publish`, `GET /api/live/publish/{id}`, `POST /api/live/publish/{id}/{stop\|cancel}` | List jobs/limits/protocols, start a validated bounded ffmpeg publish job (explicit argv, no shell, hwaccel capacity/encoder policy, timeout watchdog, bounded stderr tail), read one job status, graceful stop (`q` on stdin then kill/reap) or immediate cancel | 200/201; 400 validation or unknown package reference; 404 unknown job; 429 capacity/concurrency bound; 500 spawn failure |
+| `GET/POST /api/live/publish`, `GET /api/live/publish/{id}`, `POST /api/live/publish/{id}/{stop\|cancel}` | List jobs/limits/protocols, start a validated bounded ffmpeg publish job (explicit argv, no shell, hwaccel capacity/encoder policy, timeout watchdog, bounded stderr tail; optional `tls_ca_file` for `rtmps` becomes `-ca_file <path>` before the target), read one job status, graceful stop (`q` on stdin then kill/reap) or immediate cancel; emits `live.publish.started` on accept and `live.publish.failed` on validation/start failures, while terminal completed/failed/stopped events come from the publisher's `PublishEventSink` | 200/201; 400 validation or unknown package reference; 404 unknown job; 429 capacity/concurrency bound; 500 spawn failure |
+| `GET/POST /api/webhooks`, `GET/PUT/DELETE /api/webhooks/{id}` | List redacted subscriptions + known event names/bounds; create (`name`, `url`, `secret`, optional `events`/`enabled`); read/partial-update (omitted/blank `secret` preserved)/delete one redacted subscription. Signing secrets never appear in responses. Persisted in the `webhooks` state section; mutations save/rollback with the rest of `AppState` | 200/201; 400 invalid id/name/url/secret/events/enabled; 404 missing; 405 wrong method or update/delete of reserved `events`/`deliveries` |
+| `POST /api/webhooks/{id}/test`, `GET /api/webhooks/deliveries` (+ `/{id}/deliveries`), `GET /api/webhooks/events` | Enqueue a signed `webhook.test` delivery for any existing hook (returns 202 with delivery/event ids and envelope) served asynchronously by the background worker; read newest-first bounded delivery history (`?limit=1..=200`, default 50) filtered per hook; list known event types and header names | 200/202; 400 bad id or limit; 404 unknown webhook |
 | `POST /api/outputs/push` | Validate `file_name`, optional `object`/`s3_path`, `compress_manifest`, exactly one of `content_base64`/`path`; validate outputs; run `s3push::push_file` (SigV4 path-style `PUT` to `http://endpoint/bucket/key` via `TcpStream` or verified-TLS `https://` via `rustls` with `OCSTREAM_TLS_CA_FILE` optional extra CA); record `S3PushState` in `AppState.last_push`; return `{"ok":true,"file_name","push","result"}` | 200; 400 validation or invalid CA file; 413 path file > 64 MiB; 502 transport/protocol/TLS/non-2xx error |
 | `GET/POST /api/assets`, `DELETE /api/assets/{name}` | List `data/assets/`, decode standard base64 and write validated name (decoded cap 5 MiB), delete by name | 200/201; 400 bad name/base64; 404 missing; 413 too large |
 | `GET/POST /api/schedules`, `DELETE /api/schedules/{id}` | List/create/delete scheduled activations; `channel_id` must exist, `start_ms` non-negative integer, `note` optional string; objects include `fired` (new schedules `false`) | 200/201; 400 bad input; 404 missing channel/schedule |
@@ -451,7 +461,7 @@ group with `Workers`, `SNMP` and `Protocol Console` (opens the command console d
 | Packages / Outputs | `/api/outputs/config` (GET/PUT) | Live Mode/Bucket/Endpoint/Access key/Secret key (hidden), validation status, edit/validate/reset form with `Save` sending PUT (stored via `outputs.rs` validation; server errors shown), `Preview Package` resolved-target summary including variant files, master playlist and a standards-compliant QR code with an L/M/Q/H error-correction selector, and `S3 Push state hints` |
 | Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete}` | Channel list/detail with legal-only lifecycle actions, `Configure Channel` create + edit dialog (all metadata fields enabled), `Schedule Channel Activation`, live `Program` tab and `Packages` tab with configured output/preview |
 | Workers, SNMP | `/api/workers`, `/api/snmp` | Diagnostics copies of the workers panel and SNMP panel (SNMP also embedded in Settings → Advanced); a 404 on `/api/snmp` shows "route absent" |
-| Settings | `/api/settings` (GET/POST) | Seven editable tabs: Network Configuration (interface/ports + reference port map), External Resources (draft list + asset Browse), Notifications, Thumbnails, Social Media Accounts (draft list), Audio Descriptions (draft list), Advanced (log level/debug, live SNMP, console/screen shortcuts). Save validates and posts the complete document; no demo-only behavior |
+| Settings | `/api/settings` (GET/POST), `/api/webhooks*` (GET/POST/PUT/DELETE, test, deliveries) | Eight editable tabs: Network Configuration (interface/ports + reference port map), External Resources (draft list + asset Browse), Notifications, Webhooks (subscription form with name/URL/write-only secret/enabled/event checkboxes, subscription list with Edit/Test delivery/Remove and persisted stats, Recent deliveries table with status/attempts/HTTP/detail and Refresh, backed by `/api/webhooks*`; English + `zh-Hant` strings), Thumbnails, Social Media Accounts (draft list), Audio Descriptions (draft list), Advanced (log level/debug, live SNMP, console/screen shortcuts). Save validates and posts the complete seven-section settings document; the Webhooks tab uses its own CRUD routes; no demo-only behavior |
 | Schedule Channel Activation / Configure Channel Event | `/api/schedules` (GET/POST/DELETE) | Clickable month calendar with schedule markers and selected-day note, quick add form (channel/date/time/note), live `Scheduled Streams` list with Delete, and a functional Configure Channel Event dialog (channel, Start/End, Title, Schedule repeat, Weekdays, Event Time, Range) that validates ranges, sends structured recurrence fields and `tz_offset_minutes` derived from the browser timezone offset, and displays the offset label for non-UTC schedules |
 | Assets dialog | `/api/assets` (GET/POST/DELETE) | File input read with `FileReader.readAsDataURL`, base64 sent to POST, live asset list with sizes and per-item Remove; opened from the overflow menu, Programs → Browse and Settings → External Resources |
 | Change Password / About | `/api/password`, `/api/session`, `/api/auth`, live counts | Server password change for stored accounts (verifies current password, stores fresh PBKDF2 hash, revokes all sessions and adopts the new token; explains the demo fallback when the user store is empty); About shows own product/version/service, runtime counts, live auth mode and session status, license note and local documents |
@@ -738,7 +748,7 @@ Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
 | `src/ui.rs` | `asset_table_maps_documented_paths_only` | `asset_for()` maps only `/`, `/index.html`, `/ui/app.js`, `/ui/style.css`; assets are non-empty with expected content types |
 | `src/ui.rs` | `assets_are_self_contained_and_own_branded` | Index contains own product name, SVG logo and asset links; no external URLs/fonts/CDNs/`@import`; vanilla same-origin `fetch`, 1500 ms polling, no `WebSocket`/`XMLHttpRequest` |
 | `src/ui.rs` | `navigation_follows_spa_route_order_and_keeps_diagnostics` | Left nav has `Sources`, `Programs`, `Encoders`, `Packages`, `Channels` in order with matching hash routes, then `Workers`/`SNMP` diagnostics and the `Protocol Console` entry; seven screen sections present |
-| `src/ui.rs` | `shell_menu_screens_and_dialogs_carry_documented_labels` | Sign In, account/system menu, screen, Configure Channel, Schedule dialogs, S3 hints, seven Settings tabs in order, reference port map and new functional form/control IDs are present; Upload Assets and all controls are enabled; no `Planned`/`not available in this build`/`Save (demo)` copy or static `disabled` controls |
+| `src/ui.rs` | `shell_menu_screens_and_dialogs_carry_documented_labels` | Sign In, account/system menu, screen, Configure Channel, Schedule dialogs, S3 hints, eight Settings tabs in order (Webhooks added in M2 P1), reference port map and new functional form/control IDs are present; Upload Assets and all controls are enabled; no `Planned`/`not available in this build`/`Save (demo)` copy or static `disabled` controls |
 | `src/ui.rs` | `app_js_implements_auth_gate_navigation_and_aligned_dialogs` | `app.js` uses `sessionStorage`, the `admin` gate, `#/signin` + `/live/*` routes, showModal dialogs, source/program/asset/schedule/settings/outputs/import handlers, real `POST /api/command` console, export/log handlers and only same-origin `fetchJson('/...')` targets; no `innerHTML`, no `new WebSocket` |
 | `src/store.rs` | `base64_decodes_standard_vectors_and_rejects_malformed_input` | Standard base64 vectors, optional padding/whitespace and malformed input rejection |
 | `src/store.rs` | `source_store_crud_and_validation` / `program_store_crud_and_validation` | Store CRUD, normalization, validation and not-found errors |
@@ -849,3 +859,99 @@ Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
   `rustls-pemfile` 2.2 and dev-dependency `rcgen` 0.13 plus 38 resolved transitive packages (all
   permissive); `THIRD_PARTY_NOTICES.md` and `licenses/rust/` list versions, license expressions,
   usage and copied license texts for all 84 lockfile packages.
+
+## M2 P1 round: signed outbound webhooks and RTMPS/RIST peer verification (2026-12-19)
+
+- **Module `src/webhooks.rs` (new)**: `WebhookStore` is a cloneable `Arc<Mutex<WebhookInner>>`
+  shared handle held in `AppState.webhooks` (Default and `from_persist_json`). Inner state:
+  `subscriptions` (`WebhookSubscription`: id, validated name, URL, secret, normalized event
+  filter, enabled, created/updated ms, `WebhookStats`), monotonic `next_id`, bounded `VecDeque`
+  delivery log (newest first, max 200, entries never include secrets or signatures) and a lazy
+  `SyncSender<DeliveryJob>` (bounded `sync_channel(256)`). `snapshot_json`/`from_snapshot_json`
+  serialize `{"next_id","items"}` (items include secret + stats for persistence only); public
+  JSON (`to_public_json`) replaces the secret with `has_secret: true`. URL validation requires a
+  lowercase `http://`/`https://` scheme, non-empty host, valid port, no userinfo/fragment/
+  whitespace/control/backslash/non-ASCII; events must be `"*"` or a non-empty subset of
+  `KNOWN_EVENTS`; secrets are 8..=256 non-control characters.
+- **Envelope, signing, transport**: `build_envelope` emits `{"id","type","timestamp",
+  "timestamp_ms","data"}` (RFC 3339 ms via chrono, 64 KiB bound); `signature_header` uses the
+  existing pure-std `sigv4::hmac_sha256`/`hex_encode` (no new dependencies) producing
+  `X-OCStream-Signature: sha256=<hex>` over the exact body bytes. `build_request` adds
+  `X-OCStream-Event`, `X-OCStream-Delivery`, `X-OCStream-Timestamp`, `X-OCStream-Attempt`,
+  `Content-Type`, `Content-Length`, `User-Agent` and `Connection: close`. `attempt_delivery` uses
+  `TcpStream` for `http://` and `rustls::StreamOwned` (`s3push::build_tls_client_config`,
+  `s3push::tls_ca_file_path`, shared `looks_like_tls_error`/`tls_error_detail`) for `https://`;
+  connect/read/write timeouts are 5 s (`DELIVERY_TIMEOUT`), response header reads are capped at
+  16 KiB, status-only parsing, no redirects. Status classification: 2xx delivered; 429/5xx
+  retryable; all other non-2xx final. `deliver_with_retries` performs at most 3 attempts, sleeping
+  `RETRY_BACKOFF_MS` = 200 ms then 500 ms between retryable failures; transport errors are
+  retryable; an invalid CA file fails without retry. `WebhookInner::apply_outcome` updates stats
+  and prepends the log entry (truncated to 200); queue overflow records a `dropped` outcome via
+  `enqueue_locked`.
+- **Worker model**: the first enqueue starts a single named thread (`ocstream-webhooks`) owning
+  the `Receiver` and a `Weak` to the inner state; it exits when the store is dropped. `emit`
+  locks the store only to snapshot matching enabled subscriptions/secret copies and `try_send`
+  jobs (bodies serialized once, one delivery id per target), so no lock is held during network
+  I/O and callers never block on delivery. `enqueue_test` bypasses enabled/filter and returns the
+  delivery id, event id and envelope. `deliveries_json` filters by webhook id and applies the
+  clamped limit; queue/worker/log are runtime-only.
+- **Persistence/rollback**: `AppState::to_persist_json` adds `"webhooks"`;
+  `from_persist_json` treats a missing/null section as an empty store and validates present
+  entries (positive unique ids, name/url/secret/events/enabled types and rules, stats fields,
+  monotonic `next_id`). `route_with_token` captures `snapshot_persist()` before a persistable
+  mutation and calls `restore_persist()` together with the normal `AppState` rollback when
+  `state.save()` fails.
+- **HTTP routes** (`src/http.rs`): `list_webhooks_route`, `create_webhook_route`,
+  `get_webhook_route`, `update_webhook_route`, `remove_webhook_route`, `test_webhook_route`,
+  `webhook_deliveries_route`, `webhook_events_route` with `parse_webhook_id`,
+  `parse_webhook_events_field`, `query_value` and `is_reserved_webhook_segment`; `known_path`
+  includes the new paths; all `/api/webhooks*` routes are covered by the existing REST token
+  auth gate. Error mapping: `WebhookError::Invalid` -> 400, `NotFound` -> 404, reserved literal
+  ids on update/delete -> 405.
+- **Event wiring**: `materialize_package` emits `package.materialization.completed` (package id,
+  type, directory, files, count) / `.failed` (package id, type, error). `create_channel` emits
+  `channel.created`; `channel_action` emits `channel.started` / `.stopped` with the channel JSON.
+  `live_publish_start_route` emits `live.publish.started` with `{"job": job}` on accept and
+  `live.publish.failed` with stage/request fingerprint/error on validation or start failures.
+  `src/live_publish.rs` adds `PublishEvent` (`Completed`/`Failed`/`Stopped`) and
+  `PublishEventSink = Arc<dyn Fn(PublishEvent, Value) + Send + Sync>` stored in
+  `PublisherTable.event_sink` (installed by `LivePublisher::set_event_sink`). `Job::refresh`
+  returns the transition when it leaves `Running` (natural exit -> Completed/Failed,
+  try_wait error -> Failed, timeout watchdog -> Failed after `terminate(TimedOut)`), and
+  `refresh_all`/`status_json`/`stop`/`cancel`/`stop_all`/watchdog emit it while holding the table
+  lock (the sink must not call back into the publisher; `webhooks::live_publish_event_sink`
+  only enqueues). `live_publisher_with_webhooks` wires the sink for every `AppState` created via
+  `Default`/`from_persist_json`. Stop/cancel emit `Stopped`; already-finished stop/cancel emit
+  nothing.
+- **RTMPS/RIST**: `PublishRequest` gains optional `tls_ca_file` (accepted only for `rtmps`,
+  readable regular file, no whitespace/control, <= 1024 chars); `build_args` appends
+  `-ca_file <path>` after `-f flv` and before the target. `tests/live_publish_test.rs` adds
+  `generate_pki`, `rtmps_server_config`, `run_rtmps_proxy_connection` (a single-connection
+  in-process `rustls` TLS terminator pumping binary plaintext RTMP both ways with bounded polling
+  and recording negotiated version/handshake kind) and `spawn_rtmps_proxy`, used by
+  `live_publish_rtmps_and_rist_real_loopback_peers`. Rationale: installed ffmpeg 9.0.2
+  (`--enable-gnutls --enable-librist --enable-libsrt`) rejects `-listen 1 -i rtmps://...` with
+  `rtmp_listen not available for rtmps` and verifies the peer certificate (self-signed test peer
+  fails with `Peer certificate failed verification` unless the CA is passed with `-ca_file`),
+  hence the local TLS terminator + `tls_ca_file`; RIST uses ffmpeg's librist listener directly.
+- **UI**: `ui/index.html` adds the eighth `Webhooks` settings tab/panel (`webhook-form`,
+  `webhook-events`, `webhook-list`, `webhook-deliveries-table`, `webhook-refresh`), `ui/app.js`
+  adds `renderWebhookEvents`, `renderWebhooks`, `loadWebhooks`, `resetWebhookForm`,
+  `editWebhook`, `saveWebhook`, `testWebhook`, `removeWebhook` (DOM nodes via `el()`, no
+  `innerHTML`), opens/refreshes the tab from Settings, and adds `zh-Hant` dictionary entries
+  and dynamic rules for the new labels/messages; `ui/style.css` adds `.fieldset-plain`,
+  `.check-grid`, `.webhook-events`. `src/ui.rs` tests expect eight tabs in order and assert the
+  new markers/translations.
+- **Licensing**: no new crates; `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY_NOTICES.md` and
+  `licenses/` are unchanged (HMAC-SHA256 and hex come from existing `sigv4.rs`; HTTPS reuses
+  existing `rustls`/`rustls-native-certs`/`rustls-pemfile`; tests reuse dev-dependency `rcgen`).
+- **Verification**: `tests/webhooks_test.rs` (6 tests) and the new
+  `tests/live_publish_test.rs::live_publish_rtmps_and_rist_real_loopback_peers`, plus unit tests
+  in `src/webhooks.rs` (URL/validation rules, RFC 4231 HMAC vector, store CRUD/redaction,
+  snapshot round-trip/validation, event filtering, bounded log) and `src/live_publish.rs`
+  (`tls_ca_file` validation/argv tests).
+- **Remaining gaps**: no durable outbox or dead-letter store (queued/in-flight deliveries and
+  the 200-entry log are lost on restart; delivery is at-least-once per queued job without
+  cross-restart ordering), redirects are not followed, stats persistence waits for the next
+  state save, and there is no verification-disable switch for RTMPS (custom private CAs must be
+  passed per job with `tls_ca_file`).

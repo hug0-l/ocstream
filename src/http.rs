@@ -79,6 +79,7 @@ use crate::store::{
 };
 use crate::ui::{self, UiAsset};
 use crate::users::{self, AuthSettings, SessionLookup, SessionStore, TokenAuth, UserError, UserStore};
+use crate::webhooks::{self, WebhookCreate, WebhookError, WebhookPatch, WebhookStore};
 
 /// Environment variable overriding the state file path used by `serve`/`serve-ws`.
 pub const STATE_PATH_ENV: &str = "OCSTREAM_STATE_PATH";
@@ -141,13 +142,28 @@ pub struct AppState {
     pub push_queue: PushDaemon,
     /// Bounded outbound live publisher jobs (runtime only, not persisted).
     pub live_publisher: LivePublisher,
+    /// Outbound event webhook subscriptions, delivery stats and bounded
+    /// runtime delivery log. Subscriptions + stats are persisted in the state
+    /// file; the log and delivery worker queue are runtime-only. Cloneable
+    /// shared handle.
+    pub webhooks: WebhookStore,
     /// State file written after every successful mutating route/command.
     /// `None` keeps the state purely in memory (used by `AppState::new()`).
     state_path: Option<PathBuf>,
 }
 
+/// Build a live publisher whose terminal transitions (`completed`, `failed`,
+/// `stopped`) are emitted through `webhooks`.
+fn live_publisher_with_webhooks(webhooks: &WebhookStore) -> LivePublisher {
+    let publisher = LivePublisher::new();
+    publisher.set_event_sink(webhooks::live_publish_event_sink(webhooks.clone()));
+    publisher
+}
+
 impl Default for AppState {
     fn default() -> Self {
+        let webhooks = WebhookStore::new();
+        let live_publisher = live_publisher_with_webhooks(&webhooks);
         Self {
             channels: ChannelManager::new(),
             outputs: S3OutputConfig::default(),
@@ -168,7 +184,8 @@ impl Default for AppState {
             auth: AuthSettings::default(),
             sessions: SessionStore::new(),
             push_queue: PushDaemon::new(),
-            live_publisher: LivePublisher::new(),
+            live_publisher,
+            webhooks,
             state_path: None,
         }
     }
@@ -303,6 +320,7 @@ impl AppState {
             "oids": self.oids.to_json(),
             "users": self.users.snapshot_json(),
             "auth": self.auth.to_json(),
+            "webhooks": self.webhooks.snapshot_json(),
         })
     }
 
@@ -412,6 +430,14 @@ impl AppState {
             None | Some(Value::Null) => AuthSettings::default(),
             Some(value) => AuthSettings::from_json(value).map_err(|err| format!("auth: {err}"))?,
         };
+        // `webhooks` is optional on load for state files written before the
+        // webhook subscription store existed (defaults to an empty store).
+        let webhooks = match obj.get("webhooks") {
+            None | Some(Value::Null) => WebhookStore::new(),
+            Some(value) => WebhookStore::from_snapshot_json(value)
+                .map_err(|err| format!("webhooks: {err}"))?,
+        };
+        let live_publisher = live_publisher_with_webhooks(&webhooks);
 
         Ok(Self {
             channels,
@@ -433,7 +459,8 @@ impl AppState {
             auth,
             sessions: SessionStore::new(),
             push_queue: PushDaemon::new(),
-            live_publisher: LivePublisher::new(),
+            live_publisher,
+            webhooks,
             state_path: None,
         })
     }
@@ -702,6 +729,9 @@ pub fn route_with_token(
 
     // Only pay for a rollback snapshot when the request can actually persist.
     let backup = state.state_path().map(|_| state.clone());
+    // `WebhookStore` clones share one handle, so capture its persisted
+    // subscriptions separately to roll them back on a failed state save.
+    let webhook_backup = state.state_path().map(|_| state.webhooks.snapshot_persist());
     let (status, value) = route_inner(state, method, path, body, auth_token);
     let success = (200..300).contains(&status);
     let mutated = if is_tick {
@@ -716,6 +746,9 @@ pub fn route_with_token(
         if let Err(err) = state.save() {
             if let Some(backup) = backup {
                 *state = backup;
+                if let Some(snapshot) = webhook_backup.clone() {
+                    state.webhooks.restore_persist(snapshot);
+                }
                 // Clones share the child-process table; terminate any worker
                 // spawned by the rolled-back request.
                 state.channels.reconcile_processes();
@@ -888,6 +921,21 @@ fn route_inner(
         ("GET", ["api", "session"]) => session_route(state, auth_token),
         ("GET", ["api", "push", "queue"]) => push_queue_status_route(state),
         ("POST", ["api", "push", "queue", "process"]) => push_queue_process_route(state, body),
+        ("GET", ["api", "webhooks"]) => list_webhooks_route(state),
+        ("POST", ["api", "webhooks"]) => create_webhook_route(state, body),
+        ("GET", ["api", "webhooks", "events"]) => webhook_events_route(),
+        ("GET", ["api", "webhooks", "deliveries"]) => {
+            webhook_deliveries_route(state, None, path)
+        }
+        ("GET", ["api", "webhooks", id]) => get_webhook_route(state, id),
+        ("PUT", ["api", "webhooks", id]) | ("POST", ["api", "webhooks", id]) => {
+            update_webhook_route(state, id, body)
+        }
+        ("DELETE", ["api", "webhooks", id]) => remove_webhook_route(state, id),
+        ("POST", ["api", "webhooks", id, "test"]) => test_webhook_route(state, id, body),
+        ("GET", ["api", "webhooks", id, "deliveries"]) => {
+            webhook_deliveries_route(state, Some(id), path)
+        }
         ("GET", ["api", "live", "publish"]) => (200, state.live_publisher.list_json()),
         ("POST", ["api", "live", "publish"]) => live_publish_start_route(state, body),
         ("GET", ["api", "live", "publish", id]) => live_publish_status_route(state, id),
@@ -953,8 +1001,18 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "session"]
             | ["api", "push", "queue"]
             | ["api", "push", "queue", "process"]
+            | ["api", "webhooks"]
+            | ["api", "webhooks", "events"]
+            | ["api", "webhooks", "deliveries"]
             | ["api", "live", "publish"]
             | ["api", "command"]
+    ) || matches!(
+        parts,
+        ["api", "webhooks", id] if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "webhooks", id, "test"] | ["api", "webhooks", id, "deliveries"]
+            if id.parse::<u32>().is_ok()
     ) || matches!(
         parts,
         ["api", "live", "publish", id]
@@ -1501,6 +1559,288 @@ fn push_queue_process_route(state: &mut AppState, body: &str) -> (u16, Value) {
     (200, report)
 }
 
+/* ------------------------------------------------------------------------- */
+/* Outbound event webhooks                                                   */
+/* ------------------------------------------------------------------------- */
+
+fn parse_webhook_id(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| {
+            (
+                400,
+                json!({ "error": format!("invalid webhook id '{id_text}'") }),
+            )
+        })
+}
+
+fn webhook_error_response(err: WebhookError) -> (u16, Value) {
+    match err {
+        WebhookError::Invalid(message) => (400, json!({ "error": message })),
+        WebhookError::NotFound(id) => (404, json!({ "error": format!("webhook {id} not found") })),
+    }
+}
+
+fn webhook_events_route() -> (u16, Value) {
+    (
+        200,
+        json!({
+            "ok": true,
+            "events": webhooks::KNOWN_EVENTS,
+            "test_event": webhooks::TEST_EVENT,
+            "signature_header": webhooks::SIGNATURE_HEADER,
+            "events_headers": [
+                webhooks::EVENT_HEADER,
+                webhooks::DELIVERY_HEADER,
+                webhooks::TIMESTAMP_HEADER,
+            ],
+        }),
+    )
+}
+
+/// Parse the `events` filter field. `events` may be an array of event type
+/// strings or a single string; it defaults to `["*"]` on create.
+fn parse_webhook_events_field(
+    obj: &Map<String, Value>,
+    default_all: bool,
+) -> Result<Option<Vec<String>>, (u16, Value)> {
+    match obj.get("events") {
+        None | Some(Value::Null) => Ok(if default_all {
+            Some(vec!["*".to_string()])
+        } else {
+            None
+        }),
+        Some(Value::String(text)) => Ok(Some(vec![text.clone()])),
+        Some(Value::Array(items)) => {
+            let mut events = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(text) => events.push(text.clone()),
+                    _ => {
+                        return Err((
+                            400,
+                            json!({ "error": "field 'events' must contain event type strings" }),
+                        ))
+                    }
+                }
+            }
+            Ok(Some(events))
+        }
+        Some(_) => Err((
+            400,
+            json!({ "error": "field 'events' must be an array of event type strings" }),
+        )),
+    }
+}
+
+/// `GET /api/webhooks` — list redacted subscriptions, known events and
+/// delivery semantics bounds.
+fn list_webhooks_route(state: &AppState) -> (u16, Value) {
+    (200, state.webhooks.list_json())
+}
+
+/// `POST /api/webhooks` — create a subscription.
+///
+/// Body: `{"name","url","secret","events"?:["*"|event...],"enabled"?:bool}`.
+/// The signing secret is required on create and never returned by the API.
+fn create_webhook_route(state: &AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(value) => value.to_string(),
+        Err(err) => return err,
+    };
+    let url = match parse_required_string(&obj, "url") {
+        Ok(value) => value.to_string(),
+        Err(err) => return err,
+    };
+    let secret = match parse_required_string(&obj, "secret") {
+        Ok(value) => value.to_string(),
+        Err(err) => return err,
+    };
+    let events = match parse_webhook_events_field(&obj, true) {
+        Ok(Some(events)) => events,
+        Ok(None) => vec!["*".to_string()],
+        Err(err) => return err,
+    };
+    let enabled = match obj.get("enabled") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return (400, json!({ "error": "field 'enabled' must be a boolean" })),
+    };
+    match state.webhooks.create(
+        WebhookCreate {
+            name,
+            url,
+            secret,
+            events,
+            enabled,
+        },
+        now_epoch_ms(),
+    ) {
+        Ok(webhook) => (201, json!({ "ok": true, "webhook": webhook })),
+        Err(err) => webhook_error_response(err),
+    }
+}
+
+/// `GET /api/webhooks/{id}` — one redacted subscription.
+fn get_webhook_route(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_webhook_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.webhooks.get_json(id) {
+        Some(webhook) => (200, json!({ "ok": true, "webhook": webhook })),
+        None => (404, json!({ "error": format!("webhook {id} not found") })),
+    }
+}
+
+fn is_reserved_webhook_segment(id_text: &str) -> bool {
+    matches!(id_text, "events" | "deliveries")
+}
+
+/// `PUT/POST /api/webhooks/{id}` — partial update. Omitted or blank `secret`
+/// preserves the stored signing secret; a non-empty `secret` rotates it.
+fn update_webhook_route(state: &AppState, id_text: &str, body: &str) -> (u16, Value) {
+    if is_reserved_webhook_segment(id_text) {
+        return (405, json!({ "error": "method not allowed" }));
+    }
+    let id = match parse_webhook_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let mut patch = WebhookPatch::default();
+    match obj.get("name") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => patch.name = Some(text.clone()),
+        Some(_) => return (400, json!({ "error": "field 'name' must be a string" })),
+    }
+    match obj.get("url") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => patch.url = Some(text.clone()),
+        Some(_) => return (400, json!({ "error": "field 'url' must be a string" })),
+    }
+    match obj.get("secret") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) if text.trim().is_empty() => {}
+        Some(Value::String(text)) => patch.secret = Some(text.clone()),
+        Some(_) => return (400, json!({ "error": "field 'secret' must be a string" })),
+    }
+    match parse_webhook_events_field(&obj, false) {
+        Ok(events) => patch.events = events,
+        Err(err) => return err,
+    }
+    match obj.get("enabled") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(flag)) => patch.enabled = Some(*flag),
+        Some(_) => return (400, json!({ "error": "field 'enabled' must be a boolean" })),
+    }
+    match state.webhooks.update(id, patch, now_epoch_ms()) {
+        Ok(webhook) => (200, json!({ "ok": true, "webhook": webhook })),
+        Err(err) => webhook_error_response(err),
+    }
+}
+
+/// `DELETE /api/webhooks/{id}` — remove a subscription.
+fn remove_webhook_route(state: &AppState, id_text: &str) -> (u16, Value) {
+    if is_reserved_webhook_segment(id_text) {
+        return (405, json!({ "error": "method not allowed" }));
+    }
+    let id = match parse_webhook_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.webhooks.remove(id) {
+        Some(removed) => (200, json!({ "ok": true, "id": id, "removed": removed })),
+        None => (404, json!({ "error": format!("webhook {id} not found") })),
+    }
+}
+
+/// `POST /api/webhooks/{id}/test` — enqueue a `webhook.test` delivery to one
+/// subscription (works even when disabled; returns `202` with the delivery id
+/// and envelope; delivery completes asynchronously in the background worker).
+fn test_webhook_route(state: &AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id = match parse_webhook_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let mut note: Option<String> = None;
+    if !body.trim().is_empty() {
+        let obj = match parse_body_object(body) {
+            Ok(obj) => obj,
+            Err(err) => return err,
+        };
+        match obj.get("note") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => note = Some(text.clone()),
+            Some(_) => return (400, json!({ "error": "field 'note' must be a string" })),
+        }
+    }
+    match state.webhooks.enqueue_test(id, note.as_deref()) {
+        Ok(reply) => (202, reply),
+        Err(err) => webhook_error_response(err),
+    }
+}
+
+fn query_value<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = path.split_once('?')?;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == key {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// `GET /api/webhooks/deliveries` and `GET /api/webhooks/{id}/deliveries` —
+/// bounded in-memory delivery log, newest first. Optional `?limit=N`
+/// (clamped to `1..=200`, default 50).
+fn webhook_deliveries_route(
+    state: &AppState,
+    webhook_id_text: Option<&str>,
+    path: &str,
+) -> (u16, Value) {
+    let webhook_id = match webhook_id_text {
+        Some(text) => {
+            let id = match parse_webhook_id(text) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            if state.webhooks.get_json(id).is_none() {
+                return (404, json!({ "error": format!("webhook {id} not found") }));
+            }
+            Some(id)
+        }
+        None => None,
+    };
+    let limit = match query_value(path, "limit") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                return (
+                    400,
+                    json!({ "error": "query parameter 'limit' must be a positive integer" }),
+                )
+            }
+        },
+    };
+    let mut value = state.webhooks.deliveries_json(webhook_id, limit);
+    if let Some(id) = webhook_id {
+        value["webhook_id"] = json!(id);
+    }
+    (200, value)
+}
+
 /// Map live publisher errors to HTTP status and a JSON error envelope.
 fn live_publish_error_response(err: LivePublishError) -> (u16, Value) {
     let status = match &err {
@@ -1534,8 +1874,32 @@ fn parse_live_publish_id(id_text: &str) -> Result<u32, (u16, Value)> {
 /// "name"?: "...", "encode"?: {...}}`. Starts a bounded outbound ffmpeg
 /// publish job; returns HTTP 201 with the job snapshot (pid, status, args,
 /// stderr). Capacity exhaustion returns 429, validation errors 400.
+fn emit_publish_failed(state: &AppState, data: Value) {
+    state
+        .webhooks
+        .emit(webhooks::EVENT_LIVE_PUBLISH_FAILED, data);
+}
+
+/// Best-effort protocol/target/name extraction from a raw publish body, used
+/// for `live.publish.failed` events when request validation fails.
+fn raw_publish_identity(value: &Value) -> Value {
+    let target = live_publish::TARGET_KEYS
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .or_else(|| value.get("target").and_then(Value::as_str));
+    json!({
+        "protocol": value.get("protocol").and_then(Value::as_str),
+        "target": target,
+        "name": value.get("name").and_then(Value::as_str),
+    })
+}
+
 fn live_publish_start_route(state: &AppState, body: &str) -> (u16, Value) {
     if body.trim().is_empty() {
+        emit_publish_failed(
+            state,
+            json!({ "stage": "validate", "error": "request body is empty" }),
+        );
         return (
             400,
             json!({ "ok": false, "error": "request body is empty" }),
@@ -1544,30 +1908,64 @@ fn live_publish_start_route(state: &AppState, body: &str) -> (u16, Value) {
     let value: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(err) => {
+            let message = format!("invalid JSON: {err}");
+            emit_publish_failed(
+                state,
+                json!({ "stage": "validate", "error": message }),
+            );
             return (
                 400,
-                json!({ "ok": false, "error": format!("invalid JSON: {err}") }),
-            )
+                json!({ "ok": false, "error": message }),
+            );
         }
     };
     let request = match live_publish::PublishRequest::from_json(&value) {
         Ok(request) => request,
-        Err(message) => return (400, json!({ "ok": false, "error": message })),
+        Err(message) => {
+            let mut data = raw_publish_identity(&value);
+            data["stage"] = json!("validate");
+            data["error"] = json!(message);
+            emit_publish_failed(state, data);
+            return (400, json!({ "ok": false, "error": message }));
+        }
     };
+    let request_data = json!({
+        "protocol": request.protocol.as_str(),
+        "target": request.target,
+        "name": request.name,
+        "package_id": request.package_id,
+    });
     if let Some(package_id) = request.package_id {
         if state.packages.get(package_id).is_none() {
+            let message = format!("package {package_id} not found");
+            let mut data = request_data.clone();
+            data["stage"] = json!("validate");
+            data["error"] = json!(message);
+            emit_publish_failed(state, data);
             return (
                 400,
                 json!({
                     "ok": false,
-                    "error": format!("package {package_id} not found"),
+                    "error": message,
                 }),
             );
         }
     }
     match state.live_publisher.start(&request) {
-        Ok(job) => (201, json!({ "ok": true, "job": job })),
-        Err(err) => live_publish_error_response(err),
+        Ok(job) => {
+            state.webhooks.emit(
+                webhooks::EVENT_LIVE_PUBLISH_STARTED,
+                json!({ "job": job }),
+            );
+            (201, json!({ "ok": true, "job": job }))
+        }
+        Err(err) => {
+            let mut data = request_data;
+            data["stage"] = json!("start");
+            data["error"] = json!(err.to_string());
+            emit_publish_failed(state, data);
+            live_publish_error_response(err)
+        }
     }
 }
 
@@ -2041,6 +2439,9 @@ fn create_channel(state: &mut AppState, body: &str) -> (u16, Value) {
                 .get(id)
                 .map(|channel| channel.to_json())
                 .unwrap_or(Value::Null);
+            state
+                .webhooks
+                .emit(webhooks::EVENT_CHANNEL_CREATED, json!({ "channel": channel }));
             (201, json!({ "ok": true, "id": id, "channel": channel }))
         }
         Err(ChannelError::InvalidInput(message)) => (400, json!({ "error": message })),
@@ -4376,20 +4777,41 @@ fn materialize_package(state: &AppState, id_text: &str) -> (u16, Value) {
                 .iter()
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
                 .collect();
+            let directory = base.join(id.to_string()).to_string_lossy().replace('\\', "/");
+            state.webhooks.emit(
+                webhooks::EVENT_PACKAGE_MATERIALIZATION_COMPLETED,
+                json!({
+                    "package_id": id,
+                    "package_type": package.package_type.as_str(),
+                    "directory": directory,
+                    "files": files,
+                    "file_count": files.len(),
+                }),
+            );
             (
                 200,
                 json!({
                     "ok": true,
                     "id": id,
                     "package_type": package.package_type.as_str(),
-                    "directory": base.join(id.to_string()).to_string_lossy().replace('\\', "/"),
+                    "directory": directory,
                     "files": files,
                     "written": files,
                     "package": package.to_json(),
                 }),
             )
         }
-        Err(message) => (500, json!({ "error": message })),
+        Err(message) => {
+            state.webhooks.emit(
+                webhooks::EVENT_PACKAGE_MATERIALIZATION_FAILED,
+                json!({
+                    "package_id": id,
+                    "package_type": package.package_type.as_str(),
+                    "error": message,
+                }),
+            );
+            (500, json!({ "error": message }))
+        }
     }
 }
 
@@ -4815,12 +5237,23 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
                 // are returned alongside it.
                 let workers = state.channels.workers_for_channel_json(id);
                 let pipeline = state.channels.pipeline_json(id);
+                let channel_json = channel.to_json();
+                let event_type = match action {
+                    "start" => Some(webhooks::EVENT_CHANNEL_STARTED),
+                    "stop" => Some(webhooks::EVENT_CHANNEL_STOPPED),
+                    _ => None,
+                };
+                if let Some(event_type) = event_type {
+                    state
+                        .webhooks
+                        .emit(event_type, json!({ "channel": channel_json }));
+                }
                 (
                     200,
                     json!({
                         "ok": true,
                         "state": channel.state.as_str(),
-                        "channel": channel.to_json(),
+                        "channel": channel_json,
                         "workers": workers,
                         "pipeline": pipeline,
                     }),

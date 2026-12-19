@@ -56,6 +56,41 @@ pub const MAX_STDERR_BYTES: usize = 8 * 1024;
 /// Target keys recognised in package/variant config as a publish destination.
 pub const TARGET_KEYS: [&str; 4] = ["target", "publish_url", "destination_url", "rtmp_url"];
 
+/// Terminal live publish lifecycle transitions delivered to the optional
+/// publisher event sink (wired to outbound webhooks by the HTTP layer).
+/// `started` is emitted by the HTTP route when a job is accepted; the
+/// publisher emits the terminal transitions from its watchdog/refresh/stop/
+/// cancel paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishEvent {
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl PublishEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PublishEvent::Completed => "live.publish.completed",
+            PublishEvent::Failed => "live.publish.failed",
+            PublishEvent::Stopped => "live.publish.stopped",
+        }
+    }
+}
+
+/// Callback invoked with the terminal event and the job snapshot JSON.
+/// It is called while the publisher table lock is held and must not block or
+/// call back into [`LivePublisher`]; the webhook sink only enqueues in memory.
+pub type PublishEventSink = Arc<dyn Fn(PublishEvent, Value) + Send + Sync>;
+
+fn emit_publish_events(sink: &Option<PublishEventSink>, events: Vec<(PublishEvent, Value)>) {
+    if let Some(sink) = sink {
+        for (event, snapshot) in events {
+            sink(event, snapshot);
+        }
+    }
+}
+
 fn ffmpeg_bin() -> String {
     std::env::var(FFMPEG_ENV)
         .ok()
@@ -230,6 +265,9 @@ pub struct PublishRequest {
     pub encode: EncodeOptions,
     pub package_id: Option<u32>,
     pub name: Option<String>,
+    /// Optional PEM CA bundle passed to ffmpeg as `-ca_file` for `rtmps`
+    /// targets (added on top of the ffmpeg TLS stack's default trust).
+    pub tls_ca_file: Option<String>,
 }
 
 fn validate_no_control_whitespace(value: &str, field: &str) -> Result<(), String> {
@@ -560,6 +598,32 @@ impl PublishRequest {
             }
             Some(_) => return Err("field 'name' must be a string".into()),
         };
+        let tls_ca_file = match obj.get("tls_ca_file") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if protocol != PublishProtocol::Rtmps {
+                        return Err(
+                            "field 'tls_ca_file' is only supported for protocol 'rtmps'".into()
+                        );
+                    }
+                    validate_no_control_whitespace(&trimmed, "tls_ca_file")?;
+                    if trimmed.len() > 1024 {
+                        return Err("tls_ca_file must be at most 1024 characters".into());
+                    }
+                    if !Path::new(&trimmed).is_file() {
+                        return Err(format!(
+                            "tls_ca_file '{trimmed}' does not exist or is not a regular file"
+                        ));
+                    }
+                    Some(trimmed)
+                }
+            }
+            Some(_) => return Err("field 'tls_ca_file' must be a string".into()),
+        };
 
         Ok(Self {
             protocol,
@@ -573,6 +637,7 @@ impl PublishRequest {
             encode,
             package_id,
             name,
+            tls_ca_file,
         })
     }
 
@@ -652,6 +717,11 @@ impl PublishRequest {
             "-f".into(),
             self.protocol.muxer().into(),
         ]);
+        if let Some(ca_file) = &self.tls_ca_file {
+            // Output option consumed by ffmpeg's rtmps/tls protocol stack.
+            args.push("-ca_file".into());
+            args.push(ca_file.clone());
+        }
         args.push(self.target.clone());
         Ok(args)
     }
@@ -753,39 +823,48 @@ struct Job {
 
 impl Job {
     /// Poll the child if still running, updating status on natural exit or
-    /// timeout. Also reaps a timed-out child.
-    fn refresh(&mut self) {
-        if self.status == JobStatus::Running {
-            let wait_result = self.child.as_mut().map(|child| child.try_wait());
-            match wait_result {
-                Some(Ok(Some(exit))) => {
-                    self.exit_code = exit.code();
-                    self.status = if exit.success() {
-                        JobStatus::Exited
-                    } else {
-                        JobStatus::Failed
-                    };
-                    self.finished_ms = Some(now_epoch_ms());
-                    self.child = None;
-                    self.permit = None;
-                }
-                Some(Ok(None)) | None => {}
-                Some(Err(err)) => {
-                    self.status = JobStatus::Failed;
-                    self.finished_ms = Some(now_epoch_ms());
-                    if let Ok(mut tail) = self.stderr.lock() {
-                        tail.push(format!("try_wait failed: {err}").as_bytes());
-                    }
-                    self.child = None;
-                    self.permit = None;
-                }
+    /// timeout. Also reaps a timed-out child. Returns the terminal lifecycle
+    /// event with a job snapshot exactly once, when the job leaves `Running`.
+    fn refresh(&mut self) -> Option<(PublishEvent, Value)> {
+        if self.status != JobStatus::Running {
+            return None;
+        }
+        let wait_result = self.child.as_mut().map(|child| child.try_wait());
+        match wait_result {
+            Some(Ok(Some(exit))) => {
+                self.exit_code = exit.code();
+                self.status = if exit.success() {
+                    JobStatus::Exited
+                } else {
+                    JobStatus::Failed
+                };
+                self.finished_ms = Some(now_epoch_ms());
+                self.child = None;
+                self.permit = None;
+                let event = if self.status == JobStatus::Exited {
+                    PublishEvent::Completed
+                } else {
+                    PublishEvent::Failed
+                };
+                return Some((event, self.to_json()));
             }
-            if self.status == JobStatus::Running
-                && self.started.elapsed() >= Duration::from_secs(self.timeout_secs)
-            {
-                self.terminate(JobStatus::TimedOut);
+            Some(Ok(None)) | None => {}
+            Some(Err(err)) => {
+                self.status = JobStatus::Failed;
+                self.finished_ms = Some(now_epoch_ms());
+                if let Ok(mut tail) = self.stderr.lock() {
+                    tail.push(format!("try_wait failed: {err}").as_bytes());
+                }
+                self.child = None;
+                self.permit = None;
+                return Some((PublishEvent::Failed, self.to_json()));
             }
         }
+        if self.started.elapsed() >= Duration::from_secs(self.timeout_secs) {
+            self.terminate(JobStatus::TimedOut);
+            return Some((PublishEvent::Failed, self.to_json()));
+        }
+        None
     }
 
     /// Kill and reap the child, recording `status` (only if still running).
@@ -851,13 +930,19 @@ impl Job {
 struct PublisherTable {
     next_id: u32,
     jobs: Vec<Job>,
+    event_sink: Option<PublishEventSink>,
 }
 
 impl PublisherTable {
     fn refresh_all(&mut self) {
+        let sink = self.event_sink.clone();
+        let mut events = Vec::new();
         for job in self.jobs.iter_mut() {
-            job.refresh();
+            if let Some(event) = job.refresh() {
+                events.push(event);
+            }
         }
+        emit_publish_events(&sink, events);
     }
 
     fn running_count(&self) -> usize {
@@ -905,6 +990,13 @@ impl LivePublisher {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Install the terminal-event sink (`completed`/`failed`/`stopped`).
+    /// The sink is invoked while the publisher table lock is held and must
+    /// not block or call back into this publisher.
+    pub fn set_event_sink(&self, sink: PublishEventSink) {
+        self.lock().event_sink = Some(sink);
     }
 
     /// Start a validated publish job. Returns the job snapshot JSON.
@@ -1052,10 +1144,13 @@ impl LivePublisher {
                     return;
                 };
                 let mut table = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let sink = table.event_sink.clone();
                 let Some(job) = table.jobs.iter_mut().find(|job| job.id == id) else {
                     return;
                 };
-                job.refresh();
+                if let Some((event, snapshot)) = job.refresh() {
+                    emit_publish_events(&sink, vec![(event, snapshot)]);
+                }
                 if job.status != JobStatus::Running {
                     return;
                 }
@@ -1088,12 +1183,15 @@ impl LivePublisher {
     /// JSON snapshot of one job.
     pub fn status_json(&self, id: u32) -> Result<Value, LivePublishError> {
         let mut table = self.lock();
+        let sink = table.event_sink.clone();
         let job = table
             .jobs
             .iter_mut()
             .find(|job| job.id == id)
             .ok_or(LivePublishError::NotFound(id))?;
-        job.refresh();
+        if let Some((event, snapshot)) = job.refresh() {
+            emit_publish_events(&sink, vec![(event, snapshot)]);
+        }
         Ok(json!({ "ok": true, "job": job.to_json() }))
     }
 
@@ -1101,12 +1199,15 @@ impl LivePublisher {
     /// grace period). Already-finished jobs are reported unchanged.
     pub fn stop(&self, id: u32) -> Result<Value, LivePublishError> {
         let mut table = self.lock();
+        let sink = table.event_sink.clone();
         let job = table
             .jobs
             .iter_mut()
             .find(|job| job.id == id)
             .ok_or(LivePublishError::NotFound(id))?;
-        job.refresh();
+        if let Some((event, snapshot)) = job.refresh() {
+            emit_publish_events(&sink, vec![(event, snapshot)]);
+        }
         if job.status != JobStatus::Running {
             return Ok(json!({
                 "ok": true,
@@ -1141,11 +1242,16 @@ impl LivePublisher {
         job.permit = None;
         job.status = JobStatus::Stopped;
         job.finished_ms = Some(now_epoch_ms());
+        let snapshot = job.to_json();
+        emit_publish_events(
+            &sink,
+            vec![(PublishEvent::Stopped, snapshot.clone())],
+        );
         Ok(json!({
             "ok": true,
             "stopped": true,
             "already_finished": false,
-            "job": job.to_json(),
+            "job": snapshot,
         }))
     }
 
@@ -1153,12 +1259,15 @@ impl LivePublisher {
     /// reported unchanged.
     pub fn cancel(&self, id: u32) -> Result<Value, LivePublishError> {
         let mut table = self.lock();
+        let sink = table.event_sink.clone();
         let job = table
             .jobs
             .iter_mut()
             .find(|job| job.id == id)
             .ok_or(LivePublishError::NotFound(id))?;
-        job.refresh();
+        if let Some((event, snapshot)) = job.refresh() {
+            emit_publish_events(&sink, vec![(event, snapshot)]);
+        }
         if job.status != JobStatus::Running {
             return Ok(json!({
                 "ok": true,
@@ -1168,23 +1277,33 @@ impl LivePublisher {
             }));
         }
         job.terminate(JobStatus::Cancelled);
+        let snapshot = job.to_json();
+        emit_publish_events(
+            &sink,
+            vec![(PublishEvent::Stopped, snapshot.clone())],
+        );
         Ok(json!({
             "ok": true,
             "cancelled": true,
             "already_finished": false,
-            "job": job.to_json(),
+            "job": snapshot,
         }))
     }
 
     /// Stop every running job (used by tests/cleanup helpers).
     pub fn stop_all(&self, status: JobStatus) {
         let mut table = self.lock();
+        let mut events = Vec::new();
         for job in table.jobs.iter_mut() {
-            job.refresh();
+            if let Some(event) = job.refresh() {
+                events.push(event);
+            }
             if job.status == JobStatus::Running {
                 job.terminate(status);
             }
         }
+        let sink = table.event_sink.clone();
+        emit_publish_events(&sink, events);
     }
 }
 
@@ -1346,6 +1465,9 @@ mod tests {
             json!({"target": "rtmp://host/app/stream", "source_file": src, "codec": "hevc"}),
             json!({"target": "rtmp://host/app/stream", "source_file": src, "encode": {"codec": "vp9"}}),
             json!({"target": "rtmp://host/app/stream", "source_file": src, "encode": []}),
+            json!({"target": "rtmp://host/app/stream", "source_file": src, "tls_ca_file": src}),
+            json!({"protocol": "rtmps", "target": "rtmps://host/app/stream", "source_file": src, "tls_ca_file": "Z:\\missing\\ca.pem"}),
+            json!({"protocol": "rtmps", "target": "rtmps://host/app/stream", "source_file": src, "tls_ca_file": 5}),
         ] {
             assert!(PublishRequest::from_json(&bad).is_err(), "{bad}");
         }
@@ -1421,6 +1543,25 @@ mod tests {
         let rtmps = parse(json!({"target": "rtmps://127.0.0.1:443/live/key", "source_file": src}));
         assert_eq!(rtmps.protocol, PublishProtocol::Rtmps);
         assert!(rtmps.build_args("libx264", false).unwrap().join(" ").contains("-f flv rtmps://127.0.0.1:443/live/key"));
+        // Optional custom CA bundle for RTMPS is passed as a single argv pair.
+        let rtmps_ca = parse(json!({
+            "target": "rtmps://localhost:443/live/key",
+            "source_file": src,
+            "tls_ca_file": src
+        }));
+        let rtmps_ca_args = rtmps_ca.build_args("libx264", false).unwrap();
+        let ca_pair = rtmps_ca_args
+            .windows(2)
+            .filter(|pair| pair[0] == "-ca_file" && pair[1] == src)
+            .count();
+        assert_eq!(ca_pair, 1, "{rtmps_ca_args:?}");
+        let joined_ca = rtmps_ca_args.join(" ");
+        assert!(
+            joined_ca.contains(&format!("-f flv -ca_file {src} rtmps://localhost:443/live/key")),
+            "{joined_ca}"
+        );
+        // Non-RTMPS requests never carry a CA bundle argument.
+        assert!(!rist.build_args("libx264", false).unwrap().iter().any(|arg| arg == "-ca_file"));
 
         // Hardware encoder arguments omit CPU-only preset/tune switches.
         let hardware_args = request.build_args("h264_nvenc", true).unwrap().join(" ");

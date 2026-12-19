@@ -311,6 +311,42 @@
       'loading': '載入中',
       'error loading preview': '載入預覽失敗',
       'no captions yet': '尚無字幕',
+      'Webhooks': 'Webhook 訂閱',
+      'Event Webhooks': '事件 Webhook',
+      'Outbound signed HTTP(S) event deliveries. Each POST is signed with HMAC-SHA256 (X-OCStream-Signature: sha256=…) using the subscription secret; failed transport, 5xx and 429 responses are retried up to 3 attempts with bounded backoff, other 4xx responses are not retried. Secrets are write-only and never returned by the API.': '對外送出的簽章 HTTP(S) 事件通知。每次 POST 使用訂閱密鑰以 HMAC-SHA256 簽章（標頭 X-OCStream-Signature: sha256=…）；傳輸失敗、5xx 與 429 回應最多重試 3 次並採用有界退避，其他 4xx 回應不重試。密鑰僅可寫入，API 永不回傳。',
+      'Endpoint URL': '端點 URL',
+      'Signing secret': '簽章密鑰',
+      'At least 8 characters': '至少 8 個字元',
+      'Leave blank to keep the stored secret': '留空以保留已儲存的密鑰',
+      'Enabled': '已啟用',
+      'Disabled': '已停用',
+      'Events': '事件',
+      'All events (*)': '所有事件 (*)',
+      'webhook.test (test deliveries only)': 'webhook.test（僅測試遞送）',
+      'Save webhook': '儲存 Webhook',
+      'Clear form': '清除表單',
+      'Subscriptions': '訂閱',
+      'No webhooks configured': '尚未設定 Webhook',
+      'Add an endpoint URL and signing secret above to receive signed event deliveries.': '在上方新增端點 URL 與簽章密鑰，即可接收簽章事件通知。',
+      'Delivery history · bounded 200 entries': '遞送紀錄 · 上限 200 筆',
+      'Recent deliveries': '最近遞送',
+      'Refresh': '重新整理',
+      'Time': '時間',
+      'Attempts': '嘗試次數',
+      'Detail': '詳細資料',
+      'Loading delivery history…': '載入遞送紀錄中…',
+      'Test delivery': '測試遞送',
+      'delivered': '已送達',
+      'failed': '失敗',
+      'dropped': '已丟棄',
+      'No deliveries yet.': '尚無遞送紀錄。',
+      'Name is required.': '名稱為必填。',
+      'Endpoint URL must start with http:// or https://.': '端點 URL 必須以 http:// 或 https:// 開頭。',
+      'Signing secret must be at least 8 characters.': '簽章密鑰至少需要 8 個字元。',
+      'Signing secret must be at least 8 characters (or leave blank to keep the stored secret).': '簽章密鑰至少需要 8 個字元（或留空以保留已儲存的密鑰）。',
+      'Select at least one event (or "All events").': '請至少選取一個事件（或「所有事件」）。',
+      'Saving…': '儲存中…',
+      'Webhook subscriptions': 'Webhook 訂閱',
     },
   };
 
@@ -398,6 +434,15 @@
       [/\bstreams\b/g, '串流'],
       [/\bcaptions\b/g, '字幕'],
       [/\bcues\b/g, '字幕提示'],
+      [/^Webhook #(\d+) created\.$/, 'Webhook #$1 已建立。'],
+      [/^Webhook #(\d+) updated\.$/, 'Webhook #$1 已更新。'],
+      [/^Webhook #(\d+) removed\.$/, 'Webhook #$1 已移除。'],
+      [/^Test delivery queued for webhook #(\d+) \((.*)\)\.$/, '已為 Webhook #$1 排入測試遞送（$2）。'],
+      [/^Test delivery failed — (.*)$/, '測試遞送失敗 — $1'],
+      [/^Remove webhook failed — (.*)$/, '移除 Webhook 失敗 — $1'],
+      [/^Load webhooks failed: (.*)$/, '載入 Webhook 失敗：$1'],
+      [/^(\d+) shown of (\d+) retained \(newest first, max (\d+)\)\.$/, '顯示 $1 筆，保留 $2 筆（最新在前，上限 $3）。'],
+      [/^delivered (\d+) · failed (\d+) · dropped (\d+) · attempts (\d+)$/, '已送達 $1 · 失敗 $2 · 已丟棄 $3 · 嘗試 $4'],
     ],
   };
 
@@ -624,6 +669,12 @@
     snmp: null,
     snmpState: 'loading',
     snmpError: '',
+    webhooks: [],
+    webhookEvents: [],
+    webhookDeliveries: [],
+    webhookSelectedEvents: ['*'],
+    webhookLoaded: false,
+    webhookError: '',
     sources: [],
     sourcesLoaded: false,
     sourcesError: '',
@@ -6632,6 +6683,239 @@
     fillSnmpPanel('settings-snmp-pill', 'settings-snmp-kv', 'settings-snmp-note');
   }
 
+  /* ---------- Outbound event webhooks (Settings tab) ---------- */
+
+  function webhookEventOptions() {
+    const events = Array.isArray(app.webhookEvents) && app.webhookEvents.length
+      ? app.webhookEvents
+      : ['package.materialization.completed', 'package.materialization.failed', 'live.publish.started', 'live.publish.completed', 'live.publish.failed', 'live.publish.stopped', 'channel.created', 'channel.started', 'channel.stopped'];
+    return ['*'].concat(events.filter((item) => item !== '*' && item !== 'webhook.test'));
+  }
+
+  function renderWebhookEvents() {
+    const host = $('webhook-events');
+    if (!host) return;
+    const selected = new Set(Array.isArray(app.webhookSelectedEvents) ? app.webhookSelectedEvents : ['*']);
+    const all = selected.has('*');
+    const toggle = (eventType, checked) => {
+      if (eventType === '*') {
+        app.webhookSelectedEvents = checked ? ['*'] : webhookEventOptions().filter((item) => item !== '*');
+      } else {
+        const next = new Set(app.webhookSelectedEvents.filter((item) => item !== '*'));
+        if (checked) next.add(eventType); else next.delete(eventType);
+        app.webhookSelectedEvents = Array.from(next);
+      }
+      renderWebhookEvents();
+    };
+    const nodes = webhookEventOptions().map((eventType) => {
+      const label = eventType === '*' ? 'All events (*)' : eventType;
+      const checked = eventType === '*' ? all : (all || selected.has(eventType));
+      return el('label', { class: 'check-row' },
+        el('input', {
+          type: 'checkbox',
+          checked,
+          disabled: all && eventType !== '*',
+          'data-webhook-event': eventType,
+          onchange: (event) => toggle(eventType, event.target.checked),
+        }),
+        el('span', { text: label }));
+    });
+    host.replaceChildren(...nodes);
+    if (currentLang() === 'zh-Hant') translateTree(host);
+  }
+
+  function renderWebhooks() {
+    const list = $('webhook-list');
+    const empty = $('webhook-empty');
+    const body = $('webhook-deliveries-body');
+    const count = $('webhook-count');
+    const note = $('webhook-deliveries-note');
+    if (!list || !empty || !body) return;
+    const hooks = Array.isArray(app.webhooks) ? app.webhooks : [];
+    if (!hooks.length) {
+      list.replaceChildren();
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+      list.replaceChildren(...hooks.map((hook) => {
+        const stats = hook.stats && typeof hook.stats === 'object' ? hook.stats : {};
+        const events = Array.isArray(hook.events) ? hook.events.join(', ') : '*';
+        return el('li', { class: 'entity-item scheduled-item', dataset: { webhookId: String(hook.id) } },
+          el('div', { class: 'scheduled-main' },
+            el('div', {},
+              el('span', { class: 'entity-name', text: `#${hook.id} · ${String(hook.name || '')} ` }),
+              el('span', { class: `badge ${hook.enabled ? 'badge-queued' : 'badge-waiting'}`, text: hook.enabled ? 'Enabled' : 'Disabled' })),
+            el('span', { class: 'entity-sub', text: String(hook.url || '') }),
+            el('span', { class: 'entity-sub webhook-events', text: `Events: ${events}` }),
+            el('span', { class: 'entity-sub', text: `delivered ${Number(stats.delivered || 0)} · failed ${Number(stats.failed || 0)} · dropped ${Number(stats.dropped || 0)} · attempts ${Number(stats.attempts || 0)}` })),
+          el('div', { class: 'scheduled-actions' },
+            el('button', { class: 'btn btn-sm', type: 'button', title: 'Edit webhook.', onclick: () => editWebhook(hook.id) }, 'Edit'),
+            el('button', { class: 'btn btn-sm', type: 'button', title: 'Queue a signed test delivery.', onclick: () => testWebhook(hook.id) }, 'Test delivery'),
+            el('button', { class: 'btn btn-sm btn-danger', type: 'button', title: 'Remove this webhook.', onclick: () => removeWebhook(hook.id) }, 'Remove')));
+      }));
+    }
+    const deliveries = Array.isArray(app.webhookDeliveries) ? app.webhookDeliveries : [];
+    if (count) count.textContent = String(deliveries.length);
+    if (deliveries.length) {
+      body.replaceChildren(...deliveries.map((entry) => {
+        const finished = Number(entry.completed_ms || entry.enqueued_ms || 0);
+        let when = '—';
+        try { if (finished) when = new Date(finished).toLocaleTimeString([], { hour12: false }); } catch (_) { /* keep dash */ }
+        const status = String(entry.status || 'failed');
+        const statusText = status === 'delivered' ? 'delivered' : status === 'dropped' ? 'dropped' : 'failed';
+        const detail = entry.error ? String(entry.error) : (entry.test ? 'Test delivery' : `${String(entry.webhook_name || '')} #${entry.webhook_id}`);
+        return el('tr', {},
+          el('td', { text: when }),
+          el('td', {}, el('code', { text: String(entry.event_type || '') })),
+          el('td', {}, el('span', { class: `badge ${status === 'delivered' ? 'badge-complete' : 'badge-failed'}`, text: statusText })),
+          el('td', { text: String(entry.attempts ?? 0) }),
+          el('td', { text: entry.http_status == null ? '—' : String(entry.http_status) }),
+          el('td', { text: detail }));
+      }));
+    } else {
+      body.replaceChildren(el('tr', {}, el('td', { colspan: '6', text: app.webhookError ? `Load webhooks failed: ${app.webhookError}` : 'No deliveries yet.' })));
+    }
+    if (note) {
+      note.className = app.webhookError ? 'status-line bad' : 'status-line';
+      note.textContent = app.webhookError
+        ? `Load webhooks failed: ${app.webhookError}`
+        : `${deliveries.length} shown of ${Number(app.webhookRetained ?? deliveries.length)} retained (newest first, max ${Number(app.webhookBound ?? 200)}).`;
+    }
+    if (currentLang() === 'zh-Hant') translateTree($('settings-panel-webhooks'));
+  }
+
+  async function loadWebhooks() {
+    try {
+      const [listReply, deliveryReply] = await Promise.all([
+        fetchJson('/api/webhooks'),
+        fetchJson('/api/webhooks/deliveries?limit=25'),
+      ]);
+      app.webhookEvents = Array.isArray(listReply && listReply.events) ? listReply.events : [];
+      app.webhooks = Array.isArray(listReply && listReply.webhooks) ? listReply.webhooks : [];
+      app.webhookDeliveries = Array.isArray(deliveryReply && deliveryReply.deliveries) ? deliveryReply.deliveries : [];
+      app.webhookRetained = Number(deliveryReply && deliveryReply.retained != null ? deliveryReply.retained : app.webhookDeliveries.length);
+      app.webhookBound = Number(deliveryReply && deliveryReply.bound != null ? deliveryReply.bound : 200);
+      app.webhookLoaded = true;
+      app.webhookError = '';
+    } catch (err) {
+      app.webhookError = errorMessage(err);
+      app.webhookLoaded = false;
+    }
+    renderWebhookEvents();
+    renderWebhooks();
+  }
+
+  function resetWebhookForm() {
+    app.webhookSelectedEvents = ['*'];
+    $('webhook-id').value = '';
+    $('webhook-name').value = '';
+    $('webhook-url').value = '';
+    $('webhook-secret').value = '';
+    $('webhook-secret').placeholder = 'At least 8 characters';
+    $('webhook-enabled').checked = true;
+    const msg = $('webhook-msg');
+    if (msg) { msg.textContent = ''; msg.className = 'form-msg'; }
+    renderWebhookEvents();
+    if (currentLang() === 'zh-Hant') translateTree($('webhook-form'));
+  }
+
+  function editWebhook(id) {
+    const hook = (app.webhooks || []).find((item) => Number(item.id) === Number(id));
+    if (!hook) return;
+    app.webhookSelectedEvents = Array.isArray(hook.events) && hook.events.length ? hook.events.slice() : ['*'];
+    $('webhook-id').value = String(hook.id);
+    $('webhook-name').value = String(hook.name || '');
+    $('webhook-url').value = String(hook.url || '');
+    $('webhook-secret').value = '';
+    $('webhook-secret').placeholder = 'Leave blank to keep the stored secret';
+    $('webhook-enabled').checked = Boolean(hook.enabled);
+    const msg = $('webhook-msg');
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    renderWebhookEvents();
+    if (currentLang() === 'zh-Hant') translateTree($('webhook-form'));
+    $('webhook-name').focus();
+  }
+
+  async function saveWebhook() {
+    const msg = $('webhook-msg');
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    const invalid = (text) => {
+      msg.textContent = text;
+      msg.className = 'form-msg bad';
+      if (currentLang() === 'zh-Hant') translateTree(msg);
+    };
+    const id = $('webhook-id').value.trim();
+    const name = $('webhook-name').value.trim();
+    const url = $('webhook-url').value.trim();
+    const secret = $('webhook-secret').value;
+    const enabled = $('webhook-enabled').checked;
+    const events = Array.isArray(app.webhookSelectedEvents) ? app.webhookSelectedEvents.slice() : [];
+    if (!name) return invalid('Name is required.');
+    if (!/^https?:\/\/\S+$/i.test(url)) return invalid('Endpoint URL must start with http:// or https://.');
+    if (!id && secret.length < 8) return invalid('Signing secret must be at least 8 characters.');
+    if (id && secret && secret.length < 8) return invalid('Signing secret must be at least 8 characters (or leave blank to keep the stored secret).');
+    if (!events.length) return invalid('Select at least one event (or "All events").');
+    const payload = { name, url, events, enabled };
+    if (secret) payload.secret = secret;
+    const button = $('webhook-save');
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = t('Saving…');
+    try {
+      const requestOptions = {
+        method: id ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      };
+      const reply = id
+        ? await fetchJson(`/api/webhooks/${id}`, requestOptions)
+        : await fetchJson('/api/webhooks', requestOptions);
+      const savedId = reply && reply.webhook ? reply.webhook.id : id;
+      resetWebhookForm();
+      await loadWebhooks();
+      msg.textContent = id ? `Webhook #${savedId} updated.` : `Webhook #${savedId} created.`;
+      msg.className = 'form-msg ok';
+      toast(msg.textContent, 'ok');
+    } catch (err) {
+      invalid(`Save failed: ${err.message}`);
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
+  async function testWebhook(id) {
+    try {
+      const reply = await fetchJson(`/api/webhooks/${id}/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: 'Test delivery from Settings' }),
+      });
+      const deliveryId = reply && reply.delivery_id ? reply.delivery_id : 'queued';
+      toast(`Test delivery queued for webhook #${id} (${deliveryId}).`, 'ok');
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await loadWebhooks();
+        if ((app.webhookDeliveries || []).some((entry) => entry.id === deliveryId)) break;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    } catch (err) {
+      toast(`Test delivery failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function removeWebhook(id) {
+    try {
+      await fetchJson(`/api/webhooks/${id}`, { method: 'DELETE' });
+      if ($('webhook-id').value === String(id)) resetWebhookForm();
+      await loadWebhooks();
+      toast(`Webhook #${id} removed.`, 'ok');
+    } catch (err) {
+      toast(`Remove webhook failed — ${err.message}`, 'error');
+    }
+  }
+
   /* ---------- Settings dialog ---------- */
 
   function selectSettingsTab(name, focusTab = false) {
@@ -6753,6 +7037,8 @@
     $('settings-msg').textContent = '';
     $('settings-msg').className = 'form-msg';
     fillSettingsForm();
+    resetWebhookForm();
+    await loadWebhooks();
     selectSettingsTab('network');
     openDialog('dialog-settings');
   }
@@ -7537,10 +7823,21 @@
     // Settings dialog
     document.querySelector('.settings-tabs').addEventListener('click', (event) => {
       const tab = event.target.closest('[data-settings-tab]');
-      if (tab) selectSettingsTab(tab.dataset.settingsTab);
+      if (!tab) return;
+      selectSettingsTab(tab.dataset.settingsTab);
+      if (tab.dataset.settingsTab === 'webhooks') loadWebhooks();
     });
-    wireTablist(document.querySelector('.settings-tabs'), '[data-settings-tab]', (tab) => selectSettingsTab(tab.dataset.settingsTab));
+    wireTablist(document.querySelector('.settings-tabs'), '[data-settings-tab]', (tab) => {
+      selectSettingsTab(tab.dataset.settingsTab);
+      if (tab.dataset.settingsTab === 'webhooks') loadWebhooks();
+    });
     $('settings-save').addEventListener('click', handleSettingsSave);
+    $('webhook-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      saveWebhook();
+    });
+    $('webhook-reset').addEventListener('click', resetWebhookForm);
+    $('webhook-refresh').addEventListener('click', () => loadWebhooks());
     $('settings-resource-add').addEventListener('click', handleResourceAdd);
     $('settings-social-add').addEventListener('click', handleSocialAdd);
     $('settings-audio-add').addEventListener('click', handleAudioAdd);

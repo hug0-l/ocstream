@@ -600,7 +600,7 @@ fn connect_endpoint(connect_addr: &str) -> Result<TcpStream, PushError> {
 
 /// Optional path of the extra CA bundle configured through
 /// [`TLS_CA_FILE_ENV`] (blank values are ignored).
-fn tls_ca_file_path() -> Option<std::path::PathBuf> {
+pub(crate) fn tls_ca_file_path() -> Option<std::path::PathBuf> {
     std::env::var(TLS_CA_FILE_ENV)
         .ok()
         .map(|value| value.trim().to_string())
@@ -671,7 +671,7 @@ fn native_root_certs() -> &'static [CertificateDer<'static>] {
         .as_slice()
 }
 
-fn looks_like_tls_error(detail: &str) -> bool {
+pub(crate) fn looks_like_tls_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     [
         "tls",
@@ -688,27 +688,29 @@ fn looks_like_tls_error(detail: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Turn a rustls/IO failure into a clear TLS/hostname error message.
-fn classify_tls_error(authority: &str, host: &str, detail: &str) -> PushError {
+/// Turn a rustls/IO failure into a clear TLS/hostname error message. Shared
+/// with the webhook delivery client ([`crate::webhooks`]).
+pub(crate) fn tls_error_detail(authority: &str, host: &str, detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("notvalidforname")
         || lower.contains("not valid for name")
         || lower.contains("hostname")
     {
-        PushError::Transport(format!(
-            "TLS hostname verification failed for {host} ({authority}): {detail}"
-        ))
+        format!("TLS hostname verification failed for {host} ({authority}): {detail}")
     } else if lower.contains("certificate")
         || lower.contains("unknownissuer")
         || lower.contains("badcertificate")
         || lower.contains("signature")
     {
-        PushError::Transport(format!(
-            "TLS certificate verification failed for {host} ({authority}): {detail}"
-        ))
+        format!("TLS certificate verification failed for {host} ({authority}): {detail}")
     } else {
-        PushError::Transport(format!("TLS handshake with {authority} failed: {detail}"))
+        format!("TLS handshake with {authority} failed: {detail}")
     }
+}
+
+/// Turn a rustls/IO failure into a clear TLS/hostname error message.
+fn classify_tls_error(authority: &str, host: &str, detail: &str) -> PushError {
+    PushError::Transport(tls_error_detail(authority, host, detail))
 }
 
 /// Execute one push attempt and record it in `state` (`upload_ok` on 2xx,
