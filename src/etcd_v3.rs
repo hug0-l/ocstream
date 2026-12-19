@@ -224,6 +224,98 @@ impl EtcdV3Client {
         self.post_json("/v3/lease/revoke", &json!({ "ID": id.to_string() }))?;
         Ok(())
     }
+
+    /// Open a gateway watch stream for `[key, range_end)` and wait up to
+    /// `wait_ms` for the first PUT event, then drop the stream. Returns `None`
+    /// on timeout.
+    pub fn watch_first_put(
+        &self,
+        key: &str,
+        range_end: &str,
+        wait_ms: u64,
+    ) -> Result<Option<KvEntry>, String> {
+        let rest = self
+            .endpoint
+            .strip_prefix("http://")
+            .ok_or("only http:// etcd endpoints are supported")?;
+        let (hostport, base_path) = match rest.split_once('/') {
+            Some((h, p)) => (h, format!("/{}", p.trim_end_matches('/'))),
+            None => (rest, String::new()),
+        };
+        let mut stream = TcpStream::connect(hostport).map_err(|e| format!("etcd connect {hostport}: {e}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(wait_ms)))
+            .map_err(|e| format!("set timeout: {e}"))?;
+        let mut create = json!({ "key": Self::b64(key) });
+        if !range_end.is_empty() {
+            create["range_end"] = json!(Self::b64(range_end));
+        }
+        let payload = serde_json::to_vec(&json!({ "create_request": create })).unwrap();
+        let head = format!(
+            "POST {base_path}/v3/watch HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(&payload))
+            .map_err(|e| format!("etcd watch write: {e}"))?;
+        let mut acc: Vec<u8> = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let mut chunk = [0u8; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    acc.extend_from_slice(&chunk[..n]);
+                    // Strip HTTP headers once, then scan newline-delimited JSON objects.
+                    let text = String::from_utf8_lossy(&acc);
+                    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    for line in body.lines() {
+                        let line = line.trim();
+                        if !line.starts_with('{') {
+                            continue;
+                        }
+                        if let Ok(value) = serde_json::from_str::<Value>(line) {
+                            let root = value.get("result").unwrap_or(&value);
+                            if let Some(ev) = root
+                                .get("events")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                            {
+                                let Some(kv) = ev.get("kv") else { continue };
+                                let key = kv.get("key").and_then(Value::as_str).unwrap_or("");
+                                let val = kv.get("value").and_then(Value::as_str).unwrap_or("");
+                                let is_delete = ev.get("type").and_then(Value::as_str) == Some("DELETE");
+                                if is_delete {
+                                    continue;
+                                }
+                                return Ok(Some(KvEntry {
+                                    key: String::from_utf8_lossy(&base64_decode(key)?).into_owned(),
+                                    value: base64_decode(val)?,
+                                    create_revision: Self::field_i64(kv, "create_revision"),
+                                    mod_revision: Self::field_i64(kv, "mod_revision"),
+                                    version: Self::field_i64(kv, "version"),
+                                }));
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => return Err(format!("etcd watch read: {e}")),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -345,5 +437,39 @@ mod tests {
         client.lease_revoke(42).unwrap();
         server.join().unwrap();
         assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn watch_stream_returns_first_put_and_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let created = serde_json::json!({"result": {"created": true}}).to_string();
+            let event = serde_json::json!({"result": {"events": [{
+                "type": "PUT",
+                "kv": {"key": base64_encode(b"C\0k1"), "value": base64_encode(b"<X/>"), "create_revision": "1", "mod_revision": "2", "version": "1"}
+            }]}}).to_string();
+            let body = format!("{created}\n{event}\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let client = EtcdV3Client::new(format!("http://{addr}"));
+        let event = client.watch_first_put("C\0", "C\x01", 1000).unwrap().unwrap();
+        assert_eq!(event.key, "C\u{0}k1");
+        assert_eq!(event.value_text(), "<X/>");
+        assert_eq!(event.mod_revision, 2);
+        server.join().unwrap();
+
+        // No listener accepts the second call -> connect error (use a closed port).
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(EtcdV3Client::new(format!("http://127.0.0.1:{port}")).watch_first_put("k", "", 50).is_err());
     }
 }
