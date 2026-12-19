@@ -1,7 +1,7 @@
 //! Output package model, store and materialization.
 //!
-//! Clean-room model of the Live Stream output package vocabulary
-//! (`Telestream.Soa.Live.Vocabulary.PackageType`, LV-Q-05): eleven package
+//! Clean-room model of the streaming service output package vocabulary
+//! (`the original vendor.Soa.Live.Vocabulary.PackageType`, LV-Q-05): eleven package
 //! types with lowercase string forms (`hls`, `dash`, `rtmp`, `mp4`,
 //! `youtubelive`, `facebooklive`, `transportstream`, `cmaf`, `periscope`,
 //! `rtmpazure`, `mp3`) and evidence numeric values 1..=11.

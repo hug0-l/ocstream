@@ -1,4 +1,4 @@
-//! MediaFramework push policy recovered from the Live Stream side.
+//! MediaFramework push policy recovered from the streaming service side.
 //!
 //! * A file's first attempt round gets 2 tries; every later round gets 1 try.
 //! * Failed files wait 10 s between outer attempts and are dropped after 3 outer

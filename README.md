@@ -18,7 +18,7 @@ product marks, assets, binaries, SDKs, documentation, or endpoints are used.
 | Install directory | `Stream Server` |
 | Shared suite persistence role | **OpenCapture Persistence Service** |
 | Requirement prefix | `LV-` |
-| Spec reference | `cleanroom-spec/50-livestream-3.1.7-spec.md` |
+| Spec reference | `cleanroom-spec/local design notes` |
 | Version | `ocstream` crate version (`0.1.0`) |
 
 `ocstream version` prints only `OpenCapture Stream <crate version>`; no third-party version or
@@ -335,7 +335,7 @@ under `data/assets/`; package materialization writes only below `data/packages/<
 assets live under `ui/` and are compiled into the binary with `include_str!` by `src/ui.rs`, so no
 files are read from disk at runtime and no external network requests are made (handwritten CSS,
 system fonts, inline SVG logo and icons, vanilla JS `fetch` against same-origin `/api/*` only). The
-layout and navigation follow the reference Live Stream SPA structure recorded in
+layout and navigation follow the reference streaming service SPA structure recorded in
 `cleanroom-spec/evidence/livestream-ui-screens.md`, using own branding, visuals and generic
 screen/panel/field labels only; no third-party templates, styles, fonts, images, logos or long text
 are copied.

@@ -54,7 +54,7 @@ Design boundaries for this slice:
 | `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
 | `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, hidden `worker --kind program\|encode\|preview --channel <id> [--id <guid>]` |
-| `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room SPA markup, vanilla JS and CSS aligned with the reference Live Stream screen structure (no external assets) | – |
+| `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room SPA markup, vanilla JS and CSS aligned with the reference streaming service screen structure (no external assets) | – |
 | `tests/cli.rs` | Binary-level CLI integration tests | – |
 | `tests/workers_test.rs` | Real worker child-process, `serve` and `serve-ws` CLI integration tests | - |
 | `tests/packages_test.rs` | Package routes/CRUD/materialization/persistence/protocol integration tests | - |
@@ -94,7 +94,7 @@ package files are stored separately under `data/assets/` and `data/packages/`, a
 | `service_name` | `OpenCapture Stream Service` |
 | `exe_name` | `ocstream.exe` |
 | `install_dir` | `Stream Server` |
-| `spec_ref` | `cleanroom-spec/50-livestream-3.1.7-spec.md` |
+| `spec_ref` | `cleanroom-spec/local design notes` |
 | `requirement_prefix` | `LV-` |
 | `persistence_service` | `OpenCapture Persistence Service` |
 | `version` | `env!("CARGO_PKG_VERSION")` |
@@ -381,7 +381,7 @@ values (`path`, `content_type`, `body`). The browser loads `GET /`, then `/ui/st
 `/api/channels`, `/api/workers`, `/api/outputs/config`, `/api/snmp`, `/api/sources`,
 `/api/programs`, `/api/assets`, `/api/schedules`, `/api/settings`) and writes through the
 corresponding same-origin CRUD/update routes. It never contacts an external origin. The layout and
-navigation align with the reference Live Stream SPA structure in
+navigation align with the reference streaming service SPA structure in
 `cleanroom-spec/evidence/livestream-ui-screens.md` using own branding, visuals and generic
 screen/panel/field labels only.
 
@@ -519,7 +519,7 @@ storage is contacted.
 
 ### 6.5 Output packages (`packages.rs`)
 
-- **Vocabulary:** `PackageType` mirrors the evidence `Telestream.Soa.Live.Vocabulary.PackageType`
+- **Vocabulary:** `PackageType` mirrors the evidence `the original vendor.Soa.Live.Vocabulary.PackageType`
   enum (LV-Q-05): `Hls` (1, `hls`), `Dash` (2, `dash`), `Rtmp` (3, `rtmp`), `Mp4` (4, `mp4`),
   `YouTubeLive` (5, `youtubelive`), `FacebookLive` (6, `facebooklive`), `TransportStream` (7,
   `transportstream`), `Cmaf` (8, `cmaf`), `Periscope` (9, `periscope`), `RtmpAzure` (10,
