@@ -767,6 +767,12 @@ code {
   line-height: 1.58;
 }
 
+.stderr-box {
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow: auto;
+}
+
 .mt {
   margin-top: 14px;
 }
