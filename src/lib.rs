@@ -17,11 +17,17 @@ pub mod outputs;
 pub mod protocol;
 pub mod s3push;
 pub mod snmp;
-pub mod ws;
+pub mod store;
 pub mod ui;
+pub mod ws;
 
-pub use channel::{Channel, ChannelError, ChannelManager, ChannelState, WorkerKind, Workers};
+pub use channel::{
+    Channel, ChannelDetails, ChannelError, ChannelManager, ChannelState, WorkerKind, Workers,
+};
 pub use http::{route, route_http, serve, AppState, HttpResponse, ResponseBody};
 pub use identity::{ProductInfo, PRODUCT_INFO};
 pub use outputs::{OutputConfigError, OutputMode, S3OutputConfig};
 pub use snmp::{OidMap, SnmpAgentConfig, SnmpConfigError};
+pub use store::{
+    AssetInfo, Program, ProgramStore, ScheduledChannel, Source, SourceStore, StoreError,
+};

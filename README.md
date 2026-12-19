@@ -35,20 +35,25 @@ This is the initial in-memory product slice:
       (`outputs.rs`)
 - [x] SNMP agent configuration validation and a configurable clean-room placeholder OID map
       (`snmp.rs`)
-- [x] Std-only HTTP/1.1 JSON server, Content-Length body parsing and the initial control API
-      (`http.rs`)
+- [x] Std-only HTTP/1.1 JSON server, Content-Length body parsing and the control API
+      (`http.rs`), including capture sources, programs, schedules, seven-section settings,
+      validated output updates, atomic configuration import and the asset library
+      (`store.rs`, files under `data/assets/`)
 - [x] Embedded Web GUI control room (`ui.rs` + `ui/index.html`, `ui/app.js`, `ui/style.css`):
-      local demo Sign In gate, SPA shell with Sources / Programs / Encoders / Packages / Channels
-      navigation plus Workers / SNMP diagnostics, aligned dialogs (Configure Channel, Schedule
-      Channel Activation, Configure Channel Event, 7-tab Settings, About, Change Password), live
-      channels/workers/outputs/SNMP panels and a client-side Command Protocol Console drawer
-- [x] CLI: `version`, `serve <port>`, `gen-config <path>` (`main.rs`)
-- [x] Unit, HTTP TCP round-trip and CLI integration tests
+      local Sign In gate, SPA shell with Sources / Programs / Encoders / Packages / Channels
+      navigation plus Workers / SNMP diagnostics, functional CRUD screens for sources,
+      programs, assets, schedules and channels, editable Packages/outputs configuration,
+      seven-tab editable Settings, real configuration import/export, real asset upload and
+      real `POST /api/command` Protocol Console
+- [x] CLI: `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>` (`main.rs`)
+- [x] Unit, HTTP TCP round-trip, WebSocket and CLI integration tests
 
-Not in this slice: real media capture/encode/preview processes, gRPC, a WebSocket server, a
-Windows service/MSI installer, persistence storage, S3 network transfer, SNMP packet processing,
-authentication/TLS, and loading a generated config into `serve`. `serve` currently starts with
-built-in defaults and bind loopback only.
+Not in this slice: real media capture/encode/preview processes, gRPC, a Windows service/MSI
+installer, restart persistence, S3 network transfer, SNMP packet processing, authentication/TLS,
+and loading a generated config into `serve`. `serve` starts with built-in defaults and bind
+loopback only; uploaded assets are decoded and written to `data/assets/` on disk, while all other
+stores are in memory and reset on restart. The standalone WebSocket command listener is started
+separately with `serve-ws <port>`.
 
 ## Build and run
 
@@ -86,12 +91,32 @@ and return HTML, JavaScript and CSS instead.
 | GET | `/health` | – | 200 | `{"status":"ok","product":"OpenCapture Stream","service":"OpenCapture Stream Service"}` |
 | GET | `/api/version` | – | 200 | `{"id":"stream","name":"OpenCapture Stream","version":"0.1.0"}` |
 | GET | `/api/channels` | – | 200 | `{"channels":[...]}` in creation order |
-| POST | `/api/channels` | `{"name":"Studio A","source":"sdi://1"}` | 201 | `{"ok":true,"id":1,"channel":{...}}` |
+| POST | `/api/channels` | `{"name":"Studio A","source":"sdi://1", ...optional metadata}` | 201 | `{"ok":true,"id":1,"channel":{...}}` |
+| PUT | `/api/channels/{id}` | partial channel fields | 200 | `{"ok":true,"channel":{...}}` |
 | POST | `/api/channels/{id}/start` | ignored (empty or `Content-Length: 0`) | 200 | `{"ok":true,"state":"Recording","channel":{...}}` |
 | POST | `/api/channels/{id}/stop` | ignored | 200 | `{"ok":true,"state":"Pending","channel":{...}}` |
 | POST | `/api/channels/{id}/complete` | ignored | 200 | `{"ok":true,"state":"Complete","channel":{...}}` |
 | GET | `/api/workers` | – | 200 | `{"workers":[...],"active":N,"total":M}` |
+| GET | `/api/sources` | – | 200 | `{"sources":[...]}` |
+| POST | `/api/sources` | `{"name":"Cam 1","kind":"SDI","url":"sdi://1","config":{}}` | 201 | `{"ok":true,"id":1,"source":{...}}` |
+| PUT | `/api/sources/{id}` | partial source fields | 200 | `{"ok":true,"source":{...}}` |
+| DELETE | `/api/sources/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
+| GET | `/api/programs` | – | 200 | `{"programs":[...]}` |
+| POST | `/api/programs` | `{"name":"News","description":"...","renditions":["1080p"]}` | 201 | `{"ok":true,"id":1,"program":{...}}` |
+| PUT | `/api/programs/{id}` | partial program fields | 200 | `{"ok":true,"program":{...}}` |
+| DELETE | `/api/programs/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
+| GET | `/api/assets` | – | 200 | `{"assets":[{"name":"...","size":N}]}` |
+| POST | `/api/assets` | `{"name":"logo.png","content_base64":"..."}` | 201 | `{"ok":true,"asset":{"name":"logo.png","size":N}}` |
+| DELETE | `/api/assets/{name}` | – | 200 | `{"ok":true,"name":"logo.png"}` |
+| GET | `/api/schedules` | – | 200 | `{"schedules":[{"id","channel_id","start_ms","note"}]}` |
+| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"..."}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` |
+| DELETE | `/api/schedules/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
+| GET | `/api/settings` | – | 200 | `{"settings":{...seven tab objects...}}` |
+| POST | `/api/settings` | partial (or `{"settings":{...}}`) settings patch | 200 | `{"ok":true,"settings":{...}}` |
 | GET | `/api/outputs/config` | – | 200 | `{"outputs":{"endpoint":...,"bucket":...,"access_key":...,"secret_key":...,"mode":"push"}}` |
+| PUT/POST | `/api/outputs/config` | outputs object (or `{"outputs":{...}}`) | 200 | `{"ok":true,"outputs":{...}}` |
+| POST | `/api/config/import` | `{"outputs"?,"settings"?,"sources"?,"programs"?,"schedules"?}` | 200 | `{"ok":true,"applied":[...],"counts":{...}}` |
+| POST | `/api/command` | command envelope JSON | 200 | protocol reply envelope (see below) |
 | GET | `/api/snmp` | – | 200 | `{"snmp":{...},"snmp_oids":{...},"valid":true,"error":null}` |
 | GET | `/` | – | 200 | Web GUI document (`text/html; charset=utf-8`), `index.html` |
 | GET | `/ui/app.js` | – | 200 | Web GUI script (`text/javascript; charset=utf-8`), `app.js` |
@@ -110,7 +135,7 @@ method on an asset route is `405 {"error":"method not allowed"}`; unknown asset 
 In library terms `http::route()` remains the JSON-only router, while `http::route_http()` is the
 full router (embedded assets plus JSON API) used by `handle_connection()`.
 
-A channel object is:
+A channel object is (optional metadata fields default to empty strings / `false` when omitted):
 
 ```json
 {
@@ -118,9 +143,34 @@ A channel object is:
   "name": "Studio A",
   "source": "sdi://1",
   "state": "Waiting",
-  "workers": { "program": false, "encode": false, "preview": false }
+  "workers": { "program": false, "encode": false, "preview": false },
+  "description": "Main studio",
+  "program": "News",
+  "video_stream": "video-0",
+  "audio_stream": "audio-0",
+  "captioning": false,
+  "package": "default",
+  "outputs": "primary"
 }
 ```
+
+`POST /api/channels` accepts the optional fields `description`, `program`, `video_stream`,
+`audio_stream`, `captioning` (boolean), `package` and `outputs`; `PUT /api/channels/{id}` applies
+a partial update using the same field names (plus `name`/`source`, which must stay non-empty).
+
+Source objects are `{"id","name","kind","url","config"}` with `kind` one of `SDI`, `TS`,
+`RTMP`, `SRT`, `NDI`, `ST2110` (normalized to uppercase). Program objects are
+`{"id","name","description","renditions"}` where `renditions` is a JSON array. Schedule objects
+are `{"id","channel_id","start_ms","note"}`; `start_ms` is epoch milliseconds and `channel_id`
+must refer to an existing channel. Settings expose seven objects (`network`,
+`external_resources`, `notifications`, `thumbnails`, `social_accounts`, `audio_descriptions`,
+`advanced`) with defaults; `POST /api/settings` merges fields one level deep per section and
+validates the merged document. `PUT/POST /api/outputs/config` validates through `outputs.rs`
+before replacing `AppState.outputs`. `POST /api/config/import` validates every supplied section
+first and applies them atomically (replace semantics for sources, programs and schedules; partial
+merge for settings; replacement for outputs); missing `channel_id` references in imported
+schedules are rejected. Assets are standard base64 decoded with a std implementation, limited to
+5 MiB decoded, validated to safe file names and written under `data/assets/`.
 
 `GET /api/workers` returns three rows per channel (`program`, `encode`, `preview`), each shaped as
 `{"channel_id":1,"channel_name":"Studio A","kind":"program","running":false}`. `active` counts
@@ -130,12 +180,12 @@ Error responses use `{"error":"..."}`:
 
 | Status | Meaning |
 |---|---|
-| 400 | Malformed JSON/body, missing or mistyped `name`/`source`, blank name/source, invalid channel id, malformed `Content-Length`, incomplete/non-UTF-8 body |
-| 404 | Unknown route or action, or channel id does not exist |
+| 400 | Malformed JSON/body, missing or mistyped fields, blank required fields, unknown source kind, invalid channel/source/program/schedule id, invalid settings or outputs config, invalid base64, malformed `Content-Length`, incomplete/non-UTF-8 body |
+| 404 | Unknown route or action, or channel/source/program/schedule/asset id or name does not exist |
 | 405 | Known route called with the wrong method |
 | 409 | Illegal channel state transition (for example starting a `Recording` channel) |
-| 413 | Declared body exceeds 1 MiB or request headers exceed 64 KiB |
-| 500 | Defensive only: channel disappeared after a successful transition |
+| 413 | Declared body exceeds 8 MiB, request headers exceed 64 KiB, or a decoded asset exceeds 5 MiB |
+| 500 | Storage/runtime failure such as an asset write error |
 
 Example session with PowerShell:
 
@@ -151,8 +201,10 @@ Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/complete"
 ```
 
 Server limits and safety: `std` only, single-threaded sequential connections, 64 KiB header cap,
-1 MiB body cap, `Content-Length` only (`Transfer-Encoding` is rejected), 10 s read/write timeouts
-on accepted sockets, loopback-only bind in the CLI, no outbound network calls.
+8 MiB request body cap (needed for base64 asset envelopes; decoded assets are capped at 5 MiB),
+`Content-Length` only (`Transfer-Encoding` is rejected), 10 s read/write timeouts on accepted
+sockets, loopback-only bind in the CLI, no outbound network calls. Asset writes are restricted to
+safe names under `data/assets/`; `data/` is git-ignored.
 
 ## Web GUI
 
@@ -167,17 +219,15 @@ are copied.
 
 ### Auth gate and shell
 
-- **Sign In** (`#/signin`): client-side demo gate with `Username`, `Password`, `Remember Me` and
-  `Sign In`. Only `admin` with any non-empty password is accepted; the demo session lives in
-  `sessionStorage` (`ocstream.demo.session`) and `Remember Me` keeps only the username for the tab.
-  The card states that this is a local demo sign-in and that the REST API and the unattached
-  WebSocket transport are unauthenticated in this build. Signed-out visits to any `#/live/*` route
-  redirect to `#/signin`.
+- **Sign In** (`#/signin`): client-side gate with `Username`, `Password`, `Remember Me` and `Sign In`.
+  Only `admin` with any non-empty password is accepted; the local session lives in `sessionStorage`
+  (`ocstream.demo.session`) and `Remember Me` keeps only the username for the tab. Signed-out visits
+  to any `#/live/*` route redirect to `#/signin`.
 - **Top bar**: own SVG logo, product/service/version, ON AIR tally, live worker badge
-  (`active / total`), connection pill, account menu (`Change Password` demo dialog with Username,
-  Old Password, New Password and Change; `Log Out`) and overflow menu (`Export Configuration`,
-  `Import Configuration`, `Upload Assets` (disabled), `Settings`, `Download System Logs`, `About`).
-- **Left navigation**: the five original destinations in workflow order — `Sources`, `Programs`,
+  (`active / total`), connection pill, account menu (`Change Password`, `Log Out`) and overflow menu
+  (`Export Configuration`, `Import Configuration`, `Upload Assets`, `Settings`,
+  `Download System Logs`, `About`).
+- **Left navigation**: the five workspace destinations in workflow order — `Sources`, `Programs`,
   `Encoders`, `Packages`, `Channels` — followed by a `Diagnostics` group: `Workers`, `SNMP` and
   `Protocol Console` (opens the command protocol drawer). Hash routes are `#/live/sources`,
   `#/live/programs`, `#/live/encoders`, `#/live/packages`, `#/live/channels`, `#/live/workers` and
@@ -187,41 +237,47 @@ are copied.
 
 | Screen | Backend | Behaviour |
 |---|---|---|
-| Sources | none (planned) | Own-styled "Planned · not available in this build" split pane with disabled documented panels and fields: source list, `Configure Source` (`Name`, `Description`, source type), `Preview`, `Source Statistics`, `Audio Tracks`, `Text Tracks` and disabled add/duplicate/edit/remove actions |
-| Programs | none (planned) | Planned split pane: program list (`Standard` / `Custom`), Program → Rendition → Segment → Material tree, `Configure Program` (`Name`), segment preview with resource browser placeholder, `Materials` and `Trigger Conditions` (`Start`, `End`) shown disabled |
-| Encoders | `/api/workers` (live) + Streams (planned) | Left encoder list is a placeholder; the main pane shows live worker counts (Active / Idle / Slots) and grouped per-channel rows, followed by a disabled `Streams` panel (`Add a new stream.`, `Custom Stream`, `All Presets`) |
-| Packages | `/api/outputs/config` (live, read-only) + local edit/validate form | Left package list shows the configured output; the main pane shows Mode/Bucket/Endpoint/Access key/Secret key (hidden), validation status, an edit form (mode, bucket, endpoint, access key, blank secret meaning "keep stored secret") with `Validate`, `Save (demo)` and `Reset`, plus `S3 Push state hints` from `s3push.rs` (prefix key join `s3Path + fileName`, retries up to `max_attempts`, manifest completion via `#EXT-X-ENDLIST` / `</MPD>`). No PUT route exists: Save only validates locally and never displays the stored secret |
-| Channels | `/api/channels`, `POST /api/channels`, `POST /api/channels/{id}/{start\|stop\|complete}` (live) | Left machine/channel list with state badge and Program/Encode/Preview chips; detail pane with state badge, worker chips, Start/Stop/Complete (enabled only for the legal next action), `Configure Channel` (read-only view of the selected channel) and `Schedule Channel Activation`; `Program` tab placeholder and `Packages` tab with the live output package read-only |
-| Workers | `/api/workers` (live) | Diagnostics copy of the worker counts and grouped per-channel rows |
-| SNMP | `/api/snmp` (live) | Agent, community, trap destination, enterprise base, OID count and validation status; if a server answers 404 the panel shows "route absent" |
-| Protocol Console | client-side only | Slide-in diagnostics drawer with command/data/identifier inputs and request/reply envelope frames. It never opens a socket; replies are simulated from the latest `/api/channels` snapshot using `protocol.rs` rules and mutating commands are labelled as not applied |
+| Sources | `/api/sources` (GET/POST/PUT/DELETE) | Real CRUD: source list, `Configure Source` form (Name, Source type SDI/TS/RTMP/SRT/NDI/ST2110, URL, JSON config) for create and edit, `Source Statistics`, `Remove Source`, descriptor preview, and `Audio Tracks` / `Text Tracks` lists stored in the source config (`audio_tracks` / `text_tracks`) with add and remove actions |
+| Programs | `/api/programs` (GET/POST/PUT/DELETE) + `/api/assets` | Real CRUD: program list, `Configure Program` form (Name, Description, Renditions), program structure tree, `Remove Program`, and a `Materials` panel listing uploaded assets with `Browse` opening the asset dialog |
+| Encoders | `/api/workers`, `/api/channels` | Live worker counts and grouped rows plus the `Streams` section: the encoder list and streams table mirror live channels/streams (source, program, state) with `Add a new stream.`, `Custom Stream`, `Open` and `Configure` actions and an encoder detail pane |
+| Packages | `/api/outputs/config` (GET/PUT) | Live Mode/Bucket/Endpoint/Access key/Secret key (hidden), validation status, editable form with `Validate`, `Save` and `Reset`, and `Preview Package` showing the resolved target; Save sends `PUT /api/outputs/config` and reports server validation errors |
+| Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete}` | Machine/channel list, detail pane with state badge, worker chips, lifecycle actions enabled only for the legal next action, `Configure Channel` (create and edit all metadata fields), `Schedule Channel Activation`, live `Program` tab (description, program, video/audio streams, captioning, package, outputs) and `Packages` tab with configured output and `Preview Package` |
+| Workers | `/api/workers` | Diagnostics copy of the worker counts and grouped per-channel rows |
+| SNMP | `/api/snmp` | Agent, community, trap destination, enterprise base, OID count and validation status; if a server answers 404 the panel shows "route absent" |
+| Protocol Console | `POST /api/command` | Slide-in diagnostics drawer that sends the request envelope to the server's protocol handler over same-origin HTTP and shows the real reply frame and error envelopes; the standalone WebSocket listener is available via `ocstream serve-ws <port>` |
 
 ### Dialogs and header actions
 
-- **Configure Channel**: `Channel Start`, `Captioning` and `Packages / Outputs` sections. `Name` and
-  `Source` are the only enabled fields and are submitted to `POST /api/channels`
-  (`{"name","source"}`); `Description`, `Program`, `Video Stream`, `Audio Stream`, `Package` and
-  `Outputs` are disabled placeholders. Footer: `Cancel`, `Save` (creates the channel), `Close`.
-- **Schedule Channel Activation**: locally navigable month calendar grid (7 weekday headers and 42
-  day cells, today highlighted) beside a `Scheduled Streams` list placeholder with add/copy/edit/
-  delete buttons; `+` opens the smaller `Configure Channel Event` placeholder dialog (`Start`,
-  `End`, `Weekdays` S M T W T F S, `Event Time` start/end, `Range` `Start By`/`End By`, `Title`,
-  `Schedule` Once/Daily/Weekly/Monthly) with all inputs and `Save` disabled.
-- **Settings**: seven tabs in the documented order — `Network Configuration`, `External Resources`,
-  `Notifications`, `Thumbnails`, `Social Media Accounts`, `Audio Descriptions`, `Advanced` — with a
-  `Cancel` / `Save` footer (Save closes with a read-only toast). `Network Configuration` shows this
-  build's single listener plus an informational reference port map (8083 WebSocket command API,
-  18000 REST, 8089 embedded web/HTTP server, 15000 Source REST, 1935 RTMP, 2379/2380 persistence,
-  163 SNMP trap, 8084 companion port); none of those reference ports are opened or contacted by this
-  build. `Advanced` embeds the live SNMP panel and buttons to open the console drawer or SNMP
-  screen. The other tabs are disabled "planned" field maps.
-- **Export Configuration** downloads JSON built from `GET /api/channels` and
-  `GET /api/outputs/config` (`opencapture-stream-config.json`). **Import Configuration** uses a file
-  picker, parses the JSON and, as a demo, pre-fills the Packages editor (retaining secret presence
-  only, never the value) with a toast; server state is unchanged because no import endpoint exists.
-  **Upload Assets** is disabled. **Download System Logs** downloads a placeholder diagnostic
-  snapshot built from `/api/snmp` and `/api/workers`. **About** shows own product/version/service,
-  runtime counts, license note and local documents.
+- **Configure Channel**: `Channel Start` (Name, Source, Description, Program, Video Stream,
+  Audio Stream), `Captioning` (enable checkbox) and `Packages / Outputs` (Package, Outputs) are all
+  enabled and functional. Create posts `POST /api/channels`; editing loads the selected channel and
+  saves with `PUT /api/channels/{id}`; Program options are populated from `/api/programs`.
+- **Schedule Channel Activation**: month calendar with clickable day buttons, selected-day note and
+  schedule markers, quick add form (channel, date, time, note) and a live `Scheduled Streams` list
+  loaded from `GET /api/schedules` with per-item `Delete`. `+` opens **Configure Channel Event**,
+  where channel, Start/End, Title, Schedule (Once/Daily/Weekly/Monthly), Weekdays, Event Time and
+  Range fields are enabled; Save validates ranges (`Invalid range.` on bad ranges) and stores the
+  event as a schedule via `POST /api/schedules` with the event type/repeat/title encoded in `note`.
+- **Settings**: seven editable tabs in order — `Network Configuration`, `External Resources`,
+  `Notifications`, `Thumbnails`, `Social Media Accounts`, `Audio Descriptions`, `Advanced`.
+  Network exposes interface/ws_port/rest_port plus the informational reference port map;
+  External Resources manages a draft resource list (`Add Resource`, `Browse` opens assets);
+  Notifications edits email/trap flags and email; Thumbnails edits width/height/interval; Social
+  Media Accounts and Audio Descriptions manage draft lists; Advanced edits log level/debug and
+  embeds the live SNMP panel plus console/screen shortcuts. `Save` validates and sends
+  `POST /api/settings`; the server stores the merged document in `AppState.settings`.
+- **Upload Assets** (overflow menu): opens the Assets dialog with a file input, browser base64
+  encoding (`FileReader.readAsDataURL`), `POST /api/assets` (5 MB decoded limit), the live uploaded
+  asset list from `GET /api/assets`, and per-item `Remove` via `DELETE /api/assets/{name}`.
+  `Browse` in Programs and Settings → External Resources opens the same dialog.
+- **Export Configuration** downloads JSON built from `/api/channels`, `/api/outputs/config`,
+  `/api/settings`, `/api/sources`, `/api/programs` and `/api/schedules`
+  (`opencapture-stream-config.json`). **Import Configuration** parses a picked JSON file and posts
+  the supported sections (`outputs`, `settings`, `sources`, `programs`, `schedules`) to
+  `POST /api/config/import`; the server validates all sections before applying them atomically and
+  the GUI refreshes from the new state. **Download System Logs** downloads a diagnostic snapshot
+  built from the live API routes. **About** shows own product/version/service, runtime counts,
+  license note and local documents.
 
 The dashboard polls its data routes every 1.5 s (paused while the tab is hidden) and skips DOM
 re-rendering when a response is unchanged, so dialog input, form edits and console output are not
@@ -328,6 +384,18 @@ OIDs strictly beneath the configured base.
 - HTTP route tests for all endpoints/status codes plus a real `TcpListener` round-trip test
   covering split `Content-Length` bodies, state persistence across connections, malformed
   `Content-Length` (400) and oversized body (413);
+- route tests for sources CRUD (kind/name/url/config validation, update, delete), programs CRUD
+  (description/renditions, update, delete), assets (std base64 decode, 5 MiB decoded 413 limit,
+  file write/list/delete under `data/assets/`, traversal-name rejection), channel metadata
+  create/update, schedules (channel existence, `start_ms` bounds, note, list/delete), settings
+  (seven defaults, partial merge, validation failures leave state unchanged), outputs update via
+  PUT/POST (validation via `outputs.rs`), atomic config import (compound apply, invalid rollback)
+  and 405 checks for new routes;
+- base64 unit vectors, source/program store CRUD, settings merge/validation and asset-name
+  validation tests in `src/store.rs`; protocol command tests for `GetSources`/`AddSource`/
+  `UpdateSource`/`RemoveSource`, `GetPrograms`/`AddProgram`/`UpdateProgram`/`RemoveProgram`,
+  `GetSchedules`/`AddSchedule`/`RemoveSchedule`, `UpdateChannel` and extended `AddChannel`/
+  `DescribeChannel`;
 - Web GUI route tests: `GET /` returns the embedded HTML containing `OpenCapture Stream`,
   `GET /ui/app.js` and `GET /ui/style.css` return the embedded script and stylesheet, query
   strings are ignored, non-GET methods are 405 and unknown asset paths are 404, plus a real
@@ -337,15 +405,21 @@ OIDs strictly beneath the configured base.
 - Web GUI alignment tests in `src/ui.rs`: the left navigation keeps the five workspace
   destinations in order (`Sources`, `Programs`, `Encoders`, `Packages`, `Channels`) followed by
   `Workers` / `SNMP` / `Protocol Console`; all seven screen sections exist; the Sign In gate,
-  account and system menus, Configure Channel / Schedule Channel Activation / Configure Channel
-  Event labels, S3 Push hints, the seven Settings tabs (in order) and the reference port map
-  labels appear in `index.html`; `Upload Assets` is disabled; `app.js` implements the
-  `sessionStorage` auth gate, hash routes, modal dialogs, export/import/log actions, local
-  validation and the console simulation, and every `fetchJson(...)` call targets a same-origin
-  relative path;
+  account and system menus, screen/dialog labels, S3 Push hints, the seven Settings tabs (in
+  order) and the reference port map labels appear in `index.html`; no statically disabled
+  placeholder controls, no `Planned`/`not available in this build`/`Save (demo)` copy, and
+  functional form/control IDs exist for sources, programs, assets, schedules, settings, channel
+  metadata, outputs save/preview and encoder streams; `app.js` implements the `sessionStorage`
+  auth gate, hash routes, modal dialogs, real CRUD handlers, export/import/log actions, validation,
+  the `POST /api/command` console and same-origin-only `fetchJson(...)` calls;
 - embedded-asset tests proving the UI references no external URLs, fonts, CDNs or `WebSocket`
   dialing (vanilla same-origin `fetch` only);
 - CLI integration tests for `version`, usage errors and `gen-config` output validation.
+
+A live browser smoke test (Firefox via the DevTools MCP) was also run against a compiled `ocstream
+serve` instance: sign-in, source/program creation, channel dialog create, schedule quick-add and
+event save/delete, settings save, outputs save and asset upload/list/delete all completed with no
+JavaScript errors.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and verification mapping.
 
@@ -362,8 +436,11 @@ see [LICENSE](LICENSE).
 frame (`{"command","data","context"?,"identifier"}`) to reply frames (`{"command","identifier","data"}`).
 Implemented commands (names from `evidence/livestream-ws-command-fields.tsv`):
 `GetLiveStreamVersion`, `GetLiveSourceVersion`, `Authenticate`, `GetUser`, `GetChannels`,
-`SubscribeChannels`, `GetChannel`, `SyncAndGetChannel`, `AddChannel`, `RemoveChannel`,
-`DescribeChannel`, `RequestChannelPreview`. Own error shape `data: {"Description": "..."}`.
-Transport (WebSocket server) not included yet. The Web GUI's Command protocol console is a
-client-side simulation of this envelope built on the latest REST channel snapshot; it does not
-open a WebSocket or modify server state.
+`SubscribeChannels`, `GetChannel`, `SyncAndGetChannel`, `AddChannel`, `UpdateChannel`,
+`RemoveChannel`, `DescribeChannel`, `RequestChannelPreview`, `GetSources`, `AddSource`,
+`UpdateSource`, `RemoveSource`, `GetPrograms`, `AddProgram`, `UpdateProgram`, `RemoveProgram`,
+`GetSchedules`, `AddSchedule`, `RemoveSchedule`. Own error shape `data: {"Description": "..."}`.
+The same handler is served over HTTP by `POST /api/command` and over the standalone WebSocket
+listener (`ocstream serve-ws <port>`, `src/ws.rs`). The Web GUI's Command Protocol Console sends
+real envelopes to `POST /api/command` and shows the returned reply frame; it does not open a
+WebSocket from the browser.

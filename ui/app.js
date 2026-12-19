@@ -58,9 +58,21 @@
     'GetChannel',
     'SyncAndGetChannel',
     'AddChannel',
+    'UpdateChannel',
     'RemoveChannel',
     'DescribeChannel',
     'RequestChannelPreview',
+    'GetSources',
+    'AddSource',
+    'UpdateSource',
+    'RemoveSource',
+    'GetPrograms',
+    'AddProgram',
+    'UpdateProgram',
+    'RemoveProgram',
+    'GetSchedules',
+    'AddSchedule',
+    'RemoveSchedule',
   ];
   const PRESET_DATA = {
     GetLiveStreamVersion: {},
@@ -71,10 +83,22 @@
     SubscribeChannels: {},
     GetChannel: { value: 1 },
     SyncAndGetChannel: { value: 1 },
-    AddChannel: { Name: 'Studio C', Source: 'sdi://3' },
+    AddChannel: { Name: 'Studio C', Source: 'sdi://3', Description: 'Created over the command protocol' },
+    UpdateChannel: { value: 1, Description: 'Updated description', Program: 'News' },
     RemoveChannel: { value: 1 },
-    DescribeChannel: {},
+    DescribeChannel: { value: 1 },
     RequestChannelPreview: { value: 1 },
+    GetSources: {},
+    AddSource: { Name: 'Studio Cam', Kind: 'SDI', Url: 'sdi://1', Config: {} },
+    UpdateSource: { value: 1, Name: 'Studio Cam A', Kind: 'NDI', Url: 'ndi://studio' },
+    RemoveSource: { value: 1 },
+    GetPrograms: {},
+    AddProgram: { Name: 'News', Description: 'Evening bulletin', Renditions: ['1080p', '720p'] },
+    UpdateProgram: { value: 1, Description: 'Late bulletin' },
+    RemoveProgram: { value: 1 },
+    GetSchedules: {},
+    AddSchedule: { channel_id: 1, start_ms: 1700000000000, note: 'Opening show' },
+    RemoveSchedule: { value: 1 },
   };
 
   const app = {
@@ -101,14 +125,47 @@
     snmp: null,
     snmpState: 'loading',
     snmpError: '',
+    sources: [],
+    sourcesLoaded: false,
+    sourcesError: '',
+    selectedSource: null,
+    editingSource: null,
+    programs: [],
+    programsLoaded: false,
+    programsError: '',
+    selectedProgram: null,
+    editingProgram: null,
+    assets: [],
+    assetsLoaded: false,
+    assetsError: '',
+    schedules: [],
+    schedulesLoaded: false,
+    schedulesError: '',
+    selectedScheduleDate: '',
+    settings: null,
+    settingsLoaded: false,
+    settingsError: '',
+    settingsDraft: null,
+    selectedEncoder: null,
     online: null,
     refreshing: false,
     pendingRefresh: false,
-    sig: { channels: '', workers: '', outputs: '', snmp: '' },
+    sig: {
+      channels: '',
+      workers: '',
+      outputs: '',
+      snmp: '',
+      sources: '',
+      programs: '',
+      assets: '',
+      schedules: '',
+      encoders: '',
+    },
     lastUpdated: null,
     consoleTouched: false,
     calendarMonth: null,
     channelDialogMode: 'create',
+    channelDialogId: null,
     lastFocus: null,
   };
 
@@ -454,11 +511,16 @@
     try {
       if (!app.identityLoaded) await loadIdentity();
 
-      const [channelsRes, workersRes, outputsRes, snmpRes] = await Promise.allSettled([
+      const [channelsRes, workersRes, outputsRes, snmpRes, sourcesRes, programsRes, assetsRes, schedulesRes, settingsRes] = await Promise.allSettled([
         fetchJson('/api/channels'),
         fetchJson('/api/workers'),
         fetchJson('/api/outputs/config'),
         fetchJson('/api/snmp'),
+        fetchJson('/api/sources'),
+        fetchJson('/api/programs'),
+        fetchJson('/api/assets'),
+        fetchJson('/api/schedules'),
+        fetchJson('/api/settings'),
       ]);
 
       if (channelsRes.status === 'fulfilled' && channelsRes.value && Array.isArray(channelsRes.value.channels)) {
@@ -507,8 +569,53 @@
         app.snmpError = errorMessage(snmpRes.status === 'rejected' ? snmpRes.reason : null);
       }
 
+      if (sourcesRes.status === 'fulfilled' && sourcesRes.value && Array.isArray(sourcesRes.value.sources)) {
+        app.sources = sourcesRes.value.sources;
+        app.sourcesLoaded = true;
+        app.sourcesError = '';
+      } else {
+        app.sourcesLoaded = false;
+        app.sourcesError = errorMessage(sourcesRes.status === 'rejected' ? sourcesRes.reason : null);
+      }
+
+      if (programsRes.status === 'fulfilled' && programsRes.value && Array.isArray(programsRes.value.programs)) {
+        app.programs = programsRes.value.programs;
+        app.programsLoaded = true;
+        app.programsError = '';
+      } else {
+        app.programsLoaded = false;
+        app.programsError = errorMessage(programsRes.status === 'rejected' ? programsRes.reason : null);
+      }
+
+      if (assetsRes.status === 'fulfilled' && assetsRes.value && Array.isArray(assetsRes.value.assets)) {
+        app.assets = assetsRes.value.assets;
+        app.assetsLoaded = true;
+        app.assetsError = '';
+      } else {
+        app.assetsLoaded = false;
+        app.assetsError = errorMessage(assetsRes.status === 'rejected' ? assetsRes.reason : null);
+      }
+
+      if (schedulesRes.status === 'fulfilled' && schedulesRes.value && Array.isArray(schedulesRes.value.schedules)) {
+        app.schedules = schedulesRes.value.schedules;
+        app.schedulesLoaded = true;
+        app.schedulesError = '';
+      } else {
+        app.schedulesLoaded = false;
+        app.schedulesError = errorMessage(schedulesRes.status === 'rejected' ? schedulesRes.reason : null);
+      }
+
+      if (settingsRes.status === 'fulfilled' && settingsRes.value && settingsRes.value.settings && typeof settingsRes.value.settings === 'object') {
+        app.settings = settingsRes.value.settings;
+        app.settingsLoaded = true;
+        app.settingsError = '';
+      } else {
+        app.settingsLoaded = false;
+        app.settingsError = errorMessage(settingsRes.status === 'rejected' ? settingsRes.reason : null);
+      }
+
       const snmpAbsent = snmpRes.status === 'rejected' && snmpRes.reason && snmpRes.reason.status === 404;
-      const reachable = channelsRes.status === 'fulfilled' || workersRes.status === 'fulfilled' || outputsRes.status === 'fulfilled' || snmpAbsent || snmpRes.status === 'fulfilled';
+      const reachable = channelsRes.status === 'fulfilled' || workersRes.status === 'fulfilled' || outputsRes.status === 'fulfilled' || sourcesRes.status === 'fulfilled' || programsRes.status === 'fulfilled' || assetsRes.status === 'fulfilled' || schedulesRes.status === 'fulfilled' || settingsRes.status === 'fulfilled' || snmpAbsent || snmpRes.status === 'fulfilled';
       app.online = reachable;
       if (reachable) app.lastUpdated = new Date();
       setConnection(reachable);
@@ -533,12 +640,16 @@
   function renderAll() {
     updateHeader();
     renderChannels();
+    renderEncoders();
     renderWorkers();
     renderOutputs();
     renderSnmp();
+    renderSources();
+    renderPrograms();
+    renderAssets();
+    renderSchedules();
     updateStaticInfo();
     $('last-updated').textContent = app.lastUpdated ? `Updated ${formatTime(app.lastUpdated)}` : 'Updated —';
-    if (!app.consoleTouched) runConsole(false);
   }
 
   function updateHeader() {
@@ -635,6 +746,26 @@
       msg.textContent = '';
       msg.className = 'form-msg action-msg';
     }
+    renderChannelProgramPanel(channel);
+  }
+
+  function renderChannelProgramPanel(channel) {
+    const kv = $('channel-program-kv');
+    if (!kv) return;
+    const rows = [
+      ['Description', display(channel.description)],
+      ['Program', display(channel.program)],
+      ['Video Stream', display(channel.video_stream)],
+      ['Audio Stream', display(channel.audio_stream)],
+      ['Captioning', channel.captioning ? 'enabled' : 'disabled'],
+      ['Package', display(channel.package)],
+      ['Outputs', display(channel.outputs)],
+    ];
+    const frag = [];
+    for (const [term, value] of rows) {
+      frag.push(el('dt', { text: term }), el('dd', {}, el('span', { text: value })));
+    }
+    kv.replaceChildren(...frag);
   }
 
   function showChannelEmpty(title, text, withCreateButton) {
@@ -681,7 +812,7 @@
     if (app.channels.length === 0) {
       list.replaceChildren();
       listEmpty.hidden = false;
-      showChannelEmpty('No channels yet', 'Use Configure Channel to create the first channel. Only Name and Source are stored in this build.', true);
+      showChannelEmpty('No channels yet', 'Use Configure Channel to create the first channel. Name, Source and optional metadata are stored through /api/channels.', true);
       return;
     }
 
@@ -742,7 +873,7 @@
     if (note) {
       if (app.outputsLoaded && app.outputs) {
         const o = app.outputs;
-        note.textContent = `Output package (read-only from GET /api/outputs/config): mode ${display(o.mode)}, bucket ${display(o.bucket)}, endpoint ${display(o.endpoint)}. New channels use this configured package.`;
+        note.textContent = `Output package (live from GET /api/outputs/config): mode ${display(o.mode)}, bucket ${display(o.bucket)}, endpoint ${display(o.endpoint)}.`;
       } else {
         note.textContent = 'Output package details are read from GET /api/outputs/config.';
       }
@@ -766,40 +897,72 @@
     }
   }
 
+  function populateProgramSelect(selectedValue) {
+    const select = $('channel-dialog-program');
+    if (!select) return;
+    const options = [el('option', { value: '' }, 'None')];
+    const names = new Set();
+    for (const program of app.programs) {
+      if (!program || typeof program.name !== 'string') continue;
+      names.add(program.name);
+      options.push(el('option', { value: program.name }, program.name));
+    }
+    if (selectedValue && !names.has(selectedValue)) {
+      options.push(el('option', { value: selectedValue }, selectedValue));
+    }
+    select.replaceChildren(...options);
+    select.value = selectedValue || '';
+  }
+
   function openChannelDialog(mode, channel) {
     closeMenus();
-    app.channelDialogMode = mode;
+    const editing = mode === 'edit' && channel;
+    app.channelDialogMode = editing ? 'edit' : 'create';
+    app.channelDialogId = editing ? channel.id : null;
     const name = $('channel-dialog-name');
     const source = $('channel-dialog-source');
+    const description = $('channel-dialog-description');
+    const video = $('channel-dialog-video');
+    const audio = $('channel-dialog-audio');
+    const captioning = $('channel-dialog-captioning');
+    const pkg = $('channel-dialog-package');
+    const outputs = $('channel-dialog-outputs');
     const save = $('channel-dialog-save');
     const note = $('channel-dialog-note');
     $('channel-dialog-msg').textContent = '';
     $('channel-dialog-msg').className = 'form-msg bad';
-    if (mode === 'view' && channel) {
+    if (editing) {
       name.value = String(channel.name ?? '');
       source.value = String(channel.source ?? '');
-      name.disabled = true;
-      source.disabled = true;
-      save.disabled = true;
-      note.textContent = `Read-only view of channel #${channel.id}. Updating a channel is not available in this build (no update route); lifecycle actions and creation are wired to the REST API.`;
+      description.value = String(channel.description ?? '');
+      video.value = String(channel.video_stream ?? '');
+      audio.value = String(channel.audio_stream ?? '');
+      captioning.checked = Boolean(channel.captioning);
+      pkg.value = String(channel.package ?? '');
+      outputs.value = String(channel.outputs ?? '');
+      note.textContent = `Edit channel #${channel.id}. Changes are saved with PUT /api/channels/${channel.id}.`;
     } else {
-      app.channelDialogMode = 'create';
       name.value = '';
       source.value = '';
-      name.disabled = false;
-      source.disabled = false;
-      save.disabled = false;
-      note.textContent = 'Create a channel with Name and Source. Only Name and Source are stored in this build; the remaining fields mirror the planned layout and are disabled.';
+      description.value = '';
+      video.value = '';
+      audio.value = '';
+      captioning.checked = false;
+      pkg.value = app.outputsLoaded && app.outputs && typeof app.outputs.bucket === 'string' ? app.outputs.bucket : '';
+      outputs.value = app.outputsLoaded && app.outputs && typeof app.outputs.endpoint === 'string' ? app.outputs.endpoint : '';
+      note.textContent = 'Create a channel. Name and Source are required; optional metadata is stored through POST /api/channels.';
     }
+    populateProgramSelect(editing ? String(channel.program ?? '') : '');
+    name.disabled = false;
+    source.disabled = false;
+    save.disabled = false;
     updateChannelDialogOutputs();
     openDialog('dialog-channel');
-    if (app.channelDialogMode === 'create') name.focus();
-    else save.focus();
+    name.focus();
   }
 
   async function handleChannelDialogSubmit(event) {
     event.preventDefault();
-    if (app.channelDialogMode !== 'create') return;
     const nameInput = $('channel-dialog-name');
     const sourceInput = $('channel-dialog-source');
     const msg = $('channel-dialog-msg');
@@ -812,39 +975,853 @@
       (name ? sourceInput : nameInput).focus();
       return;
     }
+    const payload = {
+      name,
+      source,
+      description: $('channel-dialog-description').value.trim(),
+      program: $('channel-dialog-program').value,
+      video_stream: $('channel-dialog-video').value.trim(),
+      audio_stream: $('channel-dialog-audio').value.trim(),
+      captioning: $('channel-dialog-captioning').checked,
+      package: $('channel-dialog-package').value.trim(),
+      outputs: $('channel-dialog-outputs').value.trim(),
+    };
+    const editing = app.channelDialogMode === 'edit' && Number.isInteger(app.channelDialogId);
     save.disabled = true;
     const label = save.textContent;
     save.textContent = 'Saving…';
     try {
-      const reply = await fetchJson('/api/channels', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, source }),
-      });
-      const state = reply && reply.channel && reply.channel.state ? reply.channel.state : 'Waiting';
-      if (reply && Number.isInteger(reply.id)) {
-        app.selectedChannel = reply.id;
+      const reply = editing
+        ? await fetchJson(`/api/channels/${app.channelDialogId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await fetchJson('/api/channels', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+      const channel = reply && reply.channel ? reply.channel : null;
+      const id = editing ? app.channelDialogId : (reply && Number.isInteger(reply.id) ? reply.id : null);
+      if (Number.isInteger(id)) {
+        app.selectedChannel = id;
         app.channelActionMsg = null;
       }
       closeDialog('dialog-channel');
-      toast(`Channel #${reply.id} created in ${state}.`, 'ok');
+      toast(editing ? `Channel #${id} updated.` : `Channel #${id} created in ${channel && channel.state ? channel.state : 'Waiting'}.`, 'ok');
       await refreshAll();
     } catch (err) {
-      msg.textContent = `Create failed: ${err.message}`;
-      toast(`Create channel failed — ${err.message}`, 'error');
+      msg.textContent = `${editing ? 'Update' : 'Create'} failed: ${err.message}`;
+      toast(`${editing ? 'Update' : 'Create'} channel failed — ${err.message}`, 'error');
     } finally {
       save.disabled = false;
       save.textContent = label;
     }
   }
 
-  /* ---------- Schedule dialogs (placeholders) ---------- */
+  /* ---------- Sources ---------- */
+
+  function configObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  }
+
+  function sourceTrackList(source, key) {
+    const config = configObject(source.config);
+    const list = config[key];
+    return Array.isArray(list) ? list.filter((item) => typeof item === 'string' && item.trim() !== '') : [];
+  }
+
+  function renderSources(force = false) {
+    if (app.sourcesLoaded) {
+      if (app.sources.length === 0) app.selectedSource = null;
+      else if (app.selectedSource === null || !app.sources.some((source) => source && source.id === app.selectedSource)) {
+        app.selectedSource = app.sources[0].id;
+      }
+    }
+    const sig = JSON.stringify({
+      loaded: app.sourcesLoaded,
+      error: app.sourcesError,
+      sources: app.sources,
+      selected: app.selectedSource,
+      editing: app.editingSource,
+    });
+    if (!force && sig === app.sig.sources) return;
+    app.sig.sources = sig;
+
+    const list = $('source-list');
+    const empty = $('source-list-empty');
+    const listWrapEmpty = !app.sourcesLoaded || app.sources.length === 0;
+    if (!app.sourcesLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Sources unavailable — ${app.sourcesError || 'the service did not answer.'}`));
+      empty.hidden = true;
+    } else if (app.sources.length === 0) {
+      list.replaceChildren();
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+      list.replaceChildren(...app.sources.map((source) => {
+        const selected = source.id === app.selectedSource;
+        return el('li', {},
+          el('button', {
+            type: 'button',
+            class: `entity-item${selected ? ' is-selected' : ''}`,
+            'data-source-id': String(source.id),
+            'aria-pressed': selected ? 'true' : 'false',
+            title: `View source #${source.id}`,
+          },
+            el('span', { class: 'entity-row' },
+              el('span', { class: 'chan-id', text: `#${source.id}` }),
+              el('span', { class: 'entity-name', text: String(source.name ?? '') }),
+              el('span', { class: 'badge badge-queued', text: String(source.kind ?? '') })),
+            el('span', { class: 'entity-sub', text: String(source.url || 'no URL') })));
+      }));
+    }
+    const pill = $('sources-pill');
+    if (pill) pill.textContent = !app.sourcesLoaded ? 'unavailable' : `Live · ${app.sources.length} source${app.sources.length === 1 ? '' : 's'}`;
+
+    const selected = app.sources.find((source) => source && source.id === app.selectedSource) || null;
+    $('source-detail-empty').hidden = Boolean(selected);
+    $('source-detail').hidden = !selected;
+    if (!selected) {
+      if (app.sourcesLoaded && app.sources.length === 0) {
+        $('source-detail-empty').replaceChildren(
+          el('strong', { text: 'No sources yet' }),
+          'Add a source with the Configure Source form on the left. Supported kinds: SDI, TS, RTMP, SRT, NDI, ST2110.',
+        );
+      } else {
+        $('source-detail-empty').replaceChildren(
+          el('strong', { text: 'No source selected' }),
+          'Select a source from the list or add a new one.',
+        );
+      }
+      return;
+    }
+    renderSourceDetail(selected);
+    if (listWrapEmpty) {
+      /* keep empty-state layout deterministic */
+    }
+  }
+
+  function renderSourceDetail(source) {
+    $('source-detail-name').textContent = String(source.name ?? '');
+    const kind = String(source.kind ?? '');
+    const url = String(source.url ?? '');
+    $('source-detail-sub').textContent = `#${source.id} · ${kind} · ${url || 'no URL'}`;
+    $('source-preview-text').textContent = `${kind}${url ? ' · ' + url : ''}`;
+    $('source-preview-note').textContent = `Preview reflects source #${source.id} (${String(source.name ?? '')}); live media capture is not part of this build.`;
+
+    const config = configObject(source.config);
+    const audio = sourceTrackList(source, 'audio_tracks');
+    const text = sourceTrackList(source, 'text_tracks');
+    const configKeys = Object.keys(config);
+    const stats = [
+      ['ID', String(source.id)],
+      ['Kind', kind],
+      ['URL', url || '—'],
+      ['Config keys', configKeys.length ? configKeys.join(', ') : 'none'],
+      ['Audio tracks', String(audio.length)],
+      ['Text tracks', String(text.length)],
+    ];
+    const frag = [];
+    for (const [term, value] of stats) frag.push(el('dt', { text: term }), el('dd', {}, el('code', { text: value })));
+    $('source-stats-kv').replaceChildren(...frag);
+
+    const renderTracks = (listId, items, key) => {
+      const list = $(listId);
+      if (!items.length) {
+        list.replaceChildren(el('li', { class: 'kv-muted', text: 'No tracks configured.' }));
+        return;
+      }
+      list.replaceChildren(...items.map((label, index) => el('li', {},
+        el('span', { text: label }),
+        ' ',
+        el('button', {
+          class: 'btn btn-sm',
+          type: 'button',
+          title: `Remove ${key === 'audio_tracks' ? 'audio' : 'text'} track`,
+          onclick: () => removeSourceTrack(key, index),
+        }, 'Remove'))));
+    };
+    renderTracks('source-audio-list', audio, 'audio_tracks');
+    renderTracks('source-text-list', text, 'text_tracks');
+  }
+
+  function selectSource(id) {
+    if (!Number.isInteger(id) || app.selectedSource === id) return;
+    app.selectedSource = id;
+    renderSources(true);
+  }
+
+  function resetSourceForm() {
+    app.editingSource = null;
+    $('source-form-title').textContent = 'Configure Source';
+    $('source-name').value = '';
+    $('source-kind').value = 'SDI';
+    $('source-url').value = '';
+    $('source-config').value = '';
+    $('source-save').textContent = 'Add Source';
+    $('source-cancel').hidden = true;
+    $('source-form-msg').textContent = '';
+    $('source-form-msg').className = 'form-msg';
+  }
+
+  function startNewSource() {
+    resetSourceForm();
+    $('source-name').focus();
+  }
+
+  function startEditSource(source) {
+    if (!source) return;
+    app.editingSource = source.id;
+    $('source-form-title').textContent = `Configure Source · Edit #${source.id}`;
+    $('source-name').value = String(source.name ?? '');
+    $('source-kind').value = String(source.kind ?? 'SDI');
+    $('source-url').value = String(source.url ?? '');
+    let configText = '{}';
+    try {
+      configText = JSON.stringify(source.config && typeof source.config === 'object' ? source.config : {}, null, 2);
+    } catch (_) {
+      configText = '{}';
+    }
+    $('source-config').value = configText;
+    $('source-save').textContent = 'Save Source';
+    $('source-cancel').hidden = false;
+    $('source-form-msg').textContent = '';
+    $('source-form-msg').className = 'form-msg';
+    $('source-name').focus();
+  }
+
+  async function handleSourceSubmit(event) {
+    event.preventDefault();
+    const msg = $('source-form-msg');
+    msg.className = 'form-msg';
+    const name = $('source-name').value.trim();
+    const kind = $('source-kind').value;
+    const url = $('source-url').value.trim();
+    const configText = $('source-config').value.trim();
+    if (!name) {
+      msg.textContent = 'Source name is required.';
+      msg.className = 'form-msg bad';
+      $('source-name').focus();
+      return;
+    }
+    let config = {};
+    if (configText) {
+      try {
+        config = JSON.parse(configText);
+      } catch (err) {
+        msg.textContent = `Config must be valid JSON: ${err.message}`;
+        msg.className = 'form-msg bad';
+        return;
+      }
+      if (!config || typeof config !== 'object' || Array.isArray(config)) {
+        msg.textContent = 'Config must be a JSON object.';
+        msg.className = 'form-msg bad';
+        return;
+      }
+    }
+    const editing = Number.isInteger(app.editingSource);
+    const payload = { name, kind, url, config };
+    const save = $('source-save');
+    save.disabled = true;
+    try {
+      const reply = editing
+        ? await fetchJson(`/api/sources/${app.editingSource}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await fetchJson('/api/sources', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+      const id = reply && reply.source ? reply.source.id : app.editingSource;
+      if (Number.isInteger(id)) app.selectedSource = id;
+      resetSourceForm();
+      toast(editing ? `Source #${id} updated.` : `Source #${id} added.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Source save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  async function deleteSelectedSource() {
+    const source = app.sources.find((item) => item && item.id === app.selectedSource);
+    if (!source) return;
+    try {
+      await fetchJson(`/api/sources/${source.id}`, { method: 'DELETE' });
+      if (app.editingSource === source.id) resetSourceForm();
+      app.selectedSource = null;
+      toast(`Source #${source.id} removed.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove source failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function updateSourceConfig(source, config) {
+    await fetchJson(`/api/sources/${source.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config }),
+    });
+    await refreshAll();
+  }
+
+  async function addSourceTrack(key) {
+    const source = app.sources.find((item) => item && item.id === app.selectedSource);
+    if (!source) return;
+    const inputId = key === 'audio_tracks' ? 'source-audio-input' : 'source-text-input';
+    const value = $(inputId).value.trim();
+    if (!value) {
+      toast('Enter a track label first.', 'error');
+      return;
+    }
+    const config = cloneJson(configObject(source.config));
+    const existing = Array.isArray(config[key]) ? config[key] : [];
+    existing.push(value);
+    config[key] = existing;
+    try {
+      await updateSourceConfig(source, config);
+      $(inputId).value = '';
+      toast(`Track “${value}” added to source #${source.id}.`, 'ok');
+    } catch (err) {
+      toast(`Add track failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function removeSourceTrack(key, index) {
+    const source = app.sources.find((item) => item && item.id === app.selectedSource);
+    if (!source) return;
+    const config = cloneJson(configObject(source.config));
+    if (!Array.isArray(config[key])) return;
+    config[key].splice(index, 1);
+    try {
+      await updateSourceConfig(source, config);
+      toast('Track removed.', 'ok');
+    } catch (err) {
+      toast(`Remove track failed — ${err.message}`, 'error');
+    }
+  }
+
+  function showSourceStatistics() {
+    const source = app.sources.find((item) => item && item.id === app.selectedSource);
+    if (!source) return;
+    const config = configObject(source.config);
+    const keys = Object.keys(config);
+    const audio = sourceTrackList(source, 'audio_tracks').length;
+    const text = sourceTrackList(source, 'text_tracks').length;
+    toast(`Source #${source.id} (${source.kind}): ${source.url || 'no URL'}, ${keys.length} config key(s), ${audio} audio track(s), ${text} text track(s).`, 'info');
+  }
+
+  /* ---------- Programs ---------- */
+
+  function renditionLabel(rendition, index) {
+    if (typeof rendition === 'string') return rendition;
+    if (rendition && typeof rendition === 'object') {
+      if (typeof rendition.name === 'string' && rendition.name.trim()) return rendition.name;
+      return JSON.stringify(rendition);
+    }
+    return `Rendition ${index + 1}`;
+  }
+
+  function renderPrograms(force = false) {
+    if (app.programsLoaded) {
+      if (app.programs.length === 0) app.selectedProgram = null;
+      else if (app.selectedProgram === null || !app.programs.some((program) => program && program.id === app.selectedProgram)) {
+        app.selectedProgram = app.programs[0].id;
+      }
+    }
+    const sig = JSON.stringify({
+      loaded: app.programsLoaded,
+      error: app.programsError,
+      programs: app.programs,
+      selected: app.selectedProgram,
+      assets: app.assets,
+      assetsLoaded: app.assetsLoaded,
+    });
+    if (!force && sig === app.sig.programs) return;
+    app.sig.programs = sig;
+
+    const list = $('program-list');
+    const empty = $('program-list-empty');
+    if (!app.programsLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Programs unavailable — ${app.programsError || 'the service did not answer.'}`));
+      empty.hidden = true;
+    } else if (app.programs.length === 0) {
+      list.replaceChildren();
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+      list.replaceChildren(...app.programs.map((program) => {
+        const selected = program.id === app.selectedProgram;
+        const renditions = Array.isArray(program.renditions) ? program.renditions : [];
+        return el('li', {},
+          el('button', {
+            type: 'button',
+            class: `entity-item${selected ? ' is-selected' : ''}`,
+            'data-program-id': String(program.id),
+            'aria-pressed': selected ? 'true' : 'false',
+            title: `View program #${program.id}`,
+          },
+            el('span', { class: 'entity-row' },
+              el('span', { class: 'chan-id', text: `#${program.id}` }),
+              el('span', { class: 'entity-name', text: String(program.name ?? '') }),
+              el('span', { class: 'entity-meta', text: `${renditions.length} rendition${renditions.length === 1 ? '' : 's'}` })),
+            el('span', { class: 'entity-sub', text: String(program.description || 'no description') })));
+      }));
+    }
+    const pill = $('programs-pill');
+    if (pill) pill.textContent = !app.programsLoaded ? 'unavailable' : `Live · ${app.programs.length} program${app.programs.length === 1 ? '' : 's'}`;
+
+    const program = app.programs.find((item) => item && item.id === app.selectedProgram) || null;
+    $('program-detail-empty').hidden = Boolean(program);
+    $('program-detail').hidden = !program;
+    if (!program) {
+      if (app.programsLoaded && app.programs.length === 0) {
+        $('program-detail-empty').replaceChildren(
+          el('strong', { text: 'No programs yet' }),
+          'Add a program with the Configure Program form on the left. Renditions are stored as an array through /api/programs.',
+        );
+      } else {
+        $('program-detail-empty').replaceChildren(
+          el('strong', { text: 'No program selected' }),
+          'Select a program from the list or add a new one.',
+        );
+      }
+      return;
+    }
+    renderProgramDetail(program);
+  }
+
+  function renderProgramDetail(program) {
+    const renditions = Array.isArray(program.renditions) ? program.renditions : [];
+    $('program-detail-name').textContent = String(program.name ?? '');
+    $('program-detail-sub').textContent = `#${program.id} · ${renditions.length} rendition${renditions.length === 1 ? '' : 's'}`;
+    $('program-description-view').textContent = program.description ? String(program.description) : 'No description configured.';
+
+    const treeItems = renditions.length
+      ? el('ol', {}, ...renditions.map((rendition, index) => el('li', {},
+          `Rendition: ${renditionLabel(rendition, index)}`,
+          el('ol', {},
+            el('li', {}, 'Segment: primary'),
+            el('li', {}, 'Material: program output')))))
+      : el('li', { class: 'kv-muted', text: 'No renditions configured.' });
+    const structure = el('ol', { class: 'tree-list' },
+      el('li', {}, `Program: ${String(program.name ?? '')}`, treeItems));
+    $('program-structure').replaceChildren(structure);
+
+    const materials = $('program-materials-list');
+    if (!app.assetsLoaded) {
+      materials.replaceChildren(el('li', { class: 'kv-muted', text: 'Asset library unavailable.' }));
+    } else if (app.assets.length === 0) {
+      materials.replaceChildren(el('li', { class: 'kv-muted', text: 'No uploaded assets yet. Use Browse to upload one.' }));
+    } else {
+      materials.replaceChildren(...app.assets.map((asset) => el('li', {},
+        el('span', { text: asset.name }),
+        ' ',
+        el('span', { class: 'kv-muted', text: `(${Number(asset.size) || 0} bytes)` }))));
+    }
+  }
+
+  function selectProgram(id) {
+    if (!Number.isInteger(id) || app.selectedProgram === id) return;
+    app.selectedProgram = id;
+    renderPrograms(true);
+  }
+
+  function resetProgramForm() {
+    app.editingProgram = null;
+    $('program-form-title').textContent = 'Configure Program';
+    $('program-name').value = '';
+    $('program-description').value = '';
+    $('program-renditions').value = '';
+    $('program-save').textContent = 'Add Program';
+    $('program-cancel').hidden = true;
+    $('program-form-msg').textContent = '';
+    $('program-form-msg').className = 'form-msg';
+  }
+
+  function startNewProgram() {
+    resetProgramForm();
+    $('program-name').focus();
+  }
+
+  function startEditProgram(program) {
+    if (!program) return;
+    app.editingProgram = program.id;
+    $('program-form-title').textContent = `Configure Program · Edit #${program.id}`;
+    $('program-name').value = String(program.name ?? '');
+    $('program-description').value = String(program.description ?? '');
+    const renditions = Array.isArray(program.renditions) ? program.renditions : [];
+    $('program-renditions').value = renditions.every((item) => typeof item === 'string')
+      ? renditions.join(', ')
+      : JSON.stringify(renditions);
+    $('program-save').textContent = 'Save Program';
+    $('program-cancel').hidden = false;
+    $('program-form-msg').textContent = '';
+    $('program-form-msg').className = 'form-msg';
+    $('program-name').focus();
+  }
+
+  async function handleProgramSubmit(event) {
+    event.preventDefault();
+    const msg = $('program-form-msg');
+    msg.className = 'form-msg';
+    const name = $('program-name').value.trim();
+    const description = $('program-description').value.trim();
+    const renditionsText = $('program-renditions').value.trim();
+    if (!name) {
+      msg.textContent = 'Program name is required.';
+      msg.className = 'form-msg bad';
+      $('program-name').focus();
+      return;
+    }
+    const renditions = renditionsText
+      ? renditionsText.split(',').map((part) => part.trim()).filter(Boolean)
+      : [];
+    const editing = Number.isInteger(app.editingProgram);
+    const payload = { name, description, renditions };
+    const save = $('program-save');
+    save.disabled = true;
+    try {
+      const reply = editing
+        ? await fetchJson(`/api/programs/${app.editingProgram}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await fetchJson('/api/programs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+      const id = reply && reply.program ? reply.program.id : app.editingProgram;
+      if (Number.isInteger(id)) app.selectedProgram = id;
+      resetProgramForm();
+      toast(editing ? `Program #${id} updated.` : `Program #${id} added.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Program save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  async function deleteSelectedProgram() {
+    const program = app.programs.find((item) => item && item.id === app.selectedProgram);
+    if (!program) return;
+    try {
+      await fetchJson(`/api/programs/${program.id}`, { method: 'DELETE' });
+      if (app.editingProgram === program.id) resetProgramForm();
+      app.selectedProgram = null;
+      toast(`Program #${program.id} removed.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove program failed — ${err.message}`, 'error');
+    }
+  }
+
+  /* ---------- Assets ---------- */
+
+  function renderAssets(force = false) {
+    const sig = JSON.stringify({ loaded: app.assetsLoaded, error: app.assetsError, assets: app.assets });
+    if (!force && sig === app.sig.assets) return;
+    app.sig.assets = sig;
+    const list = $('asset-list');
+    const empty = $('asset-empty');
+    if (!list) return;
+    if (!app.assetsLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, app.assetsError || 'Asset library unavailable.'));
+      empty.hidden = true;
+      return;
+    }
+    if (app.assets.length === 0) {
+      list.replaceChildren();
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    list.replaceChildren(...app.assets.map((asset) => el('li', { class: 'entity-item asset-row' },
+      el('span', { class: 'entity-row' },
+        el('span', { class: 'entity-name', text: String(asset.name ?? '') }),
+        el('span', { class: 'entity-meta', text: `${Number(asset.size) || 0} bytes` })),
+      el('div', { class: 'toolbar-actions' },
+        el('button', {
+          class: 'btn btn-sm btn-danger',
+          type: 'button',
+          title: `Remove ${String(asset.name ?? '')}`,
+          onclick: () => deleteAsset(String(asset.name ?? '')),
+        }, 'Remove')))));
+  }
+
+  function openAssetsDialog() {
+    closeMenus();
+    $('asset-msg').textContent = '';
+    $('asset-msg').className = 'form-msg';
+    renderAssets(true);
+    openDialog('dialog-assets');
+    const input = $('asset-file');
+    if (input) input.focus();
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const comma = result.indexOf(',');
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('could not read the selected file'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleAssetUpload(event) {
+    event.preventDefault();
+    const msg = $('asset-msg');
+    const input = $('asset-file');
+    const button = $('asset-upload');
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    const file = input.files && input.files[0];
+    if (!file) {
+      msg.textContent = 'Choose a file to upload.';
+      msg.className = 'form-msg bad';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      msg.textContent = 'File exceeds the 5 MB asset limit.';
+      msg.className = 'form-msg bad';
+      return;
+    }
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = 'Uploading…';
+    try {
+      const content_base64 = await fileToBase64(file);
+      const reply = await fetchJson('/api/assets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: file.name, content_base64 }),
+      });
+      const name = reply && reply.asset ? reply.asset.name : file.name;
+      msg.textContent = `Uploaded ${name}.`;
+      msg.className = 'form-msg ok';
+      input.value = '';
+      toast(`Asset ${name} uploaded.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Upload failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Asset upload failed — ${err.message}`, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
+  async function deleteAsset(name) {
+    try {
+      await fetchJson(`/api/assets/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      toast(`Asset ${name} removed.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove asset failed — ${err.message}`, 'error');
+    }
+  }
+
+  /* ---------- Encoders (live workers + stream/channel list) ---------- */
+
+  function selectEncoder(id) {
+    if (!Number.isInteger(id) || app.selectedEncoder === id) return;
+    app.selectedEncoder = id;
+    renderEncoders(true);
+  }
+
+  function openChannelFromStream(id) {
+    if (!Number.isInteger(id)) return;
+    app.selectedChannel = id;
+    app.channelActionMsg = null;
+    if (location.hash === '#/live/channels') {
+      renderChannels(true);
+    } else {
+      location.hash = '#/live/channels';
+    }
+  }
+
+  function renderEncoders(force = false) {
+    if (app.channelsLoaded) {
+      if (app.channels.length === 0) app.selectedEncoder = null;
+      else if (app.selectedEncoder === null || !app.channels.some((channel) => channel && channel.id === app.selectedEncoder)) {
+        app.selectedEncoder = app.channels[0].id;
+      }
+    }
+    const sig = JSON.stringify({
+      loaded: app.channelsLoaded,
+      error: app.channelError,
+      channels: app.channels,
+      workersLoaded: app.workersLoaded,
+      workers: app.workers,
+      selected: app.selectedEncoder,
+    });
+    if (!force && sig === app.sig.encoders) return;
+    app.sig.encoders = sig;
+
+    const list = $('encoder-list');
+    const empty = $('encoder-list-empty');
+    if (!app.channelsLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Streams unavailable — ${app.channelError || 'the service did not answer.'}`));
+      empty.hidden = true;
+    } else if (app.channels.length === 0) {
+      list.replaceChildren();
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+      list.replaceChildren(...app.channels.map((channel) => {
+        const state = typeof channel.state === 'string' ? channel.state : 'Unknown';
+        const selected = channel.id === app.selectedEncoder;
+        return el('li', {},
+          el('button', {
+            type: 'button',
+            class: `entity-item${selected ? ' is-selected' : ''}`,
+            'data-encoder-id': String(channel.id),
+            'aria-pressed': selected ? 'true' : 'false',
+            title: `View encoder stream #${channel.id}`,
+          },
+            el('span', { class: 'entity-row' },
+              el('span', { class: 'chan-id', text: `#${channel.id}` }),
+              el('span', { class: 'entity-name', text: String(channel.name ?? '') }),
+              el('span', { class: `badge badge-${stateClass(state)}`, text: state })),
+            el('span', { class: 'entity-sub', text: String(channel.source ?? '') })));
+      }));
+    }
+
+    const selected = app.channels.find((channel) => channel && channel.id === app.selectedEncoder) || null;
+    const detail = $('encoder-detail-kv');
+    if (!selected) {
+      detail.replaceChildren(el('dd', { class: 'kv-empty' }, app.channelsLoaded ? 'No stream selected.' : 'Channel data unavailable.'));
+    } else {
+      const workers = selected.workers && typeof selected.workers === 'object' ? selected.workers : {};
+      const running = ['program', 'encode', 'preview'].filter((key) => workers[key]).length;
+      const rows = [
+        ['Stream', `#${selected.id} · ${String(selected.name ?? '')}`],
+        ['Source', String(selected.source ?? '—')],
+        ['Program', String(selected.program || '—')],
+        ['Video stream', String(selected.video_stream || '—')],
+        ['Audio stream', String(selected.audio_stream || '—')],
+        ['Description', String(selected.description || '—')],
+        ['State', String(selected.state ?? '—')],
+        ['Workers', `${running}/3 running`],
+      ];
+      const frag = [];
+      for (const [term, value] of rows) frag.push(el('dt', { text: term }), el('dd', {}, el('code', { text: value })));
+      detail.replaceChildren(...frag);
+    }
+
+    const body = $('encoder-streams-body');
+    if (!app.channelsLoaded) {
+      body.replaceChildren(el('tr', { class: 'empty-row' }, el('td', { colspan: '5' }, app.channelError || 'Channels unavailable.')));
+    } else if (app.channels.length === 0) {
+      body.replaceChildren(el('tr', { class: 'empty-row' },
+        el('td', { colspan: '5' },
+          el('strong', { text: 'No streams yet' }),
+          ' Use Add a new stream. to create a channel; it appears here with its worker state.')));
+    } else {
+      body.replaceChildren(...app.channels.map((channel) => {
+        const state = typeof channel.state === 'string' ? channel.state : 'Unknown';
+        const actions = el('td', { class: 'col-actions' });
+        actions.append(
+          el('button', {
+            class: 'btn btn-sm',
+            type: 'button',
+            title: `Open channel #${channel.id}`,
+            onclick: () => openChannelFromStream(channel.id),
+          }, 'Open'),
+          ' ',
+          el('button', {
+            class: 'btn btn-sm',
+            type: 'button',
+            title: `Configure channel #${channel.id}`,
+            onclick: () => openChannelDialog('edit', channel),
+          }, 'Configure'),
+        );
+        return el('tr', {},
+          el('td', {}, el('span', { class: 'chan-id', text: `#${channel.id}` }), ' ', String(channel.name ?? '')),
+          el('td', {}, el('code', { text: String(channel.source ?? '') })),
+          el('td', { text: String(channel.program || '—') }),
+          el('td', {}, el('span', { class: `badge badge-${stateClass(state)}`, text: state })),
+          actions);
+      }));
+    }
+  }
+
+  /* ---------- Schedules ---------- */
+
+  function dateKeyFromMs(ms) {
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return '';
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }
+
+  function todayDateKey() {
+    return dateKeyFromMs(Date.now());
+  }
+
+  function parseLocalDateTimeMs(dateText, timeText) {
+    if (!dateText) return NaN;
+    const time = timeText || '00:00';
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateText);
+    const timeMatch = /^(\d{2}):(\d{2})/.exec(time);
+    if (!match || !timeMatch) return NaN;
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(timeMatch[1]), Number(timeMatch[2]), 0, 0);
+    return date.getTime();
+  }
+
+  function scheduleChannelOptions(select, selectedId) {
+    if (!select) return;
+    const current = selectedId !== undefined ? selectedId : (select.value ? Number(select.value) : null);
+    if (!app.channelsLoaded) {
+      select.replaceChildren(el('option', { value: '' }, 'Channels unavailable'));
+      return;
+    }
+    if (app.channels.length === 0) {
+      select.replaceChildren(el('option', { value: '' }, 'No channels configured'));
+      return;
+    }
+    const options = app.channels.map((channel) => el('option', { value: String(channel.id) }, `#${channel.id} · ${String(channel.name ?? '')}`));
+    select.replaceChildren(...options);
+    if (Number.isInteger(current) && app.channels.some((channel) => channel.id === current)) {
+      select.value = String(current);
+    } else if (app.selectedChannel !== null && app.channels.some((channel) => channel.id === app.selectedChannel)) {
+      select.value = String(app.selectedChannel);
+    } else {
+      select.value = String(app.channels[0].id);
+    }
+  }
 
   function openScheduleDialog() {
     if (!app.calendarMonth) {
       const now = new Date();
       app.calendarMonth = new Date(now.getFullYear(), now.getMonth(), 1);
     }
+    if (!app.selectedScheduleDate) app.selectedScheduleDate = todayDateKey();
+    if (!$('schedule-date').value) $('schedule-date').value = app.selectedScheduleDate;
+    if (!$('schedule-time').value) $('schedule-time').value = '12:00';
+    scheduleChannelOptions($('schedule-channel'), app.selectedChannel);
+    scheduleChannelOptions($('event-channel'), app.selectedChannel);
+    $('schedule-msg').textContent = '';
+    $('schedule-msg').className = 'form-msg';
+    renderSchedules(true);
     renderCalendar();
     openDialog('dialog-schedule');
   }
@@ -856,6 +1833,27 @@
     }
     app.calendarMonth = new Date(app.calendarMonth.getFullYear(), app.calendarMonth.getMonth() + delta, 1);
     renderCalendar();
+  }
+
+  function selectCalendarDate(key) {
+    app.selectedScheduleDate = key;
+    $('schedule-date').value = key;
+    const parts = key.split('-').map(Number);
+    if (parts.length === 3 && parts.every(Number.isFinite)) {
+      app.calendarMonth = new Date(parts[0], parts[1] - 1, 1);
+    }
+    renderCalendar();
+  }
+
+  function updateSelectedDateNote() {
+    const note = $('calendar-selected-note');
+    if (!note) return;
+    if (!app.selectedScheduleDate) {
+      note.textContent = 'Click a day to select it.';
+      return;
+    }
+    const count = app.schedules.filter((schedule) => dateKeyFromMs(schedule.start_ms) === app.selectedScheduleDate).length;
+    note.textContent = `Selected ${app.selectedScheduleDate} · ${count} scheduled stream${count === 1 ? '' : 's'}.`;
   }
 
   function renderCalendar() {
@@ -876,20 +1874,247 @@
       cells.push(el('span', { class: 'cal-weekday', role: 'columnheader', text: label }));
     }
     const startWeekday = new Date(year, month, 1).getDay();
-    const today = new Date();
+    const todayKey = todayDateKey();
     for (let i = 0; i < 42; i += 1) {
       const date = new Date(year, month, 1 - startWeekday + i);
+      const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+      const daySchedules = app.schedules.filter((schedule) => dateKeyFromMs(schedule.start_ms) === key);
       const classes = ['cal-day'];
       if (date.getMonth() !== month) classes.push('is-outside');
-      if (date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth() && date.getDate() === today.getDate()) classes.push('is-today');
-      cells.push(el('span', {
+      if (key === todayKey) classes.push('is-today');
+      if (key === app.selectedScheduleDate) classes.push('is-selected');
+      if (daySchedules.length > 0) classes.push('has-schedule');
+      cells.push(el('button', {
+        type: 'button',
         class: classes.join(' '),
         role: 'gridcell',
+        'data-date': key,
         text: String(date.getDate()),
+        title: `${date.toDateString()}${daySchedules.length ? ` · ${daySchedules.length} scheduled` : ''}`,
         'aria-label': date.toDateString(),
+        'aria-pressed': key === app.selectedScheduleDate ? 'true' : 'false',
+        onclick: () => selectCalendarDate(key),
       }));
     }
     grid.replaceChildren(...cells);
+    updateSelectedDateNote();
+  }
+
+  function formatScheduleTime(ms) {
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return String(ms);
+    try {
+      return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    } catch (_) {
+      return date.toISOString();
+    }
+  }
+
+  function renderSchedules(force = false) {
+    const sig = JSON.stringify({
+      loaded: app.schedulesLoaded,
+      error: app.schedulesError,
+      schedules: app.schedules,
+      selectedDate: app.selectedScheduleDate,
+      channels: app.channels,
+      channelsLoaded: app.channelsLoaded,
+    });
+    if (!force && sig === app.sig.schedules) return;
+    app.sig.schedules = sig;
+
+    const list = $('scheduled-list');
+    const empty = $('scheduled-empty');
+    if (!app.schedulesLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Schedules unavailable — ${app.schedulesError || 'the service did not answer.'}`));
+      empty.hidden = true;
+    } else if (app.schedules.length === 0) {
+      list.replaceChildren();
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+      const sorted = [...app.schedules].sort((a, b) => (Number(a.start_ms) || 0) - (Number(b.start_ms) || 0));
+      list.replaceChildren(...sorted.map((schedule) => {
+        const channel = app.channels.find((item) => item && item.id === schedule.channel_id);
+        const channelName = channel ? String(channel.name ?? '') : `Channel #${schedule.channel_id}`;
+        const note = typeof schedule.note === 'string' && schedule.note.trim() ? schedule.note : 'Channel activation';
+        return el('li', { class: 'entity-item scheduled-item' },
+          el('div', { class: 'scheduled-main' },
+            el('span', { class: 'entity-name', text: note }),
+            el('span', { class: 'entity-sub', text: `${formatScheduleTime(schedule.start_ms)} · ${channelName} (#${schedule.channel_id}) · schedule #${schedule.id}` })),
+          el('div', { class: 'scheduled-actions' },
+            el('button', {
+              class: 'btn btn-sm btn-danger',
+              type: 'button',
+              title: `Delete schedule #${schedule.id}`,
+              onclick: () => deleteSchedule(schedule.id),
+            }, 'Delete')));
+      }));
+    }
+    scheduleChannelOptions($('schedule-channel'));
+    scheduleChannelOptions($('event-channel'));
+    if ($('dialog-schedule').open) renderCalendar();
+  }
+
+  async function handleScheduleSubmit(event) {
+    event.preventDefault();
+    const msg = $('schedule-msg');
+    msg.className = 'form-msg';
+    const channelId = Number($('schedule-channel').value);
+    const date = $('schedule-date').value;
+    const time = $('schedule-time').value;
+    const note = $('schedule-note').value.trim();
+    if (!Number.isInteger(channelId) || channelId <= 0) {
+      msg.textContent = 'Select a channel first.';
+      msg.className = 'form-msg bad';
+      return;
+    }
+    const startMs = parseLocalDateTimeMs(date, time);
+    if (!Number.isFinite(startMs) || startMs <= 0) {
+      msg.textContent = 'Pick a valid date and time.';
+      msg.className = 'form-msg bad';
+      return;
+    }
+    const payload = { channel_id: channelId, start_ms: startMs };
+    if (note) payload.note = note;
+    const button = $('schedule-save');
+    button.disabled = true;
+    try {
+      const reply = await fetchJson('/api/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const id = reply && reply.id;
+      $('schedule-note').value = '';
+      app.selectedScheduleDate = dateKeyFromMs(startMs);
+      msg.textContent = `Schedule #${id} saved for ${formatScheduleTime(startMs)}.`;
+      msg.className = 'form-msg ok';
+      toast(`Schedule #${id} saved.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Schedule save failed — ${err.message}`, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function deleteSchedule(id) {
+    try {
+      await fetchJson(`/api/schedules/${id}`, { method: 'DELETE' });
+      toast(`Schedule #${id} removed.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove schedule failed — ${err.message}`, 'error');
+    }
+  }
+
+  function openEventDialog() {
+    if (!app.calendarMonth) {
+      const now = new Date();
+      app.calendarMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    }
+    const selectedDate = $('schedule-date').value || app.selectedScheduleDate || todayDateKey();
+    scheduleChannelOptions($('event-channel'), app.selectedChannel);
+    const now = new Date();
+    const pad = (value) => String(value).padStart(2, '0');
+    const localDateTime = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    const startMs = parseLocalDateTimeMs(selectedDate, `${pad(now.getHours())}:${pad(now.getMinutes())}`);
+    const startValue = `${selectedDate}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const endValue = localDateTime(new Date((Number.isFinite(startMs) ? startMs : now.getTime()) + 60 * 60 * 1000));
+    $('event-start').value = startValue;
+    $('event-end').value = endValue;
+    $('event-title').value = '';
+    $('event-schedule').value = 'Once';
+    for (const box of document.querySelectorAll('[data-event-weekday]')) box.checked = false;
+    $('event-time-start').value = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    $('event-time-end').value = `${pad((now.getHours() + 1) % 24)}:${pad(now.getMinutes())}`;
+    $('event-range-start').value = selectedDate;
+    const rangeEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30);
+    $('event-range-end').value = `${rangeEnd.getFullYear()}-${pad(rangeEnd.getMonth() + 1)}-${pad(rangeEnd.getDate())}`;
+    $('event-msg').textContent = '';
+    openDialog('dialog-channel-event');
+    $('event-title').focus();
+  }
+
+  async function handleEventSave() {
+    const msg = $('event-msg');
+    msg.textContent = '';
+    const channelId = Number($('event-channel').value);
+    if (!Number.isInteger(channelId) || channelId <= 0) {
+      msg.textContent = 'Select a channel first.';
+      return;
+    }
+    const scheduleType = $('event-schedule').value;
+    const weekdays = [];
+    const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    for (const box of document.querySelectorAll('[data-event-weekday]')) {
+      if (box.checked) {
+        const index = Number(box.dataset.eventWeekday);
+        if (Number.isInteger(index) && names[index]) weekdays.push(names[index]);
+      }
+    }
+    const startText = $('event-start').value;
+    const endText = $('event-end').value;
+    const rangeStart = $('event-range-start').value;
+    const rangeEnd = $('event-range-end').value;
+    const timeStart = $('event-time-start').value;
+    const timeEnd = $('event-time-end').value;
+    let startMs = NaN;
+    let endMs = NaN;
+    if (startText) {
+      startMs = new Date(startText).getTime();
+      if (endText) endMs = new Date(endText).getTime();
+    } else if (rangeStart || timeStart) {
+      startMs = parseLocalDateTimeMs(rangeStart || todayDateKey(), timeStart || '00:00');
+      if (rangeEnd || timeEnd) {
+        endMs = parseLocalDateTimeMs(rangeEnd || rangeStart || todayDateKey(), timeEnd || timeStart || '00:00');
+      }
+    }
+    if (rangeStart && rangeEnd && rangeEnd < rangeStart) {
+      msg.textContent = 'Invalid range.';
+      return;
+    }
+    if (!Number.isFinite(startMs) || startMs <= 0) {
+      msg.textContent = 'Enter a valid start date/time.';
+      return;
+    }
+    if (Number.isFinite(endMs) && endMs <= startMs) {
+      msg.textContent = 'Invalid range.';
+      return;
+    }
+    const title = $('event-title').value.trim();
+    let prefix = `[${scheduleType}`;
+    if (scheduleType === 'Weekly' && weekdays.length) prefix += ` ${weekdays.join(',')}`;
+    prefix += ']';
+    const channel = app.channels.find((item) => item && item.id === channelId);
+    const fallbackTitle = channel ? String(channel.name ?? '') : `Channel #${channelId}`;
+    const note = `${prefix} ${title || fallbackTitle}`.trim();
+    const save = $('event-save');
+    save.disabled = true;
+    try {
+      const reply = await fetchJson('/api/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel_id: channelId, start_ms: startMs, note }),
+      });
+      const id = reply && reply.id;
+      app.selectedScheduleDate = dateKeyFromMs(startMs);
+      $('schedule-date').value = app.selectedScheduleDate;
+      if (startMs) {
+        const d = new Date(startMs);
+        app.calendarMonth = new Date(d.getFullYear(), d.getMonth(), 1);
+      }
+      closeDialog('dialog-channel-event');
+      toast(`Scheduled event #${id} saved.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Event save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
   }
 
   /* ---------- Workers (two live panels: Encoders + Workers diagnostics) ---------- */
@@ -1019,15 +2244,74 @@
     const errors = validateOutputs({ ...form, secret_key: outputsSecretAvailable() ? 'present' : '' });
     const msg = $('outputs-form-msg');
     if (errors.length === 0) {
-      msg.textContent = 'Validation passed — endpoint, bucket, keys and mode satisfy the local rules (outputs.rs).';
+      msg.textContent = 'Validation passed — endpoint, bucket, keys and mode satisfy the rules in outputs.rs.';
       msg.className = 'form-msg ok';
-      if (showToast) toast('Package validated locally (demo) — no output update endpoint exists; server configuration unchanged.', 'ok');
+      if (showToast) toast('Package validation passed.', 'ok');
       return true;
     }
     msg.textContent = `Validation failed: ${errors.join('; ')}.`;
     msg.className = 'form-msg bad';
     if (showToast) toast('Package validation failed — see the form message.', 'error');
     return false;
+  }
+
+  async function saveOutputs() {
+    const msg = $('outputs-form-msg');
+    const local = readOutputsForm();
+    const secret = local.secret_key || (app.outputs && typeof app.outputs.secret_key === 'string' ? app.outputs.secret_key : '');
+    const errors = validateOutputs({ ...local, secret_key: secret });
+    if (errors.length > 0) {
+      msg.textContent = `Validation failed: ${errors.join('; ')}.`;
+      msg.className = 'form-msg bad';
+      toast('Package validation failed — see the form message.', 'error');
+      return;
+    }
+    const payload = { ...local, secret_key: secret };
+    const button = $('outputs-save');
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = 'Saving…';
+    try {
+      const reply = await fetchJson('/api/outputs/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (reply && reply.outputs && typeof reply.outputs === 'object') {
+        app.outputs = reply.outputs;
+        app.outputsLoaded = true;
+        app.outputsError = '';
+      }
+      app.outputsFormDirty = false;
+      app.importedSecretPresent = false;
+      $('output-secret').value = '';
+      msg.textContent = 'Saved — the validated output configuration is stored in the running service.';
+      msg.className = 'form-msg ok';
+      toast('Output package saved.', 'ok');
+      app.sig.outputs = '';
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Save package failed — ${err.message}`, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
+  function previewOutputTarget() {
+    const note = $('outputs-preview-note');
+    if (!app.outputsLoaded || !app.outputs) {
+      const text = 'Output configuration unavailable.';
+      if (note) note.textContent = text;
+      toast(text, 'error');
+      return;
+    }
+    const o = app.outputs;
+    const target = `${display(o.mode)} → ${display(o.bucket)} @ ${display(o.endpoint)}`;
+    if (note) note.textContent = `Preview target: ${target} (access key ${display(o.access_key)}, secret hidden).`;
+    toast(`Output target: ${target}`, 'info');
   }
 
   function resetOutputsForm() {
@@ -1197,6 +2481,231 @@
     }
   }
 
+  function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function fallbackSettings() {
+    return {
+      network: { interface: 'loopback', ws_port: 8083, rest_port: 18000 },
+      external_resources: { resources: [] },
+      notifications: { email_enabled: false, email: '', snmp_traps: false },
+      thumbnails: { width: 320, height: 180, interval: 10 },
+      social_accounts: { accounts: [] },
+      audio_descriptions: { descriptions: [] },
+      advanced: { log_level: 'info', debug: false },
+    };
+  }
+
+  function settingsListItems(section, key) {
+    if (!app.settingsDraft) return [];
+    const sectionObj = configObject(app.settingsDraft[section]);
+    const list = sectionObj[key];
+    return Array.isArray(list) ? list : [];
+  }
+
+  function renderSettingsLists() {
+    const renderList = (listId, emptyId, items, labelFn, removeFn) => {
+      const list = $(listId);
+      const empty = $(emptyId);
+      if (!list || !empty) return;
+      if (!items.length) {
+        list.replaceChildren();
+        empty.hidden = false;
+        return;
+      }
+      empty.hidden = true;
+      list.replaceChildren(...items.map((item, index) => el('li', { class: 'entity-item scheduled-item' },
+        el('div', { class: 'scheduled-main' }, labelFn(item)),
+        el('div', { class: 'scheduled-actions' },
+          el('button', { class: 'btn btn-sm btn-danger', type: 'button', title: 'Remove this entry.', onclick: () => removeSettingsListItem('', '', index, removeFn) }, 'Remove')))));
+    };
+    renderList('settings-resources-list', 'settings-resources-empty', settingsListItems('external_resources', 'resources'), (item) => [
+      el('span', { class: 'entity-name', text: String(item.name ?? '') }),
+      el('span', { class: 'entity-sub', text: String(item.location ?? '') }),
+    ], { section: 'external_resources', key: 'resources' });
+    renderList('settings-social-list', 'settings-social-empty', settingsListItems('social_accounts', 'accounts'), (item) => [
+      el('span', { class: 'entity-name', text: String(item.account ?? '') }),
+      el('span', { class: 'entity-sub', text: String(item.provider ?? '') }),
+    ], { section: 'social_accounts', key: 'accounts' });
+    renderList('settings-audio-list', 'settings-audio-empty', settingsListItems('audio_descriptions', 'descriptions'), (item) => [
+      el('span', { class: 'entity-name', text: String(item.name ?? '') }),
+      el('span', { class: 'entity-sub', text: String(item.descriptor ?? '') }),
+    ], { section: 'audio_descriptions', key: 'descriptions' });
+  }
+
+  function removeSettingsListItem(_section, _key, index, target) {
+    if (!app.settingsDraft || !target) return;
+    const list = cloneJson(settingsListItems(target.section, target.key));
+    list.splice(index, 1);
+    if (!app.settingsDraft[target.section] || typeof app.settingsDraft[target.section] !== 'object') app.settingsDraft[target.section] = {};
+    app.settingsDraft[target.section][target.key] = list;
+    renderSettingsLists();
+  }
+
+  function fillSettingsForm() {
+    const s = app.settingsDraft || fallbackSettings();
+    const network = configObject(s.network);
+    $('settings-interface').value = network.interface === 'all' ? 'all' : 'loopback';
+    $('settings-ws-port').value = Number.isFinite(Number(network.ws_port)) ? String(network.ws_port) : '8083';
+    $('settings-rest-port').value = Number.isFinite(Number(network.rest_port)) ? String(network.rest_port) : '18000';
+    const n = configObject(s.notifications);
+    $('settings-notify-email-enabled').checked = Boolean(n.email_enabled);
+    $('settings-notify-snmp').checked = Boolean(n.snmp_traps);
+    $('settings-notify-email').value = typeof n.email === 'string' ? n.email : '';
+    const t = configObject(s.thumbnails);
+    $('settings-thumb-width').value = Number.isFinite(Number(t.width)) ? String(t.width) : '320';
+    $('settings-thumb-height').value = Number.isFinite(Number(t.height)) ? String(t.height) : '180';
+    $('settings-thumb-interval').value = Number.isFinite(Number(t.interval)) ? String(t.interval) : '10';
+    const a = configObject(s.advanced);
+    $('settings-log-level').value = ['debug', 'info', 'warn', 'error'].includes(a.log_level) ? a.log_level : 'info';
+    $('settings-debug').checked = Boolean(a.debug);
+    for (const id of ['settings-resource-name', 'settings-resource-location', 'settings-social-provider', 'settings-social-account', 'settings-audio-name', 'settings-audio-descriptor']) {
+      $(id).value = '';
+    }
+    for (const id of ['settings-resource-msg', 'settings-social-msg', 'settings-audio-msg']) {
+      $(id).textContent = '';
+      $(id).className = 'form-msg';
+    }
+    renderSettingsLists();
+  }
+
+  async function openSettings() {
+    closeMenus();
+    try {
+      const reply = await fetchJson('/api/settings');
+      if (reply && reply.settings && typeof reply.settings === 'object') {
+        app.settings = reply.settings;
+        app.settingsLoaded = true;
+        app.settingsError = '';
+      }
+    } catch (err) {
+      if (!app.settings) app.settings = fallbackSettings();
+      toast(`Using cached settings — ${err.message}`, 'error');
+    }
+    app.settingsDraft = cloneJson(app.settings || fallbackSettings());
+    $('settings-msg').textContent = '';
+    $('settings-msg').className = 'form-msg';
+    fillSettingsForm();
+    selectSettingsTab('network');
+    openDialog('dialog-settings');
+  }
+
+  function addSettingsListItem(section, key, item, msgId, fields) {
+    const msg = $(msgId);
+    msg.className = 'form-msg';
+    for (const [inputId, label] of fields) {
+      if (!$(inputId).value.trim()) {
+        msg.textContent = `${label} is required.`;
+        msg.className = 'form-msg bad';
+        $(inputId).focus();
+        return;
+      }
+    }
+    if (!app.settingsDraft) app.settingsDraft = fallbackSettings();
+    const list = cloneJson(settingsListItems(section, key));
+    list.push(item);
+    if (!app.settingsDraft[section] || typeof app.settingsDraft[section] !== 'object') app.settingsDraft[section] = {};
+    app.settingsDraft[section][key] = list;
+    msg.textContent = 'Added to the draft; press Save to persist.';
+    msg.className = 'form-msg ok';
+    for (const [inputId] of fields) $(inputId).value = '';
+    renderSettingsLists();
+  }
+
+  function handleResourceAdd() {
+    const name = $('settings-resource-name').value.trim();
+    const location = $('settings-resource-location').value.trim();
+    addSettingsListItem('external_resources', 'resources', { name, location }, 'settings-resource-msg', [
+      ['settings-resource-name', 'Resource name'],
+      ['settings-resource-location', 'Resource location'],
+    ]);
+  }
+
+  function handleSocialAdd() {
+    const provider = $('settings-social-provider').value.trim();
+    const account = $('settings-social-account').value.trim();
+    addSettingsListItem('social_accounts', 'accounts', { provider, account }, 'settings-social-msg', [
+      ['settings-social-provider', 'Provider'],
+      ['settings-social-account', 'Account'],
+    ]);
+  }
+
+  function handleAudioAdd() {
+    const name = $('settings-audio-name').value.trim();
+    const descriptor = $('settings-audio-descriptor').value.trim();
+    addSettingsListItem('audio_descriptions', 'descriptions', { name, descriptor }, 'settings-audio-msg', [
+      ['settings-audio-name', 'Name'],
+      ['settings-audio-descriptor', 'Descriptor'],
+    ]);
+  }
+
+  async function handleSettingsSave() {
+    const msg = $('settings-msg');
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    const toInt = (id) => {
+      const raw = $(id).value.trim();
+      if (!/^\d+$/.test(raw)) return NaN;
+      return Number(raw);
+    };
+    const wsPort = toInt('settings-ws-port');
+    const restPort = toInt('settings-rest-port');
+    const thumbWidth = toInt('settings-thumb-width');
+    const thumbHeight = toInt('settings-thumb-height');
+    const thumbInterval = toInt('settings-thumb-interval');
+    const emailEnabled = $('settings-notify-email-enabled').checked;
+    const email = $('settings-notify-email').value.trim();
+    const invalid = (text) => {
+      msg.textContent = text;
+      msg.className = 'form-msg bad';
+    };
+    if (!(wsPort >= 1 && wsPort <= 65535)) return invalid('WebSocket port must be an integer in 1..=65535.');
+    if (!(restPort >= 1 && restPort <= 65535)) return invalid('REST API port must be an integer in 1..=65535.');
+    if (!(thumbWidth >= 16 && thumbWidth <= 7680)) return invalid('Thumbnail width must be an integer in 16..=7680.');
+    if (!(thumbHeight >= 16 && thumbHeight <= 4320)) return invalid('Thumbnail height must be an integer in 16..=4320.');
+    if (!(thumbInterval >= 1 && thumbInterval <= 3600)) return invalid('Thumbnail interval must be an integer in 1..=3600.');
+    if (email && (!email.includes('@') || /\s/.test(email) || email.startsWith('@') || email.endsWith('@'))) {
+      return invalid('Notification email must be a valid email address.');
+    }
+    if (emailEnabled && !email) return invalid('Notification email is required when email notifications are enabled.');
+    const payload = {
+      network: { interface: $('settings-interface').value, ws_port: wsPort, rest_port: restPort },
+      external_resources: { resources: cloneJson(settingsListItems('external_resources', 'resources')) },
+      notifications: { email_enabled: emailEnabled, email, snmp_traps: $('settings-notify-snmp').checked },
+      thumbnails: { width: thumbWidth, height: thumbHeight, interval: thumbInterval },
+      social_accounts: { accounts: cloneJson(settingsListItems('social_accounts', 'accounts')) },
+      audio_descriptions: { descriptions: cloneJson(settingsListItems('audio_descriptions', 'descriptions')) },
+      advanced: { log_level: $('settings-log-level').value, debug: $('settings-debug').checked },
+    };
+    const button = $('settings-save');
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = 'Saving…';
+    try {
+      const reply = await fetchJson('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (reply && reply.settings && typeof reply.settings === 'object') {
+        app.settings = reply.settings;
+        app.settingsLoaded = true;
+        app.settingsDraft = cloneJson(reply.settings);
+      }
+      closeDialog('dialog-settings');
+      toast('Settings saved.', 'ok');
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Save settings failed — ${err.message}`, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
   /* ---------- System menu actions: export / import / logs / about / password ---------- */
 
   function downloadJson(data, filename) {
@@ -1212,7 +2721,14 @@
   async function exportConfiguration() {
     closeMenus();
     try {
-      const [channelsRes, outputsRes] = await Promise.all([fetchJson('/api/channels'), fetchJson('/api/outputs/config')]);
+      const [channelsRes, outputsRes, settingsRes, sourcesRes, programsRes, schedulesRes] = await Promise.all([
+        fetchJson('/api/channels'),
+        fetchJson('/api/outputs/config'),
+        fetchJson('/api/settings'),
+        fetchJson('/api/sources'),
+        fetchJson('/api/programs'),
+        fetchJson('/api/schedules'),
+      ]);
       const doc = {
         format: 'opencapture-stream/configuration@1',
         product: 'OpenCapture Stream',
@@ -1220,9 +2736,13 @@
         exported_at: new Date().toISOString(),
         channels: Array.isArray(channelsRes.channels) ? channelsRes.channels : [],
         outputs: outputsRes.outputs && typeof outputsRes.outputs === 'object' ? outputsRes.outputs : {},
+        settings: settingsRes.settings && typeof settingsRes.settings === 'object' ? settingsRes.settings : {},
+        sources: Array.isArray(sourcesRes.sources) ? sourcesRes.sources : [],
+        programs: Array.isArray(programsRes.programs) ? programsRes.programs : [],
+        schedules: Array.isArray(schedulesRes.schedules) ? schedulesRes.schedules : [],
       };
       downloadJson(doc, 'opencapture-stream-config.json');
-      toast(`Exported configuration: ${doc.channels.length} channel(s) and outputs.`, 'ok');
+      toast(`Exported configuration: ${doc.channels.length} channel(s), ${doc.sources.length} source(s), ${doc.programs.length} program(s), ${doc.schedules.length} schedule(s), outputs and settings.`, 'ok');
     } catch (err) {
       toast(`Export failed — ${err.message}`, 'error');
     }
@@ -1232,7 +2752,7 @@
     const input = event.target;
     const file = input.files && input.files[0];
     if (!file) return;
-    file.text().then((text) => {
+    file.text().then(async (text) => {
       let doc;
       try {
         doc = JSON.parse(text);
@@ -1240,32 +2760,38 @@
         throw new Error(`not valid JSON (${err.message})`);
       }
       if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('expected a JSON object');
-      if (doc.channels !== undefined && !Array.isArray(doc.channels)) throw new Error("'channels' must be an array");
-      if (doc.outputs !== undefined && (!doc.outputs || typeof doc.outputs !== 'object' || Array.isArray(doc.outputs))) throw new Error("'outputs' must be an object");
-      if (doc.channels === undefined && doc.outputs === undefined) throw new Error("expected 'channels' and/or 'outputs'");
-      const channelCount = Array.isArray(doc.channels) ? doc.channels.length : 0;
-      let appliedOutputs = false;
-      if (doc.outputs) {
-        const imported = {
-          mode: doc.outputs.mode === 'deploy' ? 'deploy' : doc.outputs.mode === 'push' ? 'push' : 'push',
-          bucket: typeof doc.outputs.bucket === 'string' ? doc.outputs.bucket : '',
-          endpoint: typeof doc.outputs.endpoint === 'string' ? doc.outputs.endpoint : '',
-          access_key: typeof doc.outputs.access_key === 'string' ? doc.outputs.access_key : '',
-        };
-        fillOutputsForm(imported);
-        app.importedSecretPresent = typeof doc.outputs.secret_key === 'string' && doc.outputs.secret_key.trim() !== '';
-        app.outputsFormDirty = true;
-        appliedOutputs = true;
-        const msg = $('outputs-form-msg');
-        msg.textContent = 'Imported configuration loaded into this editor (demo). Not sent to the server; no import endpoint exists in this build.';
-        msg.className = 'form-msg';
+      const payload = {};
+      if (doc.outputs !== undefined) {
+        if (!doc.outputs || typeof doc.outputs !== 'object' || Array.isArray(doc.outputs)) throw new Error("'outputs' must be an object");
+        payload.outputs = doc.outputs;
       }
-      return { channelCount, appliedOutputs };
-    }).then(({ channelCount, appliedOutputs }) => {
-      const parts = [];
-      if (channelCount) parts.push(`${channelCount} channel(s) parsed (live channels unchanged)`);
-      if (appliedOutputs) parts.push('outputs pre-filled into the Packages editor for review');
-      toast(`Import demo: ${parts.join('; ') || 'configuration parsed'} — server state unchanged.`, 'ok');
+      if (doc.settings !== undefined) {
+        if (!doc.settings || typeof doc.settings !== 'object' || Array.isArray(doc.settings)) throw new Error("'settings' must be an object");
+        payload.settings = doc.settings;
+      }
+      for (const key of ['sources', 'programs', 'schedules']) {
+        if (doc[key] !== undefined) {
+          if (!Array.isArray(doc[key])) throw new Error(`'${key}' must be an array`);
+          payload[key] = doc[key];
+        }
+      }
+      if (Object.keys(payload).length === 0) {
+        throw new Error("expected at least one of 'outputs', 'settings', 'sources', 'programs', 'schedules'");
+      }
+      const reply = await fetchJson('/api/config/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const applied = reply && Array.isArray(reply.applied) ? reply.applied : Object.keys(payload);
+      app.outputsFormDirty = false;
+      app.importedSecretPresent = false;
+      app.sig.outputs = '';
+      app.sig.schedules = '';
+      app.sig.sources = '';
+      app.sig.programs = '';
+      await refreshAll();
+      toast(`Configuration imported: ${applied.join(', ')}.`, 'ok');
     }).catch((err) => {
       toast(`Import failed — ${err.message}.`, 'error');
     }).finally(() => {
@@ -1276,20 +2802,31 @@
   async function downloadSystemLogs() {
     closeMenus();
     try {
-      const [snmp, workers] = await Promise.all([fetchJson('/api/snmp'), fetchJson('/api/workers')]);
+      const [snmp, workers, channelsRes, sourcesRes, programsRes, schedulesRes] = await Promise.all([
+        fetchJson('/api/snmp'),
+        fetchJson('/api/workers'),
+        fetchJson('/api/channels'),
+        fetchJson('/api/sources'),
+        fetchJson('/api/programs'),
+        fetchJson('/api/schedules'),
+      ]);
       const doc = {
         format: 'opencapture-stream/system-log@1',
         captured_at: new Date().toISOString(),
         product: 'OpenCapture Stream',
         version: app.version || '0.1.0',
         endpoint: location.host,
-        workers: { active: workers.active, total: workers.total },
+        workers: { active: workers.active, total: workers.total, rows: workers.workers },
+        channels: Array.isArray(channelsRes.channels) ? channelsRes.channels : [],
+        sources: Array.isArray(sourcesRes.sources) ? sourcesRes.sources : [],
+        programs: Array.isArray(programsRes.programs) ? programsRes.programs : [],
+        schedules: Array.isArray(schedulesRes.schedules) ? schedulesRes.schedules : [],
         snmp,
       };
       downloadJson(doc, 'opencapture-stream-system-log.json');
-      toast('System log placeholder downloaded (diagnostic snapshot from /api/snmp; no log file backend in this build).', 'ok');
+      toast('System log snapshot downloaded (/api/snmp, /api/workers, channels, sources, programs, schedules).', 'ok');
     } catch (err) {
-      toast(`System log placeholder unavailable — ${err.message}. No log file backend exists in this build.`, 'error');
+      toast(`System log download failed — ${err.message}.`, 'error');
     }
   }
 
@@ -1329,109 +2866,7 @@
     toast('Password change simulated locally — no password backend exists in this build; the demo session is unchanged.', 'ok');
   }
 
-  /* ---------- Command Protocol console (client-side simulation) ---------- */
-
-  function asObject(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  }
-
-  function strField(obj, keys) {
-    for (const key of keys) {
-      if (typeof obj[key] === 'string') return obj[key];
-    }
-    return undefined;
-  }
-
-  function valueId(obj) {
-    const value = obj.value;
-    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xFFFFFFFF) return value;
-    if (typeof value === 'string' && /^\d+$/.test(value)) {
-      const parsed = Number(value);
-      if (Number.isInteger(parsed) && parsed <= 0xFFFFFFFF) return parsed;
-    }
-    return null;
-  }
-
-  function simulateReply(command, rawData, identifier) {
-    const data = asObject(rawData);
-    const reply = (payload) => ({ command, identifier, data: payload });
-    const error = (description) => reply({ Description: description });
-    const channels = Array.isArray(app.channels) ? app.channels : [];
-
-    switch (command) {
-      case 'GetLiveStreamVersion':
-      case 'GetLiveSourceVersion':
-        return {
-          frame: reply({ value: app.version || '0.1.0' }),
-          note: 'The version value mirrors GET /api/version and the GetLiveStreamVersion handler in src/protocol.rs.',
-        };
-      case 'Authenticate': {
-        const name = (strField(data, ['Name', 'Username', 'name']) || '').trim();
-        const pass = strField(data, ['Password', 'password']) || '';
-        return {
-          frame: name && pass ? reply({ value: ADMIN_USER_ID }) : error('invalid credentials'),
-          note: 'Demo credential check only — no token is issued and the REST API is unauthenticated in this build.',
-        };
-      }
-      case 'GetUser':
-        return {
-          frame: reply({ Identifier: ADMIN_USER_ID, Name: 'admin', Username: 'admin' }),
-          note: '',
-        };
-      case 'GetChannels':
-      case 'SubscribeChannels':
-        return {
-          frame: reply({ Channels: channels }),
-          note: `Channels come from the latest GET /api/channels snapshot (${channels.length}).`,
-        };
-      case 'GetChannel':
-      case 'SyncAndGetChannel': {
-        const id = valueId(data);
-        if (id === null) return { frame: error('channel id is required'), note: 'Provide data like {"value": 1}.' };
-        const found = channels.find((channel) => channel && channel.id === id);
-        return {
-          frame: found ? reply(found) : error('channel not found'),
-          note: 'Resolved against the latest channel snapshot.',
-        };
-      }
-      case 'AddChannel': {
-        const name = strField(data, ['Name', 'name']) || '';
-        const source = (strField(data, ['Source', 'source', 'Description']) || '').trim() || 'default';
-        if (!name.trim()) {
-          return { frame: error('channel name must not be empty'), note: 'Provide a non-empty Name, for example {"Name": "Studio C", "Source": "sdi://3"}.' };
-        }
-        const nextId = channels.reduce((max, channel) => Math.max(max, Number(channel && channel.id) || 0), 0) + 1;
-        return {
-          frame: reply({ value: String(nextId) }),
-          note: `Simulation only: “${name.trim()}” (${source}) is not created on the server. Use the Channels screen for that.`,
-        };
-      }
-      case 'RemoveChannel': {
-        const id = valueId(data);
-        if (id === null) return { frame: error('channel id is required'), note: 'Provide data like {"value": 1}.' };
-        const exists = channels.some((channel) => channel && channel.id === id);
-        return {
-          frame: exists ? reply({ value: String(id) }) : error(`channel ${id} not found`),
-          note: 'Simulation only: nothing is removed on the server.',
-        };
-      }
-      case 'DescribeChannel':
-        return {
-          frame: reply({ Name: '', Description: '', Parameters: [], ParameterSelections: [], Categories: [] }),
-          note: '',
-        };
-      case 'RequestChannelPreview':
-        return {
-          frame: reply({ ok: true }),
-          note: 'Simulation only: no preview is requested.',
-        };
-      default:
-        return {
-          frame: error(`unknown command '${command}'`),
-          note: 'Pick a documented command above or type any name to inspect the error envelope.',
-        };
-    }
-  }
+  /* ---------- Command Protocol console (POST /api/command) ---------- */
 
   function updatePresetActive(command) {
     for (const button of $('command-presets').querySelectorAll('.preset')) {
@@ -1439,7 +2874,7 @@
     }
   }
 
-  function runConsole(fromUser = false) {
+  async function runConsole(fromUser = false) {
     if (fromUser) app.consoleTouched = true;
 
     const command = $('console-command').value.trim();
@@ -1468,18 +2903,30 @@
         return;
       }
     }
+    if (!command) {
+      msg.textContent = 'Enter a command name.';
+      msg.className = 'form-msg bad';
+      return;
+    }
 
     const requestFrame = { command, data, identifier };
-    const { frame, note } = simulateReply(command, data, identifier);
-
     $('console-request').textContent = JSON.stringify(requestFrame, null, 2);
-    $('console-reply').textContent = JSON.stringify(frame, null, 2);
     updatePresetActive(command);
-
-    const snapshotNote = app.channelsLoaded
-      ? ''
-      : ' Channel snapshot is not loaded yet, so channel commands behave as if no channels exist.';
-    $('console-hint').textContent = `Simulated locally — no WebSocket frame was sent.${note ? ' ' + note : ''}${snapshotNote}`;
+    $('console-hint').textContent = 'Sending to POST /api/command…';
+    try {
+      const reply = await fetchJson('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestFrame),
+      });
+      const shown = reply && Array.isArray(reply.replies) ? reply.replies : reply;
+      $('console-reply').textContent = JSON.stringify(shown, null, 2);
+      $('console-hint').textContent = 'Reply returned by POST /api/command (src/protocol.rs). The standalone WebSocket listener is available via ocstream serve-ws <port>.';
+    } catch (err) {
+      const frame = { command, identifier, data: { Description: `request failed: ${err.message}` } };
+      $('console-reply').textContent = JSON.stringify(frame, null, 2);
+      $('console-hint').textContent = 'POST /api/command failed; no reply was received.';
+    }
   }
 
   function buildPresets() {
@@ -1535,13 +2982,10 @@
       input.value = '';
       input.click();
     });
-    $('menu-settings').addEventListener('click', () => {
-      closeMenus();
-      selectSettingsTab('network');
-      openDialog('dialog-settings');
-    });
+    $('menu-settings').addEventListener('click', openSettings);
     $('menu-logs').addEventListener('click', downloadSystemLogs);
     $('menu-about').addEventListener('click', openAbout);
+    $('menu-upload-assets').addEventListener('click', openAssetsDialog);
     $('import-file').addEventListener('change', handleImportFile);
 
     document.addEventListener('click', (event) => {
@@ -1579,6 +3023,7 @@
     // Channels
     $('channel-add-button').addEventListener('click', () => openChannelDialog('create'));
     $('channel-configure-button').addEventListener('click', () => openChannelDialog('create'));
+    $('channel-empty-configure').addEventListener('click', () => openChannelDialog('create'));
     $('channel-list').addEventListener('click', (event) => {
       const item = event.target.closest('[data-channel-id]');
       if (!item) return;
@@ -1591,9 +3036,15 @@
     }
     $('detail-edit').addEventListener('click', () => {
       const channel = findChannel(app.selectedChannel);
-      if (channel) openChannelDialog('view', channel);
+      if (channel) openChannelDialog('edit', channel);
     });
     $('detail-schedule').addEventListener('click', openScheduleDialog);
+    $('channel-program-configure').addEventListener('click', () => {
+      const channel = findChannel(app.selectedChannel);
+      if (channel) openChannelDialog('edit', channel);
+    });
+    $('channel-program-schedule').addEventListener('click', openScheduleDialog);
+    $('channel-package-preview').addEventListener('click', previewOutputTarget);
     $('channel-dialog-form').addEventListener('submit', handleChannelDialogSubmit);
     document.querySelector('#channel-detail .tabs').addEventListener('click', (event) => {
       const tab = event.target.closest('[data-channel-tab]');
@@ -1601,17 +3052,73 @@
     });
     wireTablist(document.querySelector('#channel-detail .tabs'), '[data-channel-tab]', (tab) => selectChannelTab(tab.dataset.channelTab));
 
+    // Sources
+    $('source-add-button').addEventListener('click', startNewSource);
+    $('source-form').addEventListener('submit', handleSourceSubmit);
+    $('source-cancel').addEventListener('click', startNewSource);
+    $('source-list').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-source-id]');
+      if (item) selectSource(Number(item.dataset.sourceId));
+    });
+    $('source-stats-button').addEventListener('click', showSourceStatistics);
+    $('source-edit-button').addEventListener('click', () => {
+      const source = app.sources.find((item) => item && item.id === app.selectedSource);
+      if (source) startEditSource(source);
+    });
+    $('source-remove-button').addEventListener('click', deleteSelectedSource);
+    $('source-audio-add').addEventListener('click', () => addSourceTrack('audio_tracks'));
+    $('source-text-add').addEventListener('click', () => addSourceTrack('text_tracks'));
+
+    // Programs
+    $('program-add-button').addEventListener('click', startNewProgram);
+    $('program-form').addEventListener('submit', handleProgramSubmit);
+    $('program-cancel').addEventListener('click', startNewProgram);
+    $('program-list').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-program-id]');
+      if (item) selectProgram(Number(item.dataset.programId));
+    });
+    $('program-edit-button').addEventListener('click', () => {
+      const program = app.programs.find((item) => item && item.id === app.selectedProgram);
+      if (program) startEditProgram(program);
+    });
+    $('program-remove-button').addEventListener('click', deleteSelectedProgram);
+    $('program-browse-assets').addEventListener('click', openAssetsDialog);
+
+    // Encoders
+    $('encoder-list').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-encoder-id]');
+      if (item) selectEncoder(Number(item.dataset.encoderId));
+    });
+    $('encoder-add-button').addEventListener('click', () => openChannelDialog('create'));
+    $('encoder-add-stream').addEventListener('click', () => openChannelDialog('create'));
+    $('encoder-custom-stream').addEventListener('click', () => openChannelDialog('create'));
+
+    // Assets dialog
+    $('asset-form').addEventListener('submit', handleAssetUpload);
+
     // Schedule + event dialogs
     $('calendar-prev').addEventListener('click', () => shiftCalendarMonth(-1));
     $('calendar-next').addEventListener('click', () => shiftCalendarMonth(1));
-    $('schedule-event-add').addEventListener('click', () => openDialog('dialog-channel-event'));
+    $('schedule-event-add').addEventListener('click', openEventDialog);
+    $('schedule-form').addEventListener('submit', handleScheduleSubmit);
+    $('event-save').addEventListener('click', handleEventSave);
+    $('schedule-date').addEventListener('change', () => {
+      const value = $('schedule-date').value;
+      if (value) {
+        app.selectedScheduleDate = value;
+        const parts = value.split('-').map(Number);
+        if (parts.length === 3 && parts.every(Number.isFinite)) app.calendarMonth = new Date(parts[0], parts[1] - 1, 1);
+        renderCalendar();
+      }
+    });
 
     // Packages / outputs form
     $('outputs-form').addEventListener('submit', (event) => {
       event.preventDefault();
-      validateOutputsForm(true);
+      saveOutputs();
     });
-    $('outputs-validate').addEventListener('click', () => validateOutputsForm(false));
+    $('outputs-validate').addEventListener('click', () => validateOutputsForm(true));
+    $('outputs-preview-button').addEventListener('click', previewOutputTarget);
     $('outputs-reset').addEventListener('click', resetOutputsForm);
     for (const id of ['output-mode', 'output-bucket', 'output-endpoint', 'output-access-key', 'output-secret']) {
       const handler = () => {
@@ -1629,10 +3136,11 @@
       if (tab) selectSettingsTab(tab.dataset.settingsTab);
     });
     wireTablist(document.querySelector('.settings-tabs'), '[data-settings-tab]', (tab) => selectSettingsTab(tab.dataset.settingsTab));
-    $('settings-save').addEventListener('click', () => {
-      closeDialog('dialog-settings');
-      toast('Settings are read-only in this build — nothing was saved.', 'info');
-    });
+    $('settings-save').addEventListener('click', handleSettingsSave);
+    $('settings-resource-add').addEventListener('click', handleResourceAdd);
+    $('settings-social-add').addEventListener('click', handleSocialAdd);
+    $('settings-audio-add').addEventListener('click', handleAudioAdd);
+    $('settings-resource-browse').addEventListener('click', openAssetsDialog);
     $('settings-open-console').addEventListener('click', () => {
       closeDialog('dialog-settings');
       openConsole();
@@ -1654,7 +3162,13 @@
       event.preventDefault();
       runConsole(true);
     });
-    $('console-command').addEventListener('input', () => updatePresetActive($('console-command').value.trim()));
+    $('console-command').addEventListener('input', () => {
+      app.consoleTouched = true;
+      updatePresetActive($('console-command').value.trim());
+    });
+    $('console-data').addEventListener('input', () => {
+      app.consoleTouched = true;
+    });
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && app.session) refreshAll();

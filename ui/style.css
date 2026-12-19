@@ -2746,3 +2746,68 @@ dialog.modal[open] .modal-card {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ===================== Live feature additions ===================== */
+
+button.cal-day {
+  position: relative;
+  cursor: pointer;
+  appearance: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+button.cal-day:hover {
+  border-color: rgba(90, 169, 255, 0.55);
+  background: rgba(90, 169, 255, 0.12);
+}
+
+.cal-day.is-selected {
+  border-color: rgba(90, 169, 255, 0.85);
+  background: rgba(90, 169, 255, 0.2);
+  color: #fff;
+  font-weight: 700;
+}
+
+.cal-day.has-schedule {
+  box-shadow: inset 0 -2px 0 rgba(255, 180, 84, 0.95);
+}
+
+.inline-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.inline-add input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.scheduled-item {
+  align-items: stretch;
+}
+
+.scheduled-item .scheduled-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.scheduled-item .scheduled-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.asset-row {
+  align-items: center;
+}
+
+.asset-row .entity-row {
+  flex: 1 1 auto;
+}

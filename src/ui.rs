@@ -127,6 +127,22 @@ mod tests {
         assert!(APP_JS.contains("fetch("));
         assert!(APP_JS.contains("1500"));
         assert!(!APP_JS.contains("new WebSocket"));
+
+        // Placeholder-only UI copy is gone; every screen is backed by a live API.
+        for (name, body) in [("index.html", INDEX_HTML), ("app.js", APP_JS)] {
+            assert!(
+                !body.contains("Planned"),
+                "{name} must not contain planned placeholder copy"
+            );
+            assert!(
+                !body.contains("not available in this build"),
+                "{name} must not contain not-available placeholder copy"
+            );
+            assert!(
+                !body.contains("Save (demo)"),
+                "{name} must not contain Save (demo)"
+            );
+        }
     }
 
     #[test]
@@ -209,8 +225,10 @@ mod tests {
             "Log Out",
             "Export Configuration",
             "Import Configuration",
+            // Upload Assets is enabled and backed by the assets dialog/API
             "Upload Assets",
-            "Upload Assets is not available in this build",
+            "Upload Assets",
+            "Uploaded assets",
             "Settings",
             "Download System Logs",
             "About",
@@ -223,9 +241,7 @@ mod tests {
             "Workers",
             "SNMP",
             "Command Protocol Console",
-            // Planned screens / disabled documented panels
-            "Planned · not available in this build",
-            "not available in this build",
+            // Live source / program panels
             "Source Statistics",
             "Audio Tracks",
             "Text Tracks",
@@ -233,15 +249,11 @@ mod tests {
             "Add a new source.",
             "Add a new program.",
             "Configure Program",
-            "Trigger Conditions",
             "Materials",
-            "Add a new material.",
-            "Make this segment active.",
             "Streams",
             "Add a new stream.",
             "Custom Stream",
-            "All Presets",
-            "Remove this material.",
+            "Configured output package",
             // Configure Channel dialog
             "Configure Channel",
             "Channel Start",
@@ -283,7 +295,7 @@ mod tests {
             "Manifest completion",
             "#EXT-X-ENDLIST",
             "&lt;/MPD&gt;",
-            "Save (demo)",
+            "Package configuration",
             // Settings tabs and info
             "Network Configuration",
             "External Resources",
@@ -336,10 +348,60 @@ mod tests {
             assert!(INDEX_HTML.contains(&format!("id=\"settings-panel-{key}\"")));
         }
 
-        // Upload Assets is offered disabled; configured output secret stays hidden.
+        // Upload Assets is enabled and wired to the assets dialog/API.
         let upload_pos = INDEX_HTML.find("id=\"menu-upload-assets\"").unwrap();
         let upload_end = INDEX_HTML[upload_pos..].find('>').unwrap() + upload_pos;
-        assert!(INDEX_HTML[upload_pos..upload_end].contains("disabled"));
+        assert!(!INDEX_HTML[upload_pos..upload_end].contains("disabled"));
+
+        // Every interactive control is enabled (no static disabled placeholders).
+        assert!(
+            !INDEX_HTML.contains("disabled"),
+            "index.html must not ship statically disabled placeholder controls"
+        );
+
+        // Functional CRUD forms and save controls exist for the new routes.
+        for id in [
+            "source-form",
+            "source-list",
+            "source-save",
+            "source-remove-button",
+            "program-form",
+            "program-list",
+            "program-save",
+            "program-remove-button",
+            "asset-form",
+            "asset-file",
+            "asset-upload",
+            "asset-list",
+            "dialog-assets",
+            "schedule-form",
+            "schedule-save",
+            "scheduled-list",
+            "event-save",
+            "channel-dialog-description",
+            "channel-dialog-program",
+            "channel-dialog-video",
+            "channel-dialog-audio",
+            "channel-dialog-captioning",
+            "channel-dialog-package",
+            "channel-dialog-outputs",
+            "outputs-save",
+            "outputs-preview-button",
+            "settings-save",
+            "settings-ws-port",
+            "settings-resource-add",
+            "settings-notify-email",
+            "settings-thumb-width",
+            "settings-social-add",
+            "settings-audio-add",
+            "settings-log-level",
+            "encoder-streams-body",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "index.html is missing functional control id={id}"
+            );
+        }
     }
 
     #[test]
@@ -372,11 +434,37 @@ mod tests {
             "renderCalendar",
             "selectSettingsTab",
             "validateOutputsForm",
+            "saveOutputs",
+            "previewOutputTarget",
             "openConsole",
             "/api/channels",
             "/api/workers",
             "/api/outputs/config",
             "/api/snmp",
+            "/api/sources",
+            "/api/programs",
+            "/api/assets",
+            "/api/schedules",
+            "/api/settings",
+            "/api/command",
+            "/api/config/import",
+            "handleSourceSubmit",
+            "deleteSelectedSource",
+            "addSourceTrack",
+            "handleProgramSubmit",
+            "deleteSelectedProgram",
+            "handleAssetUpload",
+            "openAssetsDialog",
+            "fileToBase64",
+            "readAsDataURL",
+            "renderEncoders",
+            "handleScheduleSubmit",
+            "deleteSchedule",
+            "handleEventSave",
+            "openEventDialog",
+            "handleSettingsSave",
+            "openSettings",
+            "addSettingsListItem",
             "REFRESH_MS = 1500",
             "downloadJson",
         ] {

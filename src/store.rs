@@ -1,0 +1,1096 @@
+//! In-memory stores and validation helpers for OpenCapture Stream:
+//! capture sources, programs, schedules, runtime settings, and asset storage
+//! under `data/assets/`.
+//!
+//! All validation is pure and deterministic; only the asset helpers touch the
+//! filesystem (`data/assets/`). No outbound network I/O is performed here.
+
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::{json, Map, Value};
+
+/// Accepted capture source kinds.
+pub const SOURCE_KINDS: [&str; 6] = ["SDI", "TS", "RTMP", "SRT", "NDI", "ST2110"];
+
+/// Maximum decoded asset size accepted through `POST /api/assets`.
+pub const ASSET_MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// Directory (relative to the process working directory) holding uploaded assets.
+pub const ASSET_DIR: &str = "data/assets";
+
+/// The seven Settings tab sections, in documented UI order.
+pub const SETTINGS_SECTIONS: [&str; 7] = [
+    "network",
+    "external_resources",
+    "notifications",
+    "thumbnails",
+    "social_accounts",
+    "audio_descriptions",
+    "advanced",
+];
+
+/// Shared store error used by sources, programs, and import helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    NotFound(String),
+    Invalid(String),
+}
+
+impl StoreError {
+    pub fn message(&self) -> &str {
+        match self {
+            StoreError::NotFound(message) | StoreError::Invalid(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/* ------------------------------------------------------------------------- */
+/* Sources                                                                   */
+/* ------------------------------------------------------------------------- */
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub id: u32,
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub config: Value,
+}
+
+impl Source {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "url": self.url,
+            "config": self.config,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourcePatch {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub url: Option<String>,
+    pub config: Option<Value>,
+}
+
+fn normalize_kind(kind: &str) -> Result<String, StoreError> {
+    let normalized = kind.trim().to_ascii_uppercase();
+    if SOURCE_KINDS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(StoreError::Invalid(format!(
+            "source kind must be one of {}",
+            SOURCE_KINDS.join(", ")
+        )))
+    }
+}
+
+fn normalize_source_name(name: &str) -> Result<String, StoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::Invalid("source name must not be empty".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_config(config: Option<Value>) -> Value {
+    match config {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value,
+    }
+}
+
+/// In-memory capture source collection. IDs start at 1 and are monotonic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceStore {
+    items: Vec<Source>,
+    next_id: u32,
+}
+
+impl Default for SourceStore {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl SourceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn list(&self) -> &[Source] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Source> {
+        self.items.iter().find(|source| source.id == id)
+    }
+
+    pub fn create(
+        &mut self,
+        name: &str,
+        kind: &str,
+        url: &str,
+        config: Option<Value>,
+    ) -> Result<u32, StoreError> {
+        let name = normalize_source_name(name)?;
+        let kind = normalize_kind(kind)?;
+        let id = self.next_id;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid("source id space is exhausted".into()))?;
+        self.next_id = next;
+        self.items.push(Source {
+            id,
+            name,
+            kind,
+            url: url.trim().to_string(),
+            config: normalize_config(config),
+        });
+        Ok(id)
+    }
+
+    pub fn update(&mut self, id: u32, patch: SourcePatch) -> Result<&Source, StoreError> {
+        let source = self
+            .items
+            .iter_mut()
+            .find(|source| source.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("source {id} not found")))?;
+        if let Some(name) = patch.name {
+            source.name = normalize_source_name(&name)?;
+        }
+        if let Some(kind) = patch.kind {
+            source.kind = normalize_kind(&kind)?;
+        }
+        if let Some(url) = patch.url {
+            source.url = url.trim().to_string();
+        }
+        if let Some(config) = patch.config {
+            source.config = normalize_config(Some(config));
+        }
+        Ok(source)
+    }
+
+    pub fn remove(&mut self, id: u32) -> Result<Source, StoreError> {
+        let pos = self
+            .items
+            .iter()
+            .position(|source| source.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("source {id} not found")))?;
+        Ok(self.items.remove(pos))
+    }
+
+    /// Replace all sources from JSON objects (used by config import). IDs are
+    /// reassigned sequentially from 1.
+    pub fn replace_from_values(&mut self, items: &[Value]) -> Result<usize, StoreError> {
+        let mut replacement = SourceStore::new();
+        for (index, item) in items.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                StoreError::Invalid(format!("sources[{index}] must be a JSON object"))
+            })?;
+            let name = match obj.get("name") {
+                Some(Value::String(name)) => name.as_str(),
+                Some(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "sources[{index}].name must be a string"
+                    )))
+                }
+                None => {
+                    return Err(StoreError::Invalid(format!(
+                        "sources[{index}].name is required"
+                    )))
+                }
+            };
+            let kind = match obj.get("kind") {
+                Some(Value::String(kind)) => kind.as_str(),
+                Some(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "sources[{index}].kind must be a string"
+                    )))
+                }
+                None => {
+                    return Err(StoreError::Invalid(format!(
+                        "sources[{index}].kind is required"
+                    )))
+                }
+            };
+            let url = match obj.get("url") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(url)) => url.as_str(),
+                Some(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "sources[{index}].url must be a string"
+                    )))
+                }
+            };
+            let config = obj.get("config").cloned();
+            replacement
+                .create(name, kind, url, config)
+                .map_err(|err| StoreError::Invalid(format!("sources[{index}]: {err}")))?;
+        }
+        *self = replacement;
+        Ok(self.items.len())
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Programs                                                                  */
+/* ------------------------------------------------------------------------- */
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub renditions: Vec<Value>,
+}
+
+impl Program {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "renditions": self.renditions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProgramPatch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub renditions: Option<Vec<Value>>,
+}
+
+fn normalize_program_name(name: &str) -> Result<String, StoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::Invalid("program name must not be empty".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// In-memory program collection. IDs start at 1 and are monotonic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramStore {
+    items: Vec<Program>,
+    next_id: u32,
+}
+
+impl Default for ProgramStore {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl ProgramStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn list(&self) -> &[Program] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Program> {
+        self.items.iter().find(|program| program.id == id)
+    }
+
+    pub fn create(
+        &mut self,
+        name: &str,
+        description: &str,
+        renditions: Vec<Value>,
+    ) -> Result<u32, StoreError> {
+        let name = normalize_program_name(name)?;
+        let id = self.next_id;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid("program id space is exhausted".into()))?;
+        self.next_id = next;
+        self.items.push(Program {
+            id,
+            name,
+            description: description.trim().to_string(),
+            renditions,
+        });
+        Ok(id)
+    }
+
+    pub fn update(&mut self, id: u32, patch: ProgramPatch) -> Result<&Program, StoreError> {
+        let program = self
+            .items
+            .iter_mut()
+            .find(|program| program.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("program {id} not found")))?;
+        if let Some(name) = patch.name {
+            program.name = normalize_program_name(&name)?;
+        }
+        if let Some(description) = patch.description {
+            program.description = description.trim().to_string();
+        }
+        if let Some(renditions) = patch.renditions {
+            program.renditions = renditions;
+        }
+        Ok(program)
+    }
+
+    pub fn remove(&mut self, id: u32) -> Result<Program, StoreError> {
+        let pos = self
+            .items
+            .iter()
+            .position(|program| program.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("program {id} not found")))?;
+        Ok(self.items.remove(pos))
+    }
+
+    /// Replace all programs from JSON objects (used by config import). IDs are
+    /// reassigned sequentially from 1.
+    pub fn replace_from_values(&mut self, items: &[Value]) -> Result<usize, StoreError> {
+        let mut replacement = ProgramStore::new();
+        for (index, item) in items.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                StoreError::Invalid(format!("programs[{index}] must be a JSON object"))
+            })?;
+            let name = match obj.get("name") {
+                Some(Value::String(name)) => name.as_str(),
+                Some(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "programs[{index}].name must be a string"
+                    )))
+                }
+                None => {
+                    return Err(StoreError::Invalid(format!(
+                        "programs[{index}].name is required"
+                    )))
+                }
+            };
+            let description = match obj.get("description") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(description)) => description.as_str(),
+                Some(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "programs[{index}].description must be a string"
+                    )))
+                }
+            };
+            let renditions = match obj.get("renditions") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items.clone(),
+                Some(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "programs[{index}].renditions must be an array"
+                    )))
+                }
+            };
+            replacement
+                .create(name, description, renditions)
+                .map_err(|err| StoreError::Invalid(format!("programs[{index}]: {err}")))?;
+        }
+        *self = replacement;
+        Ok(self.items.len())
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Schedules                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/// One scheduled channel activation (epoch milliseconds `start_ms`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledChannel {
+    pub id: u32,
+    pub channel_id: u32,
+    pub start_ms: u64,
+    pub note: Option<String>,
+}
+
+impl ScheduledChannel {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "channel_id": self.channel_id,
+            "start_ms": self.start_ms,
+            "note": self.note,
+        })
+    }
+}
+
+/// Parse a numeric `start_ms` (non-negative integer).
+pub fn parse_start_ms(value: &Value) -> Result<u64, String> {
+    if let Some(number) = value.as_u64() {
+        return Ok(number);
+    }
+    if let Some(number) = value.as_i64() {
+        if number >= 0 {
+            return Ok(number as u64);
+        }
+    }
+    Err("field 'start_ms' must be a non-negative integer".into())
+}
+
+/// Parse a numeric `channel_id` (positive integer).
+pub fn parse_channel_id(value: &Value) -> Result<u32, String> {
+    if let Some(number) = value.as_u64() {
+        if number == 0 {
+            return Err("field 'channel_id' must be a positive integer".into());
+        }
+        return u32::try_from(number).map_err(|_| "field 'channel_id' is out of range".to_string());
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(id) = text.trim().parse::<u32>() {
+            if id > 0 {
+                return Ok(id);
+            }
+        }
+    }
+    Err("field 'channel_id' must be a positive integer".into())
+}
+
+/// Parse an optional note (string or null).
+pub fn parse_note(obj: &Map<String, Value>) -> Result<Option<String>, String> {
+    match obj.get("note") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(note)) => {
+            let trimmed = note.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err("field 'note' must be a string".into()),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Settings                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/// Built-in defaults for the seven Settings sections.
+pub fn default_settings() -> Value {
+    json!({
+        "network": {
+            "interface": "loopback",
+            "ws_port": 8083,
+            "rest_port": 18000,
+        },
+        "external_resources": {
+            "resources": [],
+        },
+        "notifications": {
+            "email_enabled": false,
+            "email": "",
+            "snmp_traps": false,
+        },
+        "thumbnails": {
+            "width": 320,
+            "height": 180,
+            "interval": 10,
+        },
+        "social_accounts": {
+            "accounts": [],
+        },
+        "audio_descriptions": {
+            "descriptions": [],
+        },
+        "advanced": {
+            "log_level": "info",
+            "debug": false,
+        },
+    })
+}
+
+fn expect_section<'a>(
+    root: &'a Map<String, Value>,
+    section: &str,
+) -> Result<&'a Map<String, Value>, String> {
+    match root.get(section) {
+        Some(Value::Object(obj)) => Ok(obj),
+        Some(_) => Err(format!("settings.{section} must be a JSON object")),
+        None => Err(format!("settings.{section} is required")),
+    }
+}
+
+fn reject_unknown_fields(
+    section: &str,
+    obj: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), String> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "settings.{section}.{key} is not a recognized field"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn expect_string<'a>(
+    section: &str,
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, String> {
+    match obj.get(key) {
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(format!("settings.{section}.{key} must be a string")),
+        None => Err(format!("settings.{section}.{key} is required")),
+    }
+}
+
+fn expect_bool(section: &str, obj: &Map<String, Value>, key: &str) -> Result<bool, String> {
+    match obj.get(key) {
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("settings.{section}.{key} must be a boolean")),
+        None => Err(format!("settings.{section}.{key} is required")),
+    }
+}
+
+fn expect_u64(
+    section: &str,
+    obj: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    let value = match obj.get(key) {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or_else(|| format!("settings.{section}.{key} must be an integer"))?,
+        Some(_) => return Err(format!("settings.{section}.{key} must be an integer")),
+        None => return Err(format!("settings.{section}.{key} is required")),
+    };
+    if value < min || value > max {
+        return Err(format!(
+            "settings.{section}.{key} must be between {min} and {max}"
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_string_list(
+    section: &str,
+    obj: &Map<String, Value>,
+    key: &str,
+    fields: &[&str],
+) -> Result<(), String> {
+    let items = match obj.get(key) {
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(format!("settings.{section}.{key} must be an array")),
+        None => return Err(format!("settings.{section}.{key} is required")),
+    };
+    for (index, item) in items.iter().enumerate() {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| format!("settings.{section}.{key}[{index}] must be a JSON object"))?;
+        reject_unknown_fields(&format!("{section}.{key}[{index}]"), entry, fields)?;
+        for field in fields {
+            let text = match entry.get(*field) {
+                Some(Value::String(text)) => text.trim(),
+                Some(_) => {
+                    return Err(format!(
+                        "settings.{section}.{key}[{index}].{field} must be a string"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "settings.{section}.{key}[{index}].{field} is required"
+                    ))
+                }
+            };
+            if text.is_empty() {
+                return Err(format!(
+                    "settings.{section}.{key}[{index}].{field} must not be empty"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a complete settings document with all seven tab objects.
+pub fn validate_settings(value: &Value) -> Result<(), String> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| "settings must be a JSON object".to_string())?;
+    for key in root.keys() {
+        if !SETTINGS_SECTIONS.contains(&key.as_str()) {
+            return Err(format!("settings.{key} is not a recognized section"));
+        }
+    }
+
+    // Network
+    let network = expect_section(root, "network")?;
+    reject_unknown_fields("network", network, &["interface", "ws_port", "rest_port"])?;
+    let interface = expect_string("network", network, "interface")?;
+    if !matches!(interface, "loopback" | "all") {
+        return Err("settings.network.interface must be 'loopback' or 'all'".into());
+    }
+    expect_u64("network", network, "ws_port", 1, 65535)?;
+    expect_u64("network", network, "rest_port", 1, 65535)?;
+
+    // External resources
+    let external = expect_section(root, "external_resources")?;
+    reject_unknown_fields("external_resources", external, &["resources"])?;
+    validate_string_list(
+        "external_resources",
+        external,
+        "resources",
+        &["name", "location"],
+    )?;
+
+    // Notifications
+    let notifications = expect_section(root, "notifications")?;
+    reject_unknown_fields(
+        "notifications",
+        notifications,
+        &["email_enabled", "email", "snmp_traps"],
+    )?;
+    let email_enabled = expect_bool("notifications", notifications, "email_enabled")?;
+    let _snmp_traps = expect_bool("notifications", notifications, "snmp_traps")?;
+    let email = expect_string("notifications", notifications, "email")?.trim();
+    if !email.is_empty() {
+        let valid_email = !email.chars().any(|c| c.is_whitespace() || c.is_control())
+            && email
+                .split_once('@')
+                .map(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
+                .unwrap_or(false);
+        if !valid_email {
+            return Err("settings.notifications.email must be a valid email address".into());
+        }
+    }
+    if email_enabled && email.is_empty() {
+        return Err(
+            "settings.notifications.email is required when email notifications are enabled".into(),
+        );
+    }
+
+    // Thumbnails
+    let thumbnails = expect_section(root, "thumbnails")?;
+    reject_unknown_fields("thumbnails", thumbnails, &["width", "height", "interval"])?;
+    expect_u64("thumbnails", thumbnails, "width", 16, 7680)?;
+    expect_u64("thumbnails", thumbnails, "height", 16, 4320)?;
+    expect_u64("thumbnails", thumbnails, "interval", 1, 3600)?;
+
+    // Social accounts
+    let social = expect_section(root, "social_accounts")?;
+    reject_unknown_fields("social_accounts", social, &["accounts"])?;
+    validate_string_list(
+        "social_accounts",
+        social,
+        "accounts",
+        &["provider", "account"],
+    )?;
+
+    // Audio descriptions
+    let audio = expect_section(root, "audio_descriptions")?;
+    reject_unknown_fields("audio_descriptions", audio, &["descriptions"])?;
+    validate_string_list(
+        "audio_descriptions",
+        audio,
+        "descriptions",
+        &["name", "descriptor"],
+    )?;
+
+    // Advanced
+    let advanced = expect_section(root, "advanced")?;
+    reject_unknown_fields("advanced", advanced, &["log_level", "debug"])?;
+    let log_level = expect_string("advanced", advanced, "log_level")?;
+    if !matches!(log_level, "debug" | "info" | "warn" | "error") {
+        return Err("settings.advanced.log_level must be one of debug, info, warn, error".into());
+    }
+    expect_bool("advanced", advanced, "debug")?;
+
+    Ok(())
+}
+
+/// Deep-merge a partial settings patch (per section, one level deep) into the
+/// current document, then validate the merged result.
+pub fn merge_settings(current: &Value, patch: &Value) -> Result<Value, String> {
+    let patch_obj = patch
+        .as_object()
+        .ok_or_else(|| "settings patch must be a JSON object".to_string())?;
+    let mut merged = current.clone();
+    let root = merged
+        .as_object_mut()
+        .ok_or_else(|| "current settings must be a JSON object".to_string())?;
+    for (section, value) in patch_obj {
+        if !SETTINGS_SECTIONS.contains(&section.as_str()) {
+            return Err(format!("settings.{section} is not a recognized section"));
+        }
+        let section_patch = value
+            .as_object()
+            .ok_or_else(|| format!("settings.{section} must be a JSON object"))?;
+        let target = root
+            .get_mut(section)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| format!("settings.{section} is not present in the current settings"))?;
+        for (field, field_value) in section_patch {
+            target.insert(field.clone(), field_value.clone());
+        }
+    }
+    validate_settings(&merged)?;
+    Ok(merged)
+}
+
+/* ------------------------------------------------------------------------- */
+/* Assets + base64                                                           */
+/* ------------------------------------------------------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetInfo {
+    pub name: String,
+    pub size: u64,
+}
+
+impl AssetInfo {
+    pub fn to_json(&self) -> Value {
+        json!({ "name": self.name, "size": self.size })
+    }
+}
+
+/// Validate an asset file name: non-empty, at most 128 chars, ASCII
+/// alphanumerics plus `.`, `_`, `-`, and never `.` or `..`.
+pub fn validate_asset_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("asset name must not be empty".into());
+    }
+    if trimmed.len() > 128 {
+        return Err("asset name must be at most 128 characters".into());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("asset name is not allowed".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err("asset name may only contain ASCII letters, digits, '.', '_' and '-'".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn assets_dir() -> PathBuf {
+    PathBuf::from(ASSET_DIR)
+}
+
+/// List stored asset files in `data/assets/` sorted by name. A missing
+/// directory is treated as an empty asset library.
+pub fn list_assets() -> Result<Vec<AssetInfo>, String> {
+    let dir = assets_dir();
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries =
+        fs::read_dir(&dir).map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+    let mut assets = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot read asset directory entry: {err}"))?;
+        let metadata = entry
+            .metadata()
+            .map_err(|err| format!("cannot inspect asset entry: {err}"))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if validate_asset_name(&name).is_err() {
+            continue;
+        }
+        assets.push(AssetInfo {
+            name,
+            size: metadata.len(),
+        });
+    }
+    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(assets)
+}
+
+/// Write a decoded asset to `data/assets/<name>`.
+pub fn write_asset(name: &str, bytes: &[u8]) -> Result<AssetInfo, String> {
+    let name = validate_asset_name(name)?;
+    if bytes.len() > ASSET_MAX_BYTES {
+        return Err(format!(
+            "asset exceeds the maximum decoded size of {ASSET_MAX_BYTES} bytes"
+        ));
+    }
+    let dir = assets_dir();
+    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    let path = dir.join(&name);
+    fs::write(&path, bytes).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+    Ok(AssetInfo {
+        name,
+        size: bytes.len() as u64,
+    })
+}
+
+/// Delete an asset from `data/assets/`. Returns `Ok(true)` when a file was
+/// removed and `Ok(false)` when it did not exist.
+pub fn delete_asset(name: &str) -> Result<bool, String> {
+    let name = validate_asset_name(name)?;
+    let path = assets_dir().join(&name);
+    if !path.exists() {
+        return Ok(false);
+    }
+    fs::remove_file(&path).map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
+    Ok(true)
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Standard base64 decoder (RFC 4648 alphabet). ASCII whitespace is ignored;
+/// padding is optional. Rejects invalid characters and malformed padding.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut cleaned: Vec<u8> = Vec::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        cleaned.push(byte);
+    }
+    let mut padding = 0usize;
+    while cleaned.last() == Some(&b'=') {
+        cleaned.pop();
+        padding += 1;
+    }
+    if padding > 2 {
+        return Err("invalid base64 padding".into());
+    }
+    if cleaned.iter().any(|byte| *byte == b'=') {
+        return Err("invalid base64 padding".into());
+    }
+    let remainder = cleaned.len() % 4;
+    if remainder == 1 {
+        return Err("invalid base64 length".into());
+    }
+    match (padding, remainder) {
+        (0, 0 | 2 | 3) => {}
+        (1, 3) => {}
+        (2, 2) => {}
+        _ => return Err("invalid base64 padding".into()),
+    }
+
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3 + 2);
+    let mut accumulator: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in cleaned {
+        let value = base64_value(byte).ok_or_else(|| "invalid base64 character".to_string())?;
+        accumulator = (accumulator << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((accumulator >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_decodes_standard_vectors_and_rejects_malformed_input() {
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+        assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(decode_base64("Zg").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert_eq!(decode_base64("AP+A").unwrap(), vec![0x00, 0xff, 0x80]);
+
+        for bad in ["A", "Zg=", "Zg===", "Z=g=", "****", "Zm9v!", "===="] {
+            assert!(decode_base64(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn source_store_crud_and_validation() {
+        let mut store = SourceStore::new();
+        assert!(store.is_empty());
+        assert!(matches!(
+            store.create(" ", "SDI", "", None),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create("Cam", "HDMI", "", None),
+            Err(StoreError::Invalid(_))
+        ));
+        let id = store
+            .create(
+                " Camera 1 ",
+                "sdi",
+                " sdi://1 ",
+                Some(json!({"channel": 1})),
+            )
+            .unwrap();
+        assert_eq!(id, 1);
+        let source = store.get(1).unwrap();
+        assert_eq!(source.name, "Camera 1");
+        assert_eq!(source.kind, "SDI");
+        assert_eq!(source.url, "sdi://1");
+        assert_eq!(source.config["channel"], 1);
+        let updated = store
+            .update(
+                1,
+                SourcePatch {
+                    name: None,
+                    kind: Some("rtmp".into()),
+                    url: Some("rtmp://example.test/live".into()),
+                    config: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.kind, "RTMP");
+        assert_eq!(updated.url, "rtmp://example.test/live");
+        assert_eq!(store.remove(1).unwrap().id, 1);
+        assert!(store.is_empty());
+        assert!(matches!(store.remove(1), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn program_store_crud_and_validation() {
+        let mut store = ProgramStore::new();
+        assert!(matches!(
+            store.create("", "", vec![]),
+            Err(StoreError::Invalid(_))
+        ));
+        let id = store
+            .create(" News ", " Evening bulletin ", vec![json!("1080p")])
+            .unwrap();
+        let program = store.get(id).unwrap();
+        assert_eq!(program.name, "News");
+        assert_eq!(program.description, "Evening bulletin");
+        assert_eq!(program.renditions[0], "1080p");
+        let updated = store
+            .update(
+                id,
+                ProgramPatch {
+                    renditions: Some(vec![json!("720p")]),
+                    ..ProgramPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.renditions, vec![json!("720p")]);
+        store.remove(id).unwrap();
+        assert!(matches!(store.remove(id), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn settings_defaults_merge_and_validation() {
+        let defaults = default_settings();
+        assert!(validate_settings(&defaults).is_ok());
+        for section in SETTINGS_SECTIONS {
+            assert!(defaults[section].is_object(), "{section}");
+        }
+
+        let merged = merge_settings(
+            &defaults,
+            &json!({"network": {"ws_port": 9001}, "thumbnails": {"width": 640}}),
+        )
+        .unwrap();
+        assert_eq!(merged["network"]["ws_port"], 9001);
+        assert_eq!(merged["network"]["rest_port"], 18000);
+        assert_eq!(merged["thumbnails"]["width"], 640);
+        assert_eq!(merged["thumbnails"]["height"], 180);
+
+        assert!(merge_settings(&defaults, &json!({"network": {"ws_port": 0}})).is_err());
+        assert!(merge_settings(&defaults, &json!({"network": {"bogus": 1}})).is_err());
+        assert!(merge_settings(&defaults, &json!({"bogus": {}})).is_err());
+        assert!(merge_settings(
+            &defaults,
+            &json!({"notifications": {"email_enabled": true, "email": ""}})
+        )
+        .is_err());
+        assert!(merge_settings(
+            &defaults,
+            &json!({"notifications": {"email_enabled": true, "email": "ops@example.test"}})
+        )
+        .is_ok());
+        assert!(merge_settings(
+            &defaults,
+            &json!({"social_accounts": {"accounts": [{"provider": "x", "account": "y"}]}})
+        )
+        .is_ok());
+        assert!(merge_settings(
+            &defaults,
+            &json!({"audio_descriptions": {"descriptions": [{"name": "en", "descriptor": "main"}]}})
+        )
+        .is_ok());
+        assert!(merge_settings(&defaults, &json!([])).is_err());
+    }
+
+    #[test]
+    fn asset_name_validation_rejects_path_traversal() {
+        assert_eq!(validate_asset_name(" logo.png ").unwrap(), "logo.png");
+        assert_eq!(validate_asset_name("a_b-c.1").unwrap(), "a_b-c.1");
+        for bad in [
+            "",
+            " ",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "../x",
+            "a b",
+            "x\0y",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_asset_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+}

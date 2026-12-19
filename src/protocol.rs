@@ -7,7 +7,9 @@
 //! `{command, data, context?, identifier}`; reply `{command, identifier, data}`.
 use serde_json::{json, Value};
 
+use crate::channel::{ChannelDetails, ChannelUpdate};
 use crate::http::AppState;
+use crate::store::{self, ProgramPatch, ScheduledChannel, SourcePatch};
 
 /// Deterministic own user id (not a vendor value).
 pub const ADMIN_USER_ID: &str = "00000000-0000-4000-8000-00000000000a";
@@ -27,8 +29,61 @@ fn value_id(data: &Value) -> Option<u32> {
         .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
 }
 
+fn entity_id(data: &Value) -> Option<u32> {
+    if let Some(id) = value_id(data) {
+        return Some(id);
+    }
+    for key in [
+        "Id",
+        "id",
+        "ChannelId",
+        "channel_id",
+        "SourceId",
+        "source_id",
+    ] {
+        if let Some(v) = data.get(key) {
+            if let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                return Some(n);
+            }
+            if let Some(s) = v.as_str().and_then(|s| s.parse::<u32>().ok()) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn str_field<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| data.get(*k).and_then(Value::as_str))
+    keys.iter()
+        .find_map(|k| data.get(*k).and_then(Value::as_str))
+}
+
+/// Read an optional string field from flexible key aliases. Returns `Ok(None)`
+/// when no alias is present.
+fn optional_data_string(data: &Value, keys: &[&str]) -> Result<Option<String>, String> {
+    for key in keys {
+        if let Some(value) = data.get(*key) {
+            return match value {
+                Value::String(text) => Ok(Some(text.clone())),
+                Value::Null => Ok(Some(String::new())),
+                _ => Err(format!("field '{key}' must be a string")),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn optional_data_bool(data: &Value, keys: &[&str]) -> Result<Option<bool>, String> {
+    for key in keys {
+        if let Some(value) = data.get(*key) {
+            return match value {
+                Value::Bool(flag) => Ok(Some(*flag)),
+                Value::Null => Ok(Some(false)),
+                _ => Err(format!("field '{key}' must be a boolean")),
+            };
+        }
+    }
+    Ok(None)
 }
 
 /// Handle one incoming command text frame.
@@ -40,18 +95,28 @@ pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
                 "data": {"Description": "invalid JSON"}})];
         }
     };
-    let command = req.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+    let command = req
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let identifier = req.get("identifier").cloned().unwrap_or(Value::Null);
     let data = req.get("data").cloned().unwrap_or(Value::Null);
     let c = command.as_str();
 
     match c {
         "GetLiveStreamVersion" | "GetLiveSourceVersion" => {
-            vec![reply(c, &identifier, json!({ "value": env!("CARGO_PKG_VERSION") }))]
+            vec![reply(
+                c,
+                &identifier,
+                json!({ "value": env!("CARGO_PKG_VERSION") }),
+            )]
         }
 
         "Authenticate" => {
-            let name = str_field(&data, &["Name", "Username", "name"]).unwrap_or("").trim();
+            let name = str_field(&data, &["Name", "Username", "name"])
+                .unwrap_or("")
+                .trim();
             let pass = str_field(&data, &["Password", "password"]).unwrap_or("");
             if name.is_empty() || pass.is_empty() {
                 vec![error_reply(c, &identifier, "invalid credentials")]
@@ -60,14 +125,23 @@ pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
             }
         }
 
-        "GetUser" => vec![reply(c, &identifier, json!({
-            "Identifier": ADMIN_USER_ID,
-            "Name": "admin",
-            "Username": "admin",
-        }))],
+        "GetUser" => vec![reply(
+            c,
+            &identifier,
+            json!({
+                "Identifier": ADMIN_USER_ID,
+                "Name": "admin",
+                "Username": "admin",
+            }),
+        )],
 
         "GetChannels" | "SubscribeChannels" => {
-            let channels: Vec<Value> = state.channels.list().iter().map(|ch| ch.to_json()).collect();
+            let channels: Vec<Value> = state
+                .channels
+                .list()
+                .iter()
+                .map(|ch| ch.to_json())
+                .collect();
             vec![reply(c, &identifier, json!({ "Channels": channels }))]
         }
 
@@ -86,14 +160,85 @@ pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
             let source = str_field(&data, &["Source", "source", "Description"])
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("default");
-            match state.channels.create(name, source) {
+            let details = ChannelDetails {
+                description: str_field(&data, &["Description", "description"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                program: str_field(&data, &["Program", "program"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                video_stream: str_field(&data, &["VideoStream", "video_stream"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                audio_stream: str_field(&data, &["AudioStream", "audio_stream"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                captioning: data
+                    .get("Captioning")
+                    .or_else(|| data.get("captioning"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                package: str_field(&data, &["Package", "package"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                outputs: str_field(&data, &["Outputs", "outputs"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            };
+            match state.channels.create_with_details(name, source, details) {
                 Ok(id) => vec![reply(c, &identifier, json!({ "value": id.to_string() }))],
                 Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
             }
         }
 
+        "UpdateChannel" => {
+            let Some(id) = entity_id(&data) else {
+                return vec![error_reply(c, &identifier, "channel id is required")];
+            };
+            let mut update = ChannelUpdate::default();
+            macro_rules! read_string {
+                ($field:ident, $keys:expr) => {
+                    match optional_data_string(&data, $keys) {
+                        Ok(value) => update.$field = value,
+                        Err(message) => return vec![error_reply(c, &identifier, &message)],
+                    }
+                };
+            }
+            if data.is_object() {
+                read_string!(name, &["Name", "name"]);
+                read_string!(source, &["Source", "source"]);
+                read_string!(description, &["Description", "description"]);
+                read_string!(program, &["Program", "program"]);
+                read_string!(video_stream, &["VideoStream", "video_stream"]);
+                read_string!(audio_stream, &["AudioStream", "audio_stream"]);
+                read_string!(package, &["Package", "package"]);
+                read_string!(outputs, &["Outputs", "outputs"]);
+                match optional_data_bool(&data, &["Captioning", "captioning"]) {
+                    Ok(value) => update.captioning = value,
+                    Err(message) => return vec![error_reply(c, &identifier, &message)],
+                }
+            }
+            match state.channels.update(id, update) {
+                Ok(()) => match state.channels.get(id) {
+                    Some(channel) => {
+                        let mut payload = channel.to_json();
+                        payload["value"] = json!(id.to_string());
+                        vec![reply(c, &identifier, payload)]
+                    }
+                    None => vec![error_reply(c, &identifier, "channel not found")],
+                },
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
         "RemoveChannel" => {
-            let Some(id) = value_id(&data) else {
+            let Some(id) = value_id(&data).or_else(|| entity_id(&data)) else {
                 return vec![error_reply(c, &identifier, "channel id is required")];
             };
             match state.channels.remove(id) {
@@ -102,14 +247,266 @@ pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
             }
         }
 
-        "DescribeChannel" => vec![reply(c, &identifier, json!({
-            "Name": "", "Description": "", "Parameters": [], "ParameterSelections": [],
-            "Categories": [],
-        }))],
+        "GetSources" => {
+            let sources: Vec<Value> = state.sources.list().iter().map(|s| s.to_json()).collect();
+            vec![reply(c, &identifier, json!({ "Sources": sources }))]
+        }
+
+        "AddSource" => {
+            let name = str_field(&data, &["Name", "name"]).unwrap_or("");
+            let kind = str_field(&data, &["Kind", "kind", "Type", "type"]).unwrap_or("");
+            let url =
+                str_field(&data, &["Url", "url", "URL", "Location", "location"]).unwrap_or("");
+            let config = data.get("Config").or_else(|| data.get("config")).cloned();
+            match state.sources.create(name, kind, url, config) {
+                Ok(id) => vec![reply(c, &identifier, json!({ "value": id.to_string() }))],
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "UpdateSource" => {
+            let Some(id) = entity_id(&data) else {
+                return vec![error_reply(c, &identifier, "source id is required")];
+            };
+            let mut patch = SourcePatch::default();
+            match optional_data_string(&data, &["Name", "name"]) {
+                Ok(value) => patch.name = value,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            }
+            match optional_data_string(&data, &["Kind", "kind", "Type", "type"]) {
+                Ok(value) => patch.kind = value,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            }
+            match optional_data_string(&data, &["Url", "url", "URL", "Location", "location"]) {
+                Ok(value) => patch.url = value,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            }
+            if let Some(config) = data.get("Config").or_else(|| data.get("config")) {
+                patch.config = Some(config.clone());
+            }
+            match state.sources.update(id, patch) {
+                Ok(source) => vec![reply(
+                    c,
+                    &identifier,
+                    json!({ "value": id.to_string(), "source": source.to_json() }),
+                )],
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "RemoveSource" => {
+            let Some(id) = entity_id(&data) else {
+                return vec![error_reply(c, &identifier, "source id is required")];
+            };
+            match state.sources.remove(id) {
+                Ok(source) => vec![reply(
+                    c,
+                    &identifier,
+                    json!({ "value": source.id.to_string() }),
+                )],
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "GetPrograms" => {
+            let programs: Vec<Value> = state.programs.list().iter().map(|p| p.to_json()).collect();
+            vec![reply(c, &identifier, json!({ "Programs": programs }))]
+        }
+
+        "AddProgram" => {
+            let name = str_field(&data, &["Name", "name"]).unwrap_or("");
+            let description = str_field(&data, &["Description", "description"]).unwrap_or("");
+            let renditions = match data.get("Renditions").or_else(|| data.get("renditions")) {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items.clone(),
+                Some(_) => {
+                    return vec![error_reply(
+                        c,
+                        &identifier,
+                        "field 'Renditions' must be an array",
+                    )]
+                }
+            };
+            match state.programs.create(name, description, renditions) {
+                Ok(id) => vec![reply(c, &identifier, json!({ "value": id.to_string() }))],
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "UpdateProgram" => {
+            let Some(id) = entity_id(&data) else {
+                return vec![error_reply(c, &identifier, "program id is required")];
+            };
+            let mut patch = ProgramPatch::default();
+            match optional_data_string(&data, &["Name", "name"]) {
+                Ok(value) => patch.name = value,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            }
+            match optional_data_string(&data, &["Description", "description"]) {
+                Ok(value) => patch.description = value,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            }
+            if let Some(value) = data.get("Renditions").or_else(|| data.get("renditions")) {
+                match value {
+                    Value::Array(items) => patch.renditions = Some(items.clone()),
+                    Value::Null => patch.renditions = Some(Vec::new()),
+                    _ => {
+                        return vec![error_reply(
+                            c,
+                            &identifier,
+                            "field 'Renditions' must be an array",
+                        )]
+                    }
+                }
+            }
+            match state.programs.update(id, patch) {
+                Ok(program) => vec![reply(
+                    c,
+                    &identifier,
+                    json!({ "value": id.to_string(), "program": program.to_json() }),
+                )],
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "RemoveProgram" => {
+            let Some(id) = entity_id(&data) else {
+                return vec![error_reply(c, &identifier, "program id is required")];
+            };
+            match state.programs.remove(id) {
+                Ok(program) => {
+                    vec![reply(
+                        c,
+                        &identifier,
+                        json!({ "value": program.id.to_string() }),
+                    )]
+                }
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "GetSchedules" => {
+            let schedules: Vec<Value> = state
+                .schedules
+                .iter()
+                .map(|schedule| schedule.to_json())
+                .collect();
+            vec![reply(c, &identifier, json!({ "Schedules": schedules }))]
+        }
+
+        "AddSchedule" => {
+            let channel_value = ["ChannelId", "channel_id", "ChannelID", "channelId"]
+                .iter()
+                .find_map(|key| data.get(*key));
+            let Some(channel_value) = channel_value else {
+                return vec![error_reply(c, &identifier, "channel_id is required")];
+            };
+            let channel_id = match store::parse_channel_id(channel_value) {
+                Ok(id) => id,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            };
+            let start_value = ["StartMs", "start_ms", "Start", "start"]
+                .iter()
+                .find_map(|key| data.get(*key));
+            let Some(start_value) = start_value else {
+                return vec![error_reply(c, &identifier, "start_ms is required")];
+            };
+            let start_ms = match store::parse_start_ms(start_value) {
+                Ok(value) => value,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            };
+            let note = match data.get("Note").or_else(|| data.get("note")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => {
+                    return vec![error_reply(c, &identifier, "field 'Note' must be a string")]
+                }
+            };
+            if state.channels.get(channel_id).is_none() {
+                return vec![error_reply(
+                    c,
+                    &identifier,
+                    &format!("channel {channel_id} not found"),
+                )];
+            }
+            let id = state.next_schedule_id;
+            state.next_schedule_id = id.saturating_add(1);
+            let schedule = ScheduledChannel {
+                id,
+                channel_id,
+                start_ms,
+                note,
+            };
+            let payload = schedule.to_json();
+            state.schedules.push(schedule);
+            vec![reply(
+                c,
+                &identifier,
+                json!({ "value": id.to_string(), "schedule": payload }),
+            )]
+        }
+
+        "RemoveSchedule" => {
+            let Some(id) = entity_id(&data) else {
+                return vec![error_reply(c, &identifier, "schedule id is required")];
+            };
+            match state.schedules.iter().position(|item| item.id == id) {
+                Some(pos) => {
+                    let removed = state.schedules.remove(pos);
+                    vec![reply(
+                        c,
+                        &identifier,
+                        json!({ "value": removed.id.to_string() }),
+                    )]
+                }
+                None => vec![error_reply(
+                    c,
+                    &identifier,
+                    &format!("schedule {id} not found"),
+                )],
+            }
+        }
+
+        "DescribeChannel" => {
+            if let Some(id) = entity_id(&data) {
+                if let Some(channel) = state.channels.get(id) {
+                    return vec![reply(
+                        c,
+                        &identifier,
+                        json!({
+                            "Name": channel.name,
+                            "Description": channel.description,
+                            "Parameters": [],
+                            "ParameterSelections": [],
+                            "Categories": [],
+                        }),
+                    )];
+                }
+            }
+            vec![reply(
+                c,
+                &identifier,
+                json!({
+                    "Name": "", "Description": "", "Parameters": [], "ParameterSelections": [],
+                    "Categories": [],
+                }),
+            )]
+        }
 
         "RequestChannelPreview" => vec![reply(c, &identifier, json!({ "ok": true }))],
 
-        _ => vec![error_reply(c, &identifier, &format!("unknown command '{command}'"))],
+        _ => vec![error_reply(
+            c,
+            &identifier,
+            &format!("unknown command '{command}'"),
+        )],
     }
 }
 
@@ -120,17 +517,29 @@ mod tests {
     #[test]
     fn version_auth_and_unknown() {
         let mut state = AppState::default();
-        let v = handle_command(&mut state, r#"{"command":"GetLiveStreamVersion","identifier":"i"}"#);
+        let v = handle_command(
+            &mut state,
+            r#"{"command":"GetLiveStreamVersion","identifier":"i"}"#,
+        );
         assert_eq!(v[0]["identifier"], "i");
         assert_eq!(v[0]["data"]["value"], env!("CARGO_PKG_VERSION"));
 
-        let bad = handle_command(&mut state, r#"{"command":"Authenticate","data":{"Name":"admin"}}"#);
+        let bad = handle_command(
+            &mut state,
+            r#"{"command":"Authenticate","data":{"Name":"admin"}}"#,
+        );
         assert_eq!(bad[0]["data"]["Description"], "invalid credentials");
-        let ok = handle_command(&mut state, r#"{"command":"Authenticate","data":{"Name":"admin","Password":"pw"}}"#);
+        let ok = handle_command(
+            &mut state,
+            r#"{"command":"Authenticate","data":{"Name":"admin","Password":"pw"}}"#,
+        );
         assert_eq!(ok[0]["data"]["value"], ADMIN_USER_ID);
 
         let u = handle_command(&mut state, r#"{"command":"Nope"}"#);
-        assert!(u[0]["data"]["Description"].as_str().unwrap().contains("unknown command"));
+        assert!(u[0]["data"]["Description"]
+            .as_str()
+            .unwrap()
+            .contains("unknown command"));
         let inv = handle_command(&mut state, "not json");
         assert_eq!(inv[0]["data"]["Description"], "invalid JSON");
     }
@@ -161,5 +570,145 @@ mod tests {
             &format!(r#"{{"command":"GetChannel","data":{{"value":{id}}}}}"#),
         );
         assert_eq!(missing[0]["data"]["Description"], "channel not found");
+    }
+
+    #[test]
+    fn source_program_schedule_and_channel_update_commands() {
+        let mut state = AppState::default();
+
+        // Sources
+        let empty = handle_command(&mut state, r#"{"command":"GetSources","identifier":"s"}"#);
+        assert_eq!(empty[0]["identifier"], "s");
+        assert_eq!(empty[0]["data"]["Sources"].as_array().unwrap().len(), 0);
+
+        let bad = handle_command(
+            &mut state,
+            r#"{"command":"AddSource","data":{"Name":"Cam","Kind":"HDMI"}}"#,
+        );
+        assert!(bad[0]["data"]["Description"]
+            .as_str()
+            .unwrap()
+            .contains("source kind"));
+
+        let added = handle_command(
+            &mut state,
+            r#"{"command":"AddSource","data":{"Name":"Cam 1","Kind":"SDI","Url":"sdi://1","Config":{"input":1}}}"#,
+        );
+        let source_id = added[0]["data"]["value"].as_str().unwrap().to_string();
+        assert_eq!(source_id, "1");
+        assert_eq!(state.sources.get(1).unwrap().config["input"], 1);
+
+        let updated = handle_command(
+            &mut state,
+            r#"{"command":"UpdateSource","data":{"value":1,"Name":"Cam A","Kind":"NDI","Url":"ndi://cam"}}"#,
+        );
+        assert_eq!(updated[0]["data"]["value"], "1");
+        assert_eq!(updated[0]["data"]["source"]["name"], "Cam A");
+        assert_eq!(state.sources.get(1).unwrap().kind, "NDI");
+
+        let listed = handle_command(&mut state, r#"{"command":"GetSources"}"#);
+        assert_eq!(listed[0]["data"]["Sources"].as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["data"]["Sources"][0]["name"], "Cam A");
+
+        let removed = handle_command(&mut state, r#"{"command":"RemoveSource","data":{"Id":1}}"#);
+        assert_eq!(removed[0]["data"]["value"], "1");
+        assert!(state.sources.is_empty());
+        let missing = handle_command(
+            &mut state,
+            r#"{"command":"RemoveSource","data":{"value":1}}"#,
+        );
+        assert!(missing[0]["data"]["Description"]
+            .as_str()
+            .unwrap()
+            .contains("not found"));
+
+        // Programs
+        let programs = handle_command(&mut state, r#"{"command":"GetPrograms"}"#);
+        assert_eq!(programs[0]["data"]["Programs"].as_array().unwrap().len(), 0);
+
+        let added = handle_command(
+            &mut state,
+            r#"{"command":"AddProgram","data":{"Name":"News","Description":"Evening","Renditions":["1080p","720p"]}}"#,
+        );
+        assert_eq!(added[0]["data"]["value"], "1");
+        assert_eq!(state.programs.get(1).unwrap().renditions.len(), 2);
+
+        let updated = handle_command(
+            &mut state,
+            r#"{"command":"UpdateProgram","data":{"value":"1","Description":"Late"}}"#,
+        );
+        assert_eq!(updated[0]["data"]["program"]["name"], "News");
+        assert_eq!(updated[0]["data"]["program"]["description"], "Late");
+
+        let listed = handle_command(&mut state, r#"{"command":"GetPrograms"}"#);
+        assert_eq!(listed[0]["data"]["Programs"].as_array().unwrap().len(), 1);
+        let removed = handle_command(&mut state, r#"{"command":"RemoveProgram","data":{"id":1}}"#);
+        assert_eq!(removed[0]["data"]["value"], "1");
+        assert!(state.programs.is_empty());
+
+        // Channels: AddChannel extended metadata + UpdateChannel
+        let added = handle_command(
+            &mut state,
+            r#"{"command":"AddChannel","data":{"Name":"Studio","Source":"sdi://1","Description":"Main","Program":"News","VideoStream":"v1","AudioStream":"a1","Captioning":true}}"#,
+        );
+        assert_eq!(added[0]["data"]["value"], "1");
+        let channel = state.channels.get(1).unwrap();
+        assert_eq!(channel.description, "Main");
+        assert_eq!(channel.program, "News");
+        assert_eq!(channel.video_stream, "v1");
+        assert_eq!(channel.audio_stream, "a1");
+        assert!(channel.captioning);
+
+        let updated = handle_command(
+            &mut state,
+            r#"{"command":"UpdateChannel","data":{"value":1,"Description":"Updated","Program":"Evening","VideoStream":"v2","AudioStream":"a2","Captioning":false}}"#,
+        );
+        assert_eq!(updated[0]["data"]["value"], "1");
+        assert_eq!(updated[0]["data"]["description"], "Updated");
+        assert_eq!(updated[0]["data"]["program"], "Evening");
+        assert_eq!(updated[0]["data"]["video_stream"], "v2");
+        assert_eq!(updated[0]["data"]["audio_stream"], "a2");
+        assert_eq!(updated[0]["data"]["captioning"], false);
+        assert_eq!(state.channels.get(1).unwrap().name, "Studio");
+
+        let described = handle_command(
+            &mut state,
+            r#"{"command":"DescribeChannel","data":{"value":1}}"#,
+        );
+        assert_eq!(described[0]["data"]["Name"], "Studio");
+        assert_eq!(described[0]["data"]["Description"], "Updated");
+
+        // Schedules
+        let schedules = handle_command(&mut state, r#"{"command":"GetSchedules"}"#);
+        assert_eq!(
+            schedules[0]["data"]["Schedules"].as_array().unwrap().len(),
+            0
+        );
+
+        let added = handle_command(
+            &mut state,
+            r#"{"command":"AddSchedule","data":{"channel_id":1,"start_ms":1700000000000,"note":"Opening"}}"#,
+        );
+        assert_eq!(added[0]["data"]["value"], "1");
+        assert_eq!(added[0]["data"]["schedule"]["note"], "Opening");
+        assert_eq!(state.schedules.len(), 1);
+
+        let bad = handle_command(
+            &mut state,
+            r#"{"command":"AddSchedule","data":{"channel_id":99,"start_ms":1}}"#,
+        );
+        assert!(bad[0]["data"]["Description"]
+            .as_str()
+            .unwrap()
+            .contains("channel 99 not found"));
+
+        let listed = handle_command(&mut state, r#"{"command":"GetSchedules"}"#);
+        assert_eq!(listed[0]["data"]["Schedules"].as_array().unwrap().len(), 1);
+        let removed = handle_command(
+            &mut state,
+            r#"{"command":"RemoveSchedule","data":{"Id":1}}"#,
+        );
+        assert_eq!(removed[0]["data"]["value"], "1");
+        assert!(state.schedules.is_empty());
     }
 }

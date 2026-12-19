@@ -15,8 +15,9 @@ Design boundaries for this slice:
 - **No hidden side effects in validation.** Output and SNMP validation only inspect strings.
 - **No outbound network.** The HTTP server listens on a caller-supplied `TcpListener`; the CLI binds
   loopback. Nothing in the crate connects to S3 or sends SNMP packets.
-- **In-memory state.** Channels and workers live in `AppState`; there is no persistence layer or
-  Windows service host yet.
+- **In-memory state + on-disk assets.** Channels, sources, programs, schedules, settings, outputs
+  and SNMP configuration live in `AppState` with no restart persistence; uploaded assets are the
+  exception and are written under `data/assets/`. There is no Windows service host yet.
 
 ## 2. Module map
 
@@ -24,10 +25,13 @@ Design boundaries for this slice:
 |---|---|---|
 | `src/lib.rs` | Crate root and re-exports | modules + common types |
 | `src/identity.rs` | Product/service/install/spec identity and shared persistence role | `PRODUCT_INFO`, `info()`, `version_string()`, `version_json()`, `PERSISTENCE_SERVICE` |
-| `src/channel.rs` | State machine, worker flags, channel operations, in-memory manager, worker snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelManager`, `ChannelError` |
+| `src/channel.rs` | State machine, worker flags, channel operations/metadata, in-memory manager, worker snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelDetails`, `ChannelUpdate`, `ChannelManager`, `ChannelError` |
 | `src/outputs.rs` | S3-compatible push/deploy output config shape and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
-| `src/http.rs` | `AppState`, routing, HTTP/1.1 parser/writer, listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()` |
+| `src/store.rs` | Source/program stores, schedule model, seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/` | `SourceStore`, `ProgramStore`, `ScheduledChannel`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()` |
+| `src/http.rs` | `AppState`, routing (channels, sources, programs, assets, schedules, settings, outputs, import, command), HTTP/1.1 parser/writer, listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()` |
+| `src/protocol.rs` | Command protocol handlers for channels, sources, programs, schedules, settings/version/auth | `handle_command()` |
+| `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
 | `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `gen-config <path>` |
 | `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room SPA markup, vanilla JS and CSS aligned with the reference Live Stream screen structure (no external assets) | – |
@@ -40,12 +44,17 @@ main.rs ──> http.rs ──> channel.rs
    │           ├──────> identity.rs
    │           ├──────> outputs.rs
    │           ├──────> snmp.rs
+   │           ├──────> store.rs (sources/programs/schedules/settings/assets)
+   │           ├──────> protocol.rs
    │           └──────> ui.rs (embedded ui/* assets via include_str!)
-   └──────────────────> identity.rs, outputs.rs, snmp.rs
+   └──────────────────> identity.rs, outputs.rs, snmp.rs, ws.rs (──> http.rs)
 ```
 
 There is no runtime I/O in `identity`, `channel`, `outputs`, `snmp` or `ui`; `ui.rs` only embeds
-static text at compile time. File and socket I/O live only in `main.rs` and `http.rs`.
+static text at compile time. File and socket I/O live in `main.rs`, `http.rs` and the asset helpers
+in `store.rs` (`data/assets/`). Stores other than assets are in memory and reset when the process
+exits; settings, outputs, sources, programs, schedules, channels and SNMP/OID configuration are not
+persisted to disk.
 
 ## 3. Identity (LV-ID-01, LV-SVC-01)
 
@@ -93,8 +102,9 @@ case and surrounding whitespace for configuration/UI boundaries.
 
 ### 4.2 Channel operations and worker flags
 
-A `Channel` stores `id`, `name`, `source`, `state`, and `Workers { program, encode, preview }`.
-`Workers::spawn(kind)` and `Workers::exit(kind)` model worker process start/exit; `Channel`
+A `Channel` stores `id`, `name`, `source`, `state`, `Workers { program, encode, preview }`, and the
+optional metadata `description`, `program`, `video_stream`, `audio_stream`, `captioning`,
+`package`, `outputs` (all default to empty string / `false`, included in `to_json`). `Workers::spawn(kind)` and `Workers::exit(kind)` model worker process start/exit; `Channel`
 orchestrates them so the flags always describe the lifecycle state produced by the public
 operations:
 
@@ -112,10 +122,11 @@ observable REST state. `Channel::fail` exists for the model and manager; there i
 route in this slice.
 
 `ChannelManager` wraps a `Vec<Channel>` and a monotonically increasing `next_id` starting at 1. It
-exposes `create`, `list`, `get`, `start`, `stop`, `complete`, `fail`, and `workers_json`. Missing
-ids produce `ChannelError::NotFound(id)`. `workers_json` emits one row per channel and
-`WorkerKind` (`program`, `encode`, `preview`) regardless of running state, plus `active` and
-`total` counts.
+exposes `create`, `create_with_details`, `update`, `list`, `get`, `start`, `stop`, `complete`,
+`fail`, and `workers_json`. Missing ids produce `ChannelError::NotFound(id)`. `update` validates
+name/source before mutating and leaves the channel untouched on invalid input. `workers_json` emits
+one row per channel and `WorkerKind` (`program`, `encode`, `preview`) regardless of running state,
+plus `active` and `total` counts.
 
 ## 5. HTTP server and routing
 
@@ -126,7 +137,13 @@ ids produce `ChannelError::NotFound(id)`. `workers_json` emits one row per chann
 - `channels: ChannelManager` (initially empty);
 - `outputs: S3OutputConfig` (`Default`: localhost placeholder, mode `push`);
 - `snmp: SnmpAgentConfig` (`Default`: disabled, community `opencapture`, no trap destination);
-- `oids: OidMap` (`Default`: clean-room placeholder).
+- `oids: OidMap` (`Default`: clean-room placeholder);
+- `sources: SourceStore`, `programs: ProgramStore` (empty, monotonic ids from 1);
+- `schedules: Vec<ScheduledChannel>` plus `next_schedule_id`;
+- `settings: Value` initialized with `store::default_settings()`.
+
+Assets are not held in memory; `GET/POST/DELETE /api/assets` operate on `data/assets/` through
+`store.rs` helpers.
 
 `route()` is a pure function over `(&mut AppState, method, path, body)` returning
 `(status, serde_json::Value)` for the JSON API, which makes every JSON route testable without
@@ -141,10 +158,19 @@ is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
 | `GET /health` | Own liveness document | 200 |
 | `GET /api/version` | `identity::version_json()` | 200 |
 | `GET /api/channels` | Channel JSON array in creation order | 200 |
-| `POST /api/channels` | Parse JSON object; require string `name` and `source`; trim and create | 201; 400 on bad input |
+| `POST /api/channels` | Parse JSON object; require string `name` and `source`, accept optional metadata (`description`, `program`, `video_stream`, `audio_stream`, `captioning`, `package`, `outputs`); trim and create | 201; 400 on bad input |
+| `PUT /api/channels/{id}` | Partial update of channel fields; validates before mutating | 200; 400 bad id/field; 404 missing |
 | `POST /api/channels/{id}/start\|stop\|complete` | Parse u32 id; apply matching manager operation; return `{"ok":true,"state":...,"channel":...}` | 200; 400 bad id; 404 missing channel; 409 illegal transition |
 | `GET /api/workers` | `ChannelManager::workers_json()` | 200 |
+| `GET/POST /api/sources`, `PUT/DELETE /api/sources/{id}` | Source CRUD; kinds `SDI/TS/RTMP/SRT/NDI/ST2110`; `url`/`config` optional | 200/201; 400 bad input; 404 missing |
+| `GET/POST /api/programs`, `PUT/DELETE /api/programs/{id}` | Program CRUD; `description` string, `renditions` JSON array | 200/201; 400 bad input; 404 missing |
+| `GET/POST /api/assets`, `DELETE /api/assets/{name}` | List `data/assets/`, decode standard base64 and write validated name (decoded cap 5 MiB), delete by name | 200/201; 400 bad name/base64; 404 missing; 413 too large |
+| `GET/POST /api/schedules`, `DELETE /api/schedules/{id}` | List/create/delete scheduled activations; `channel_id` must exist, `start_ms` non-negative integer, `note` optional string | 200/201; 400 bad input; 404 missing channel/schedule |
+| `GET/POST /api/settings` | Return seven-section settings; merge partial patch (direct or wrapped in `settings`) and validate; invalid patches leave state unchanged | 200; 400 invalid patch |
 | `GET /api/outputs/config` | `{"outputs": state.outputs.to_json()}` | 200 |
+| `PUT/POST /api/outputs/config` | Parse outputs object (or `{"outputs":...}`), validate via `S3OutputConfig::from_json` + `validate`, store on `AppState.outputs` | 200; 400 invalid config |
+| `POST /api/config/import` | Clone state, validate/apply `outputs`, `settings`, `sources`, `programs`, `schedules` (sources/programs/schedules replace with sequential ids; settings merge), commit only if all succeed | 200; 400 invalid/empty |
+| `POST /api/command` | Run `protocol::handle_command` on the body (see protocol module) | 200; 400 empty body |
 | `GET /api/snmp` | `{"snmp","snmp_oids","valid","error"}` from `AppState` with combined validation | 200 |
 | `GET /` (and `/index.html`) | Embedded `ui/index.html` (`text/html; charset=utf-8`) via `route_http()` | 200 |
 | `GET /ui/app.js` | Embedded `ui/app.js` (`text/javascript; charset=utf-8`) via `route_http()` | 200 |
@@ -171,7 +197,9 @@ through to `route()`. `route()` itself stays JSON-only and reports asset paths a
      `/`, and version `HTTP/1.1` or `HTTP/1.0`;
    - scan headers case-insensitively for `Content-Length` (digits only, identical duplicates
      allowed, conflicting duplicates rejected) and reject any `Transfer-Encoding`;
-   - reject declared body lengths above 1 MiB (`MAX_BODY_BYTES`) with 413 before reading the body;
+   - reject declared body lengths above 8 MiB (`MAX_BODY_BYTES`, sized for a maximal base64 asset
+     envelope) with 413 before reading the body; `store::ASSET_MAX_BYTES` caps decoded assets at
+     5 MiB with 413;
    - take any body bytes already buffered after the header terminator, truncate to
      `Content-Length` (one request per connection), and `read_exact` the remainder if needed;
    - require UTF-8 body and headers, then return `Request { method, target, body }`.
@@ -216,49 +244,57 @@ authentication, keep-alive, chunked bodies, or HTTP/2 in this slice.
 `ui.rs` embeds `ui/index.html`, `ui/app.js` and `ui/style.css` with `include_str!` as `UiAsset`
 values (`path`, `content_type`, `body`). The browser loads `GET /`, then `/ui/style.css` and
 `/ui/app.js`; the script performs same-origin `fetch` calls only (`/health`, `/api/version`,
-`/api/channels`, `/api/workers`, `/api/outputs/config`, `/api/snmp`) and never contacts an external
-origin. The layout and navigation align with the reference Live Stream SPA structure in
+`/api/channels`, `/api/workers`, `/api/outputs/config`, `/api/snmp`, `/api/sources`,
+`/api/programs`, `/api/assets`, `/api/schedules`, `/api/settings`) and writes through the
+corresponding same-origin CRUD/update routes. It never contacts an external origin. The layout and
+navigation align with the reference Live Stream SPA structure in
 `cleanroom-spec/evidence/livestream-ui-screens.md` using own branding, visuals and generic
 screen/panel/field labels only.
 
 **Auth gate and routing.** The document starts on the brand-only Sign In view (`#/signin`). Sign In
-is a client-side demo gate (`admin` + any non-empty password) whose session is stored in
-`sessionStorage` under `ocstream.demo.session`; `Remember Me` keeps only the username for the tab.
-Signing in navigates to `#/live/sources`; signed-out access to any `#/live/*` hash redirects to
-`#/signin`. `Log Out` clears the session. `applyRoute()` maps `ROUTES` to the seven screen sections
-and toggles `hidden`; `showScreen()` updates the active `.nav-link` and the document title.
+is a local gate (`admin` + any non-empty password) whose session is stored in `sessionStorage`
+under `ocstream.demo.session`; `Remember Me` keeps only the username for the tab. Signing in
+navigates to `#/live/sources`; signed-out access to any `#/live/*` hash redirects to `#/signin`.
+`Log Out` clears the session. `applyRoute()` maps `ROUTES` to the seven screen sections and toggles
+`hidden`; `showScreen()` updates the active `.nav-link` and the document title.
 
 **Shell.** Top bar: own logo, product/service/version, ON AIR tally, live worker badge, connection
 pill, account menu (`Change Password`, `Log Out`) and overflow menu (`Export Configuration`,
-`Import Configuration`, disabled `Upload Assets`, `Settings`, `Download System Logs`, `About`).
-Left nav: `Sources`, `Programs`, `Encoders`, `Packages`, `Channels` in workflow order, then a
-Diagnostics group with `Workers`, `SNMP` and `Protocol Console` (opens the console drawer). The
-Command Protocol Console lives in a slide-in drawer rather than in the main route content.
+`Import Configuration`, `Upload Assets`, `Settings`, `Download System Logs`, `About`). Left nav:
+`Sources`, `Programs`, `Encoders`, `Packages`, `Channels` in workflow order, then a Diagnostics
+group with `Workers`, `SNMP` and `Protocol Console` (opens the command console drawer).
 
 | Screen / dialog | Data source | Notes |
 |---|---|---|
-| Sources, Programs | none | Planned screens: disabled documented panels/fields (`Configure Source`, `Audio Tracks`, `Text Tracks`, `Configure Program`, `Materials`, `Trigger Conditions`, ...) under "Planned · not available in this build" banners |
-| Encoders | `/api/workers` | Live Active/Idle/Slots counts and grouped per-channel worker rows, plus a disabled `Streams` panel (`Add a new stream.`, `Custom Stream`, `All Presets`) and placeholder encoder list |
-| Packages / Outputs | `/api/outputs/config` | Live Mode/Bucket/Endpoint/Access key/Secret key (hidden) plus a local edit/validate form (`Validate`, `Save (demo)`, `Reset`) and `S3 Push state hints` from `s3push.rs`. No PUT route exists: Save only validates locally; the form is not overwritten while dirty |
-| Channels | `/api/channels`, `POST /api/channels`, `POST /api/channels/{id}/{start\|stop\|complete}` | Machine/channel list with state badge and Program/Encode/Preview chips; detail pane with lifecycle actions enabled only for the legal next action, Program/Packages tabs, Configure Channel (create calls `POST /api/channels` with `{name, source}`; view mode is read-only) and Schedule dialogs |
-| Workers, SNMP | `/api/workers`, `/api/snmp` | Diagnostic copies of the workers panel and the SNMP panel (SNMP is also embedded in Settings → Advanced); a 404 on `/api/snmp` shows "route absent" |
-| Settings | `/api/snmp` in Advanced | Seven tabs: Network Configuration (single-listener info and an informational reference port map 8083/18000/8089/15000/1935/2379/2380/163/8084 that is never opened or contacted), External Resources, Notifications, Thumbnails, Social Media Accounts, Audio Descriptions, Advanced (live SNMP + console/screen shortcuts); read-only Save |
-| Schedule Channel Activation / Configure Channel Event | none | Locally navigable month calendar (7 weekday headers and 42 day cells, today highlighted), Scheduled Streams placeholder, and a fully disabled Configure Channel Event placeholder dialog |
-| Change Password / About | session, live counts | Demo password form (validated locally, no backend); About shows own product/version/service, runtime counts, license note and local documents |
-| Command Protocol Console | client-side snapshot | Simulates `protocol.rs` replies for documented commands from the latest `/api/channels` snapshot; never opens a WebSocket and labels mutating commands as not applied |
+| Sources | `/api/sources` (GET/POST/PUT/DELETE) | Real CRUD list + `Configure Source` form (Name, Kind SDI/TS/RTMP/SRT/NDI/ST2110, URL, JSON config), selected-source detail, `Source Statistics`, descriptor preview, remove; `Audio Tracks` / `Text Tracks` lists are stored in `config.audio_tracks` / `config.text_tracks` and updated with PUT |
+| Programs | `/api/programs` (GET/POST/PUT/DELETE) + `/api/assets` | Real CRUD list + `Configure Program` form (Name, Description, comma-separated Renditions), structure tree, remove, and `Materials` panel backed by the asset list with `Browse` opening the assets dialog |
+| Encoders | `/api/workers`, `/api/channels` | Live Active/Idle/Slots counts and grouped worker rows plus encoder stream list/detail and live `Streams` table (stream, source, program, state) with `Add a new stream.`, `Custom Stream`, `Open` and `Configure` actions |
+| Packages / Outputs | `/api/outputs/config` (GET/PUT) | Live Mode/Bucket/Endpoint/Access key/Secret key (hidden), validation status, edit/validate/reset form with `Save` sending PUT (stored via `outputs.rs` validation; server errors shown), `Preview Package` resolved-target summary, and `S3 Push state hints` |
+| Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete}` | Channel list/detail with legal-only lifecycle actions, `Configure Channel` create + edit dialog (all metadata fields enabled), `Schedule Channel Activation`, live `Program` tab and `Packages` tab with configured output/preview |
+| Workers, SNMP | `/api/workers`, `/api/snmp` | Diagnostics copies of the workers panel and SNMP panel (SNMP also embedded in Settings → Advanced); a 404 on `/api/snmp` shows "route absent" |
+| Settings | `/api/settings` (GET/POST) | Seven editable tabs: Network Configuration (interface/ports + reference port map), External Resources (draft list + asset Browse), Notifications, Thumbnails, Social Media Accounts (draft list), Audio Descriptions (draft list), Advanced (log level/debug, live SNMP, console/screen shortcuts). Save validates and posts the complete document; no demo-only behavior |
+| Schedule Channel Activation / Configure Channel Event | `/api/schedules` (GET/POST/DELETE) | Clickable month calendar with schedule markers and selected-day note, quick add form (channel/date/time/note), live `Scheduled Streams` list with Delete, and a functional Configure Channel Event dialog (channel, Start/End, Title, Schedule repeat, Weekdays, Event Time, Range) that validates ranges and stores the event as a schedule with type/repeat/title in `note` |
+| Assets dialog | `/api/assets` (GET/POST/DELETE) | File input read with `FileReader.readAsDataURL`, base64 sent to POST, live asset list with sizes and per-item Remove; opened from the overflow menu, Programs → Browse and Settings → External Resources |
+| Change Password / About | session, live counts | Local password form (no password backend); About shows own product/version/service, runtime counts, license note and local documents |
+| Command Protocol Console | `POST /api/command` | Sends the request envelope same-origin and displays the real reply frame/error envelope returned by `protocol.rs`; does not open a WebSocket from the browser |
 
-**Polling and safety.** `refreshAll()` polls the four data routes every 1.5 s (`REFRESH_MS = 1500`,
+**Polling and safety.** `refreshAll()` polls the nine data routes every 1.5 s (`REFRESH_MS = 1500`,
 paused while hidden) via `Promise.allSettled`. Each renderer keeps a content signature
 (`app.sig.*`) so unchanged responses do not touch the DOM; dialog inputs, the outputs form (while
 dirty) and console output survive refreshes. Dynamic text is inserted only via `textContent` / text
-nodes. Export builds a JSON download from `/api/channels` + `/api/outputs/config`; Import parses a
-picked file, validates its shape and pre-fills the Packages editor as a demo (no import endpoint);
-Download System Logs builds a placeholder snapshot from `/api/snmp` + `/api/workers`.
+nodes. Export builds a JSON download from channels, outputs, settings, sources, programs and
+schedules; Import parses a picked file and posts supported sections to `/api/config/import`, then
+refreshes from server state; Download System Logs builds a diagnostic snapshot from live routes;
+asset upload is bounded client-side and server-side to 5 MiB decoded. `index.html` contains no
+statically disabled placeholder controls.
 
-`ui::tests` prove the asset table, self-contained/own-branded assets, navigation order, documented
-labels/tabs/port map, and that `app.js` implements the session gate, hash routing, dialogs,
-export/import/log actions and same-origin-only fetches; `http.rs` tests cover `route_http()` and the
-real TCP response headers/bodies.
+`ui::tests` prove the asset table, self-contained/own-branded assets, navigation order,
+documented labels/tabs/port map, absence of placeholder (`Planned`, `not available in this build`,
+`Save (demo)`) copy and static `disabled` controls, functional form/control IDs, and that `app.js`
+implements the session gate, hash routing, CRUD/import/export/settings/asset handlers, real console
+calls and same-origin-only fetches; `http.rs` tests cover `route_http()` and the real TCP
+response headers/bodies.
+
 
 ## 6. Configuration models
 
@@ -299,6 +335,48 @@ mode `push`) and performs no I/O.
   each object OID to be a valid numeric dotted OID strictly beneath the configured base.
 - Operators override `enterprise_base` and replace/add object mappings via `insert` (or JSON) for
   their deployment. No third-party MIB object numbers are embedded.
+
+### 6.3 Sources, programs, schedules, settings (`store.rs`)
+
+- **Sources:** `Source { id, name, kind, url, config }`; kinds normalized to uppercase and limited
+  to `SDI`, `TS`, `RTMP`, `SRT`, `NDI`, `ST2110`; trimmed non-empty name; optional `url`
+  (default `""`) and `config` (default `{}`). IDs start at 1 and are monotonic. `POST` creates;
+  `PUT /api/sources/{id}` applies a partial patch; `DELETE` removes. Import replaces all sources
+  from validated JSON objects with sequential ids.
+- **Programs:** `Program { id, name, description, renditions }`; trimmed non-empty name,
+  description string, `renditions` JSON array (default `[]`). Same CRUD/import lifecycle as sources.
+- **Schedules:** `Vec<ScheduledChannel { id, channel_id, start_ms, note }>` plus monotonic
+  `next_schedule_id` in `AppState`. `channel_id` must reference an existing channel and `start_ms`
+  is a non-negative integer; `note` is optional (trimmed non-empty string or null). Commands and
+  the GUI event dialog encode event type/repeat/title in `note`.
+- **Settings:** `default_settings()` provides seven objects:
+  `network { interface: "loopback", ws_port: 8083, rest_port: 18000 }`,
+  `external_resources { resources: [] }`,
+  `notifications { email_enabled: false, email: "", snmp_traps: false }`,
+  `thumbnails { width: 320, height: 180, interval: 10 }`,
+  `social_accounts { accounts: [] }`,
+  `audio_descriptions { descriptions: [] }`,
+  `advanced { log_level: "info", debug: false }`.
+  `merge_settings()` merges a patch section-by-section and field-by-field, then `validate_settings()`
+  enforces field types, unknown-field/section rejection, ports `1..=65535`, thumbnail ranges,
+  interface/log-level enumerations, email shape/required-when-enabled and non-empty list entry
+  fields. Invalid patches return errors and leave `AppState.settings` unchanged.
+- **Atomic import:** `POST /api/config/import` clones `AppState`, validates/applies each supplied
+  section (`outputs` via `S3OutputConfig::from_json` + `validate`, `settings` via
+  `merge_settings`, `sources`/`programs` via replace helpers, `schedules` with existing-channel
+  validation and sequential ids), and only commits the clone when all supplied sections succeed.
+  Extra metadata keys (such as export `channels` or `format`) are ignored; at least one of the
+  five importable sections is required.
+
+### 6.4 Assets (`store.rs`)
+
+`ASSET_DIR = data/assets`, `ASSET_MAX_BYTES = 5 MiB`. Names are trimmed, limited to 128 ASCII
+characters from `[A-Za-z0-9._-]`, and reject `.`/`..` and path separators. `decode_base64()` is a
+std-only RFC 4648 decoder (whitespace ignored, optional padding, malformed length/padding/chars
+rejected). `write_asset()` creates the directory, writes the file and returns `{name,size}`;
+`list_assets()` sorts safe files from the directory (missing directory -> empty list); `delete_asset()`
+reports whether a file was removed. No asset content is returned by the API and no external
+storage is contacted.
 
 ## 7. CLI
 
@@ -362,7 +440,18 @@ file. Generated outputs and SNMP sections round-trip through `from_json` + `vali
 | `src/ui.rs` | `asset_table_maps_documented_paths_only` | `asset_for()` maps only `/`, `/index.html`, `/ui/app.js`, `/ui/style.css`; assets are non-empty with expected content types |
 | `src/ui.rs` | `assets_are_self_contained_and_own_branded` | Index contains own product name, SVG logo and asset links; no external URLs/fonts/CDNs/`@import`; vanilla same-origin `fetch`, 1500 ms polling, no `WebSocket`/`XMLHttpRequest` |
 | `src/ui.rs` | `navigation_follows_spa_route_order_and_keeps_diagnostics` | Left nav has `Sources`, `Programs`, `Encoders`, `Packages`, `Channels` in order with matching hash routes, then `Workers`/`SNMP` diagnostics and the `Protocol Console` entry; seven screen sections present |
-| `src/ui.rs` | `shell_menu_screens_and_dialogs_carry_documented_labels` | Sign In, account/system menu, screen, Configure Channel, Schedule dialogs, S3 hints, seven Settings tabs in order and reference port map labels are present; `Upload Assets` is disabled |
-| `src/ui.rs` | `app_js_implements_auth_gate_navigation_and_aligned_dialogs` | `app.js` uses `sessionStorage`, the `admin` demo gate, `#/signin` + `/live/*` routes, showModal dialogs, export/import/log handlers and only same-origin `fetchJson('/...')` targets; no `innerHTML`, no `new WebSocket` |
+| `src/ui.rs` | `shell_menu_screens_and_dialogs_carry_documented_labels` | Sign In, account/system menu, screen, Configure Channel, Schedule dialogs, S3 hints, seven Settings tabs in order, reference port map and new functional form/control IDs are present; Upload Assets and all controls are enabled; no `Planned`/`not available in this build`/`Save (demo)` copy or static `disabled` controls |
+| `src/ui.rs` | `app_js_implements_auth_gate_navigation_and_aligned_dialogs` | `app.js` uses `sessionStorage`, the `admin` gate, `#/signin` + `/live/*` routes, showModal dialogs, source/program/asset/schedule/settings/outputs/import handlers, real `POST /api/command` console, export/log handlers and only same-origin `fetchJson('/...')` targets; no `innerHTML`, no `new WebSocket` |
+| `src/store.rs` | `base64_decodes_standard_vectors_and_rejects_malformed_input` | Standard base64 vectors, optional padding/whitespace and malformed input rejection |
+| `src/store.rs` | `source_store_crud_and_validation` / `program_store_crud_and_validation` | Store CRUD, normalization, validation and not-found errors |
+| `src/store.rs` | `settings_defaults_merge_and_validation` | Seven default sections, partial merge preserving other fields, and rejection of invalid/unknown patches |
+| `src/store.rs` | `asset_name_validation_rejects_path_traversal` | Safe asset names accepted; traversal/empty/long/invalid names rejected |
+| `src/http.rs` | `sources_and_programs_routes_cover_crud_and_validation` | Sources/programs list, create, update, delete, validation errors and 405s |
+| `src/http.rs` | `assets_route_uploads_lists_and_deletes_files` | Base64 upload written to `data/assets/`, listing, 5 MiB decoded 413 limit, traversal rejection and delete/404 cleanup |
+| `src/http.rs` | `channel_metadata_create_update_and_validation` | Extended channel metadata on POST/PUT, defaults, validation errors and missing-id 404 |
+| `src/http.rs` | `schedules_routes_validate_channel_and_crud` | Schedule input validation, channel existence, create/list/delete and 404/400/405 |
+| `src/http.rs` | `settings_and_outputs_updates_validate_and_persist` | Settings defaults/partial merge/validation rollback and outputs PUT/POST validation/persistence |
+| `src/http.rs` | `config_import_applies_atomically_and_validates` | Compound import applies all sections; invalid outputs/sources/schedules roll back everything; schedules ids continue monotonically |
+| `src/protocol.rs` | `source_program_schedule_and_channel_update_commands` | Protocol CRUD for sources/programs/schedules plus UpdateChannel/DescribeChannel and extended AddChannel |
 | `tests/cli.rs` | `cli_version_reports_own_version_and_usage_errors` | Binary version output, `--version`, usage exit code 64 |
 | `tests/cli.rs` | `cli_gen_config_writes_valid_config_document` | Binary writes valid JSON config whose product/outputs/SNMP/OID sections validate |

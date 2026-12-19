@@ -7,12 +7,20 @@
 //! | GET    | `/health` | liveness + own product/service identity |
 //! | GET    | `/api/version` | own product name/version (LV-ID-01) |
 //! | GET    | `/api/channels` | list channels |
-//! | POST   | `/api/channels` | create a channel from `{"name","source"}` |
+//! | POST   | `/api/channels` | create a channel (`name`, `source`, optional metadata) |
+//! | PUT    | `/api/channels/{id}` | update a channel's configuration |
 //! | POST   | `/api/channels/{id}/start` | `Waiting -> Queued -> Recording`, spawn all workers |
 //! | POST   | `/api/channels/{id}/stop` | `Recording -> Pending`, exit program/preview, encode drains |
 //! | POST   | `/api/channels/{id}/complete` | `Pending -> Complete`, exit encode |
 //! | GET    | `/api/workers` | per-channel worker snapshot |
+//! | GET    | `/api/sources`, POST `/api/sources`, PUT/DELETE `/api/sources/{id}` | capture source store |
+//! | GET    | `/api/programs`, POST `/api/programs`, PUT/DELETE `/api/programs/{id}` | program store |
+//! | GET    | `/api/assets`, POST `/api/assets`, DELETE `/api/assets/{name}` | uploaded asset library (`data/assets/`) |
+//! | GET    | `/api/schedules`, POST `/api/schedules`, DELETE `/api/schedules/{id}` | scheduled channel activations |
+//! | GET    | `/api/settings`, POST `/api/settings` | seven-section runtime settings |
 //! | GET    | `/api/outputs/config` | current S3 push/deploy output configuration |
+//! | PUT/POST | `/api/outputs/config` | validate and replace the output configuration |
+//! | POST   | `/api/config/import` | validate and apply configuration sections atomically |
 //! | GET    | `/api/snmp` | current SNMP agent + OID map configuration and validation |
 //! | GET    | `/` | embedded Web GUI (`text/html`) |
 //! | GET    | `/ui/app.js` | embedded Web GUI script (`text/javascript`) |
@@ -26,12 +34,15 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use crate::channel::{ChannelError, ChannelManager};
+use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelUpdate};
 use crate::identity;
 use crate::outputs::S3OutputConfig;
 use crate::snmp::{OidMap, SnmpAgentConfig};
+use crate::store::{
+    self, ProgramPatch, ProgramStore, ScheduledChannel, SourcePatch, SourceStore, StoreError,
+};
 use crate::ui::{self, UiAsset};
 
 /// Read timeout applied to accepted connections.
@@ -41,7 +52,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum request header block size (excluding the terminating blank line).
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum request body size accepted through `Content-Length`.
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+///
+/// Sized to hold the JSON/base64 envelope of a maximum-size asset upload
+/// (5 MiB decoded is roughly 7 MiB of base64 plus JSON overhead).
+pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Shared state behind the HTTP API. Cloneable for embedding/tests.
 #[derive(Debug, Clone)]
@@ -50,6 +64,11 @@ pub struct AppState {
     pub outputs: S3OutputConfig,
     pub snmp: SnmpAgentConfig,
     pub oids: OidMap,
+    pub sources: SourceStore,
+    pub programs: ProgramStore,
+    pub schedules: Vec<ScheduledChannel>,
+    pub next_schedule_id: u32,
+    pub settings: Value,
 }
 
 impl Default for AppState {
@@ -59,6 +78,11 @@ impl Default for AppState {
             outputs: S3OutputConfig::default(),
             snmp: SnmpAgentConfig::default(),
             oids: OidMap::default(),
+            sources: SourceStore::new(),
+            programs: ProgramStore::new(),
+            schedules: Vec::new(),
+            next_schedule_id: 1,
+            settings: store::default_settings(),
         }
     }
 }
@@ -102,17 +126,41 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
             (200, json!({ "channels": channels }))
         }
         ("POST", ["api", "channels"]) => create_channel(state, body),
+        ("PUT", ["api", "channels", id]) => update_channel(state, id, body),
         ("POST", ["api", "channels", id, action]) => channel_action(state, id, action),
         ("GET", ["api", "workers"]) => (200, state.channels.workers_json()),
+        ("GET", ["api", "sources"]) => (200, sources_json(state)),
+        ("POST", ["api", "sources"]) => create_source(state, body),
+        ("PUT", ["api", "sources", id]) => update_source(state, id, body),
+        ("DELETE", ["api", "sources", id]) => remove_source(state, id),
+        ("GET", ["api", "programs"]) => (200, programs_json(state)),
+        ("POST", ["api", "programs"]) => create_program(state, body),
+        ("PUT", ["api", "programs", id]) => update_program(state, id, body),
+        ("DELETE", ["api", "programs", id]) => remove_program(state, id),
+        ("GET", ["api", "assets"]) => list_assets_route(),
+        ("POST", ["api", "assets"]) => upload_asset(body),
+        ("DELETE", ["api", "assets", name]) => delete_asset_route(name),
+        ("GET", ["api", "schedules"]) => (200, schedules_json(state)),
+        ("POST", ["api", "schedules"]) => create_schedule(state, body),
+        ("DELETE", ["api", "schedules", id]) => remove_schedule(state, id),
+        ("GET", ["api", "settings"]) => (200, json!({ "settings": state.settings })),
+        ("POST", ["api", "settings"]) => update_settings(state, body),
         ("GET", ["api", "outputs", "config"]) => {
             (200, json!({ "outputs": state.outputs.to_json() }))
         }
+        ("PUT", ["api", "outputs", "config"]) | ("POST", ["api", "outputs", "config"]) => {
+            update_outputs(state, body)
+        }
+        ("POST", ["api", "config", "import"]) => import_config(state, body),
         ("GET", ["api", "snmp"]) => (200, snmp_json(state)),
         ("POST", ["api", "command"]) => {
             if body.trim().is_empty() {
                 return (400, json!({ "error": "request body is empty" }));
             }
-            match crate::protocol::handle_command(state, body).into_iter().next() {
+            match crate::protocol::handle_command(state, body)
+                .into_iter()
+                .next()
+            {
                 Some(reply) => (200, reply),
                 None => (200, json!({ "replies": [] })),
             }
@@ -134,7 +182,13 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "version"]
             | ["api", "channels"]
             | ["api", "workers"]
+            | ["api", "sources"]
+            | ["api", "programs"]
+            | ["api", "assets"]
+            | ["api", "schedules"]
+            | ["api", "settings"]
             | ["api", "outputs", "config"]
+            | ["api", "config", "import"]
             | ["api", "snmp"]
             | ["api", "command"]
     ) || matches!(
@@ -142,6 +196,16 @@ fn known_path(parts: &[&str]) -> bool {
         ["api", "channels", id, action]
             if id.parse::<u32>().is_ok()
                 && matches!(*action, "start" | "stop" | "complete")
+    ) || matches!(
+        parts,
+        ["api", "channels", id] if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "sources", id] | ["api", "programs", id] | ["api", "schedules", id]
+            if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "assets", name] if !name.is_empty()
     )
 }
 
@@ -211,32 +275,89 @@ pub fn route_http(state: &mut AppState, method: &str, path: &str, body: &str) ->
     HttpResponse::json(status, value)
 }
 
-fn create_channel(state: &mut AppState, body: &str) -> (u16, Value) {
+fn parse_body_object(body: &str) -> Result<Map<String, Value>, (u16, Value)> {
     if body.trim().is_empty() {
-        return (400, json!({ "error": "request body is empty" }));
+        return Err((400, json!({ "error": "request body is empty" })));
     }
     let value: Value = match serde_json::from_str(body) {
         Ok(value) => value,
-        Err(err) => return (400, json!({ "error": format!("invalid JSON: {err}") })),
+        Err(err) => return Err((400, json!({ "error": format!("invalid JSON: {err}") }))),
     };
-    let Some(obj) = value.as_object() else {
-        return (
+    match value {
+        Value::Object(obj) => Ok(obj),
+        _ => Err((
             400,
             json!({ "error": "request body must be a JSON object" }),
-        );
+        )),
+    }
+}
+
+fn optional_string_field(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(value)) => Ok(Some(value.trim().to_string())),
+        Some(_) => Err(format!("field '{key}' must be a string")),
+    }
+}
+
+fn channel_detail_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
+    Ok(optional_string_field(obj, key)?.unwrap_or_default())
+}
+
+fn parse_channel_details(obj: &Map<String, Value>) -> Result<ChannelDetails, String> {
+    let captioning = match obj.get("captioning") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("field 'captioning' must be a boolean".into()),
     };
-    let name = match obj.get("name") {
-        Some(Value::String(name)) => name.as_str(),
-        Some(_) => return (400, json!({ "error": "field 'name' must be a string" })),
-        None => return (400, json!({ "error": "field 'name' is required" })),
+    Ok(ChannelDetails {
+        description: channel_detail_string(obj, "description")?,
+        program: channel_detail_string(obj, "program")?,
+        video_stream: channel_detail_string(obj, "video_stream")?,
+        audio_stream: channel_detail_string(obj, "audio_stream")?,
+        captioning,
+        package: channel_detail_string(obj, "package")?,
+        outputs: channel_detail_string(obj, "outputs")?,
+    })
+}
+
+fn parse_required_string<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, (u16, Value)> {
+    match obj.get(key) {
+        Some(Value::String(value)) => Ok(value.as_str()),
+        Some(_) => Err((
+            400,
+            json!({ "error": format!("field '{key}' must be a string") }),
+        )),
+        None => Err((
+            400,
+            json!({ "error": format!("field '{key}' is required") }),
+        )),
+    }
+}
+
+fn create_channel(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
     };
-    let source = match obj.get("source") {
-        Some(Value::String(source)) => source.as_str(),
-        Some(_) => return (400, json!({ "error": "field 'source' must be a string" })),
-        None => return (400, json!({ "error": "field 'source' is required" })),
+    let name = match parse_required_string(&obj, "name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let source = match parse_required_string(&obj, "source") {
+        Ok(source) => source,
+        Err(err) => return err,
+    };
+    let details = match parse_channel_details(&obj) {
+        Ok(details) => details,
+        Err(message) => return (400, json!({ "error": message })),
     };
 
-    match state.channels.create(name, source) {
+    match state.channels.create_with_details(name, source, details) {
         Ok(id) => {
             let channel = state
                 .channels
@@ -248,6 +369,633 @@ fn create_channel(state: &mut AppState, body: &str) -> (u16, Value) {
         Err(ChannelError::InvalidInput(message)) => (400, json!({ "error": message })),
         Err(err) => (400, json!({ "error": err.to_string() })),
     }
+}
+
+fn update_channel(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) => id,
+        Err(_) => return (400, json!({ "error": "invalid channel id" })),
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let mut update = ChannelUpdate::default();
+    update.name = match optional_string_field(&obj, "name") {
+        Ok(value) => value,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    update.source = match optional_string_field(&obj, "source") {
+        Ok(value) => value,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match optional_string_field(&obj, "description") {
+        Ok(value) => update.description = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "program") {
+        Ok(value) => update.program = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "video_stream") {
+        Ok(value) => update.video_stream = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "audio_stream") {
+        Ok(value) => update.audio_stream = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "package") {
+        Ok(value) => update.package = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "outputs") {
+        Ok(value) => update.outputs = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match obj.get("captioning") {
+        None => {}
+        Some(Value::Bool(value)) => update.captioning = Some(*value),
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 'captioning' must be a boolean" }),
+            )
+        }
+    }
+
+    match state.channels.update(id, update) {
+        Ok(()) => match state.channels.get(id) {
+            Some(channel) => (200, json!({ "ok": true, "channel": channel.to_json() })),
+            None => (
+                500,
+                json!({ "error": "channel state unavailable after update" }),
+            ),
+        },
+        Err(ChannelError::NotFound(missing)) => (
+            404,
+            json!({ "error": format!("channel {missing} not found") }),
+        ),
+        Err(ChannelError::InvalidInput(message)) => (400, json!({ "error": message })),
+        Err(err) => (409, json!({ "error": err.to_string() })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Sources                                                                   */
+/* ------------------------------------------------------------------------- */
+
+fn sources_json(state: &AppState) -> Value {
+    let sources: Vec<Value> = state
+        .sources
+        .list()
+        .iter()
+        .map(|source| source.to_json())
+        .collect();
+    json!({ "sources": sources })
+}
+
+fn create_source(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let kind = match parse_required_string(&obj, "kind") {
+        Ok(kind) => kind,
+        Err(err) => return err,
+    };
+    let url = match optional_string_field(&obj, "url") {
+        Ok(url) => url.unwrap_or_default(),
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    let config = obj.get("config").cloned();
+    match state.sources.create(name, kind, &url, config) {
+        Ok(id) => {
+            let source = state
+                .sources
+                .get(id)
+                .map(|source| source.to_json())
+                .unwrap_or(Value::Null);
+            (201, json!({ "ok": true, "id": id, "source": source }))
+        }
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+        Err(err) => (400, json!({ "error": err.to_string() })),
+    }
+}
+
+fn update_source(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) => id,
+        Err(_) => return (400, json!({ "error": "invalid source id" })),
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let patch = SourcePatch {
+        name: match optional_string_field(&obj, "name") {
+            Ok(value) => value,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        kind: match optional_string_field(&obj, "kind") {
+            Ok(value) => value,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        url: match optional_string_field(&obj, "url") {
+            Ok(value) => value,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        config: obj.get("config").cloned(),
+    };
+    match state.sources.update(id, patch) {
+        Ok(source) => (200, json!({ "ok": true, "source": source.to_json() })),
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+fn remove_source(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) => id,
+        Err(_) => return (400, json!({ "error": "invalid source id" })),
+    };
+    match state.sources.remove(id) {
+        Ok(source) => (
+            200,
+            json!({ "ok": true, "id": id, "removed": source.to_json() }),
+        ),
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Programs                                                                  */
+/* ------------------------------------------------------------------------- */
+
+fn programs_json(state: &AppState) -> Value {
+    let programs: Vec<Value> = state
+        .programs
+        .list()
+        .iter()
+        .map(|program| program.to_json())
+        .collect();
+    json!({ "programs": programs })
+}
+
+fn parse_renditions(obj: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    match obj.get("renditions") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(_) => Err("field 'renditions' must be an array".into()),
+    }
+}
+
+fn create_program(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let description = match optional_string_field(&obj, "description") {
+        Ok(description) => description.unwrap_or_default(),
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    let renditions = match parse_renditions(&obj) {
+        Ok(renditions) => renditions,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match state.programs.create(name, &description, renditions) {
+        Ok(id) => {
+            let program = state
+                .programs
+                .get(id)
+                .map(|program| program.to_json())
+                .unwrap_or(Value::Null);
+            (201, json!({ "ok": true, "id": id, "program": program }))
+        }
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+        Err(err) => (400, json!({ "error": err.to_string() })),
+    }
+}
+
+fn update_program(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) => id,
+        Err(_) => return (400, json!({ "error": "invalid program id" })),
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let patch = ProgramPatch {
+        name: match optional_string_field(&obj, "name") {
+            Ok(value) => value,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        description: match optional_string_field(&obj, "description") {
+            Ok(value) => value,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        renditions: match parse_renditions(&obj) {
+            Ok(renditions) => {
+                if obj.contains_key("renditions") {
+                    Some(renditions)
+                } else {
+                    None
+                }
+            }
+            Err(message) => return (400, json!({ "error": message })),
+        },
+    };
+    match state.programs.update(id, patch) {
+        Ok(program) => (200, json!({ "ok": true, "program": program.to_json() })),
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+fn remove_program(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) => id,
+        Err(_) => return (400, json!({ "error": "invalid program id" })),
+    };
+    match state.programs.remove(id) {
+        Ok(program) => (
+            200,
+            json!({ "ok": true, "id": id, "removed": program.to_json() }),
+        ),
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Assets                                                                    */
+/* ------------------------------------------------------------------------- */
+
+fn list_assets_route() -> (u16, Value) {
+    match store::list_assets() {
+        Ok(assets) => {
+            let items: Vec<Value> = assets.iter().map(|asset| asset.to_json()).collect();
+            (200, json!({ "assets": items }))
+        }
+        Err(message) => (500, json!({ "error": message })),
+    }
+}
+
+fn upload_asset(body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let content = match parse_required_string(&obj, "content_base64") {
+        Ok(content) => content,
+        Err(err) => return err,
+    };
+    let name = match store::validate_asset_name(name) {
+        Ok(name) => name,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    let bytes = match store::decode_base64(content) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            return (
+                400,
+                json!({ "error": format!("invalid base64: {message}") }),
+            )
+        }
+    };
+    if bytes.len() > store::ASSET_MAX_BYTES {
+        return (
+            413,
+            json!({
+                "error": format!(
+                    "asset exceeds the maximum decoded size of {} bytes",
+                    store::ASSET_MAX_BYTES
+                )
+            }),
+        );
+    }
+    match store::write_asset(&name, &bytes) {
+        Ok(asset) => (201, json!({ "ok": true, "asset": asset.to_json() })),
+        Err(message) => (500, json!({ "error": message })),
+    }
+}
+
+fn delete_asset_route(name: &str) -> (u16, Value) {
+    let name = match store::validate_asset_name(name) {
+        Ok(name) => name,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match store::delete_asset(&name) {
+        Ok(true) => (200, json!({ "ok": true, "name": name })),
+        Ok(false) => (404, json!({ "error": format!("asset '{name}' not found") })),
+        Err(message) => (500, json!({ "error": message })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Schedules                                                                 */
+/* ------------------------------------------------------------------------- */
+
+fn schedules_json(state: &AppState) -> Value {
+    let schedules: Vec<Value> = state
+        .schedules
+        .iter()
+        .map(|schedule| schedule.to_json())
+        .collect();
+    json!({ "schedules": schedules })
+}
+
+fn create_schedule(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let channel_id = match obj.get("channel_id") {
+        Some(value) => match store::parse_channel_id(value) {
+            Ok(id) => id,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        None => return (400, json!({ "error": "field 'channel_id' is required" })),
+    };
+    let start_ms = match obj.get("start_ms") {
+        Some(value) => match store::parse_start_ms(value) {
+            Ok(value) => value,
+            Err(message) => return (400, json!({ "error": message })),
+        },
+        None => return (400, json!({ "error": "field 'start_ms' is required" })),
+    };
+    let note = match store::parse_note(&obj) {
+        Ok(note) => note,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    if state.channels.get(channel_id).is_none() {
+        return (
+            404,
+            json!({ "error": format!("channel {channel_id} not found") }),
+        );
+    }
+    let id = state.next_schedule_id;
+    let next = match id.checked_add(1) {
+        Some(next) => next,
+        None => return (400, json!({ "error": "schedule id space is exhausted" })),
+    };
+    state.next_schedule_id = next;
+    let schedule = ScheduledChannel {
+        id,
+        channel_id,
+        start_ms,
+        note,
+    };
+    let value = schedule.to_json();
+    state.schedules.push(schedule);
+    (201, json!({ "ok": true, "id": id, "schedule": value }))
+}
+
+fn remove_schedule(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) => id,
+        Err(_) => return (400, json!({ "error": "invalid schedule id" })),
+    };
+    match state.schedules.iter().position(|item| item.id == id) {
+        Some(pos) => {
+            let removed = state.schedules.remove(pos);
+            (
+                200,
+                json!({ "ok": true, "id": id, "removed": removed.to_json() }),
+            )
+        }
+        None => (404, json!({ "error": format!("schedule {id} not found") })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Settings / outputs / config import                                        */
+/* ------------------------------------------------------------------------- */
+
+fn update_settings(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let patch = if let Some(settings) = obj.get("settings") {
+        if !settings.is_object() {
+            return (
+                400,
+                json!({ "error": "field 'settings' must be a JSON object" }),
+            );
+        }
+        settings.clone()
+    } else {
+        Value::Object(obj)
+    };
+    match store::merge_settings(&state.settings, &patch) {
+        Ok(merged) => {
+            state.settings = merged.clone();
+            (200, json!({ "ok": true, "settings": merged }))
+        }
+        Err(message) => (400, json!({ "error": message })),
+    }
+}
+
+fn update_outputs(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let target = match obj.get("outputs") {
+        Some(Value::Object(_)) => obj.get("outputs").cloned().unwrap_or(Value::Null),
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 'outputs' must be a JSON object" }),
+            )
+        }
+        None => Value::Object(obj),
+    };
+    let config = match S3OutputConfig::from_json(&target) {
+        Ok(config) => config,
+        Err(err) => return (400, json!({ "error": err.to_string() })),
+    };
+    if let Err(err) = config.validate() {
+        return (400, json!({ "error": err.to_string() }));
+    }
+    state.outputs = config;
+    (
+        200,
+        json!({ "ok": true, "outputs": state.outputs.to_json() }),
+    )
+}
+
+fn import_config(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let mut next = state.clone();
+    let mut applied: Vec<&'static str> = Vec::new();
+
+    if let Some(value) = obj.get("outputs") {
+        let target = match value.get("outputs") {
+            Some(inner @ Value::Object(_)) => inner.clone(),
+            _ => value.clone(),
+        };
+        let config = match S3OutputConfig::from_json(&target) {
+            Ok(config) => config,
+            Err(err) => return (400, json!({ "error": format!("outputs: {err}") })),
+        };
+        if let Err(err) = config.validate() {
+            return (400, json!({ "error": format!("outputs: {err}") }));
+        }
+        next.outputs = config;
+        applied.push("outputs");
+    }
+
+    if let Some(value) = obj.get("settings") {
+        match store::merge_settings(&next.settings, value) {
+            Ok(merged) => next.settings = merged,
+            Err(message) => return (400, json!({ "error": message })),
+        }
+        applied.push("settings");
+    }
+
+    if let Some(value) = obj.get("sources") {
+        let items = match value.as_array() {
+            Some(items) => items,
+            None => return (400, json!({ "error": "field 'sources' must be an array" })),
+        };
+        if let Err(err) = next.sources.replace_from_values(items) {
+            return (400, json!({ "error": err.to_string() }));
+        }
+        applied.push("sources");
+    }
+
+    if let Some(value) = obj.get("programs") {
+        let items = match value.as_array() {
+            Some(items) => items,
+            None => return (400, json!({ "error": "field 'programs' must be an array" })),
+        };
+        if let Err(err) = next.programs.replace_from_values(items) {
+            return (400, json!({ "error": err.to_string() }));
+        }
+        applied.push("programs");
+    }
+
+    if let Some(value) = obj.get("schedules") {
+        let items = match value.as_array() {
+            Some(items) => items,
+            None => {
+                return (
+                    400,
+                    json!({ "error": "field 'schedules' must be an array" }),
+                )
+            }
+        };
+        let mut schedules: Vec<ScheduledChannel> = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let entry = match item.as_object() {
+                Some(entry) => entry,
+                None => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}] must be a JSON object") }),
+                    )
+                }
+            };
+            let channel_id = match entry.get("channel_id").map(store::parse_channel_id) {
+                Some(Ok(id)) => id,
+                Some(Err(message)) => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}]: {message}") }),
+                    )
+                }
+                None => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}].channel_id is required") }),
+                    )
+                }
+            };
+            if next.channels.get(channel_id).is_none() {
+                return (
+                    400,
+                    json!({
+                        "error": format!("schedules[{index}]: channel {channel_id} not found")
+                    }),
+                );
+            }
+            let start_ms = match entry.get("start_ms").map(store::parse_start_ms) {
+                Some(Ok(value)) => value,
+                Some(Err(message)) => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}]: {message}") }),
+                    )
+                }
+                None => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}].start_ms is required") }),
+                    )
+                }
+            };
+            let note = match store::parse_note(entry) {
+                Ok(note) => note,
+                Err(message) => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}]: {message}") }),
+                    )
+                }
+            };
+            schedules.push(ScheduledChannel {
+                id: (index as u32).saturating_add(1),
+                channel_id,
+                start_ms,
+                note,
+            });
+        }
+        next.next_schedule_id = (schedules.len() as u32).saturating_add(1);
+        next.schedules = schedules;
+        applied.push("schedules");
+    }
+
+    if applied.is_empty() {
+        return (
+            400,
+            json!({
+                "error": "expected at least one of outputs, settings, sources, programs, schedules"
+            }),
+        );
+    }
+
+    *state = next;
+    (
+        200,
+        json!({
+            "ok": true,
+            "applied": applied,
+            "counts": {
+                "sources": state.sources.len(),
+                "programs": state.programs.len(),
+                "schedules": state.schedules.len(),
+            }
+        }),
+    )
 }
 
 fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Value) {
@@ -1141,5 +1889,675 @@ mod tests {
         assert_eq!(value["error"], "method not allowed");
 
         server.join().expect("server thread joins");
+    }
+
+    fn default_outputs_value() -> Value {
+        S3OutputConfig::default().to_json()
+    }
+
+    #[test]
+    fn sources_and_programs_routes_cover_crud_and_validation() {
+        let mut state = AppState::new();
+
+        let (status, value) = route(&mut state, "GET", "/api/sources", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["sources"].as_array().unwrap().len(), 0);
+
+        for bad in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"name":"Cam"}"#,
+            r#"{"name":"","kind":"SDI"}"#,
+            r#"{"name":"Cam","kind":"HDMI"}"#,
+            r#"{"name":"Cam","kind":"SDI","url":7}"#,
+            r#"{"name":7,"kind":"SDI"}"#,
+        ] {
+            let (status, value) = route(&mut state, "POST", "/api/sources", bad);
+            assert_eq!(status, 400, "bad source body {bad:?}");
+            assert!(value["error"].is_string());
+        }
+        assert!(state.sources.is_empty());
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/sources",
+            r#"{"name":" Studio Cam ","kind":"sdi","url":" sdi://1 ","config":{"channel":1}}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], 1);
+        assert_eq!(value["source"]["name"], "Studio Cam");
+        assert_eq!(value["source"]["kind"], "SDI");
+        assert_eq!(value["source"]["url"], "sdi://1");
+        assert_eq!(value["source"]["config"]["channel"], 1);
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/sources",
+            r#"{"name":"Feed","kind":"SRT"}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["id"], 2);
+        assert_eq!(value["source"]["url"], "");
+        assert_eq!(value["source"]["config"], json!({}));
+
+        let (status, value) = route(&mut state, "GET", "/api/sources", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(value["sources"][1]["kind"], "SRT");
+
+        let (status, value) = route(
+            &mut state,
+            "PUT",
+            "/api/sources/1",
+            r#"{"kind":"ndi","url":"ndi://studio","config":{"audio":true}}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["source"]["name"], "Studio Cam");
+        assert_eq!(value["source"]["kind"], "NDI");
+        assert_eq!(value["source"]["url"], "ndi://studio");
+        assert_eq!(value["source"]["config"]["audio"], true);
+
+        let (status, _) = route(&mut state, "PUT", "/api/sources/1", r#"{"kind":"VHS"}"#);
+        assert_eq!(status, 400);
+        assert_eq!(state.sources.get(1).unwrap().kind, "NDI");
+        let (status, _) = route(&mut state, "PUT", "/api/sources/999", r#"{"name":"X"}"#);
+        assert_eq!(status, 404);
+
+        let (status, value) = route(&mut state, "DELETE", "/api/sources/2", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["removed"]["name"], "Feed");
+        let (status, _) = route(&mut state, "DELETE", "/api/sources/2", "");
+        assert_eq!(status, 404);
+        let (status, _) = route(&mut state, "DELETE", "/api/sources/abc", "");
+        assert_eq!(status, 400);
+        let (status, _) = route(&mut state, "GET", "/api/sources", "");
+        assert_eq!(status, 200);
+        assert_eq!(state.sources.len(), 1);
+
+        // Programs
+        let (status, value) = route(&mut state, "GET", "/api/programs", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["programs"].as_array().unwrap().len(), 0);
+
+        for bad in [
+            "{}",
+            r#"{"name":" "}"#,
+            r#"{"name":"P","description":5}"#,
+            r#"{"name":"P","renditions":"1080p"}"#,
+        ] {
+            let (status, value) = route(&mut state, "POST", "/api/programs", bad);
+            assert_eq!(status, 400, "bad program body {bad:?}");
+            assert!(value["error"].is_string());
+        }
+        assert!(state.programs.is_empty());
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/programs",
+            r#"{"name":" News ","description":"Evening","renditions":["1080p","720p"]}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["id"], 1);
+        assert_eq!(value["program"]["name"], "News");
+        assert_eq!(value["program"]["description"], "Evening");
+        assert_eq!(value["program"]["renditions"], json!(["1080p", "720p"]));
+
+        let (status, value) = route(&mut state, "POST", "/api/programs", r#"{"name":"Sparse"}"#);
+        assert_eq!(status, 201);
+        assert_eq!(value["program"]["description"], "");
+        assert_eq!(value["program"]["renditions"], json!([]));
+
+        let (status, value) = route(
+            &mut state,
+            "PUT",
+            "/api/programs/1",
+            r#"{"description":"Late bulletin","renditions":["1080p"]}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["program"]["name"], "News");
+        assert_eq!(value["program"]["description"], "Late bulletin");
+        assert_eq!(value["program"]["renditions"], json!(["1080p"]));
+        let (status, _) = route(&mut state, "PUT", "/api/programs/1", r#"{"name":""}"#);
+        assert_eq!(status, 400);
+        assert_eq!(state.programs.get(1).unwrap().name, "News");
+        let (status, _) = route(&mut state, "PUT", "/api/programs/99", r#"{"name":"X"}"#);
+        assert_eq!(status, 404);
+
+        let (status, value) = route(&mut state, "DELETE", "/api/programs/2", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["removed"]["name"], "Sparse");
+        let (status, _) = route(&mut state, "DELETE", "/api/programs/2", "");
+        assert_eq!(status, 404);
+        let (status, _) = route(&mut state, "POST", "/api/sources", "");
+        assert_eq!(status, 400);
+        assert_eq!(route(&mut state, "DELETE", "/api/sources", "").0, 405);
+        assert_eq!(route(&mut state, "GET", "/api/sources/1", "").0, 405);
+    }
+
+    #[test]
+    fn assets_route_uploads_lists_and_deletes_files() {
+        let mut state = AppState::new();
+        let name = format!("ocstream-test-{}.txt", std::process::id());
+        let path = store::assets_dir().join(&name);
+        let _ = std::fs::remove_file(&path);
+
+        let (status, value) = route(&mut state, "GET", "/api/assets", "");
+        assert_eq!(status, 200);
+        assert!(value["assets"].is_array());
+
+        for bad in [
+            "",
+            "{}",
+            r#"{"name":"a.txt"}"#,
+            r#"{"name":"../escape.txt","content_base64":"aGk="}"#,
+            r#"{"name":"bad name.txt","content_base64":"aGk="}"#,
+            r#"{"name":"x.txt","content_base64":"****"}"#,
+            r#"{"name":"x.txt","content_base64":"A"}"#,
+        ] {
+            let (status, value) = route(&mut state, "POST", "/api/assets", bad);
+            assert_eq!(status, 400, "bad asset body {bad:?}");
+            assert!(value["error"].is_string());
+        }
+        assert!(!path.exists());
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/assets",
+            &format!(r#"{{"name":"{name}","content_base64":"aGVsbG8gd29ybGQ="}}"#),
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["asset"]["name"], name);
+        assert_eq!(value["asset"]["size"], 11);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+
+        let (status, value) = route(&mut state, "GET", "/api/assets", "");
+        assert_eq!(status, 200);
+        let listed = value["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name.as_str())
+            .expect("uploaded asset is listed");
+        assert_eq!(listed["size"], 11);
+
+        // Decoded payload over the 5 MiB limit is rejected with 413.
+        let oversized_len = store::ASSET_MAX_BYTES + 1;
+        let b64 = "A".repeat(oversized_len / 3 * 4);
+        let oversized = format!(r#"{{"name":"too-big.bin","content_base64":"{b64}"}}"#);
+        assert!(oversized.len() < MAX_BODY_BYTES);
+        let (status, value) = route(&mut state, "POST", "/api/assets", &oversized);
+        assert_eq!(status, 413);
+        assert!(value["error"].as_str().unwrap().contains("maximum"));
+
+        let (status, _) = route(&mut state, "DELETE", &format!("/api/assets/{name}"), "");
+        assert_eq!(status, 200);
+        assert!(!path.exists());
+        let (status, _) = route(&mut state, "DELETE", &format!("/api/assets/{name}"), "");
+        assert_eq!(status, 404);
+        let (status, _) = route(&mut state, "DELETE", "/api/assets/bad%20name", "");
+        assert_eq!(status, 400);
+        assert_eq!(route(&mut state, "PUT", "/api/assets", "").0, 405);
+    }
+
+    #[test]
+    fn channel_metadata_create_update_and_validation() {
+        let mut state = AppState::new();
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio A","source":"sdi://1","description":"Main studio","program":"News","video_stream":"v1","audio_stream":"a1","captioning":true,"package":"default","outputs":"primary"}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["channel"]["description"], "Main studio");
+        assert_eq!(value["channel"]["program"], "News");
+        assert_eq!(value["channel"]["video_stream"], "v1");
+        assert_eq!(value["channel"]["audio_stream"], "a1");
+        assert_eq!(value["channel"]["captioning"], true);
+        assert_eq!(value["channel"]["package"], "default");
+        assert_eq!(value["channel"]["outputs"], "primary");
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio B","source":"sdi://2"}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["channel"]["description"], "");
+        assert_eq!(value["channel"]["program"], "");
+        assert_eq!(value["channel"]["video_stream"], "");
+        assert_eq!(value["channel"]["audio_stream"], "");
+        assert_eq!(value["channel"]["captioning"], false);
+
+        for bad in [
+            r#"{"name":"X","source":"sdi://3","description":5}"#,
+            r#"{"name":"X","source":"sdi://3","program":true}"#,
+            r#"{"name":"X","source":"sdi://3","video_stream":[]}"#,
+            r#"{"name":"X","source":"sdi://3","audio_stream":{}}"#,
+            r#"{"name":"X","source":"sdi://3","captioning":"yes"}"#,
+        ] {
+            let (status, value) = route(&mut state, "POST", "/api/channels", bad);
+            assert_eq!(status, 400, "bad channel body {bad:?}");
+            assert!(value["error"].is_string());
+        }
+        assert_eq!(state.channels.list().len(), 2);
+
+        let (status, value) = route(
+            &mut state,
+            "PUT",
+            "/api/channels/1",
+            r#"{"description":"Updated","program":"Evening","video_stream":"v2","audio_stream":"a2","captioning":false}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["channel"]["name"], "Studio A");
+        assert_eq!(value["channel"]["source"], "sdi://1");
+        assert_eq!(value["channel"]["description"], "Updated");
+        assert_eq!(value["channel"]["program"], "Evening");
+        assert_eq!(value["channel"]["video_stream"], "v2");
+        assert_eq!(value["channel"]["audio_stream"], "a2");
+        assert_eq!(value["channel"]["captioning"], false);
+
+        let (status, _) = route(&mut state, "PUT", "/api/channels/1", r#"{"name":"  "}"#);
+        assert_eq!(status, 400);
+        assert_eq!(state.channels.get(1).unwrap().name, "Studio A");
+        let (status, _) = route(&mut state, "PUT", "/api/channels/1", r#"{"captioning":1}"#);
+        assert_eq!(status, 400);
+        let (status, _) = route(&mut state, "PUT", "/api/channels/99", r#"{"name":"X"}"#);
+        assert_eq!(status, 404);
+        let (status, _) = route(&mut state, "PUT", "/api/channels/abc", r#"{"name":"X"}"#);
+        assert_eq!(status, 400);
+        assert_eq!(
+            route(&mut state, "DELETE", "/api/channels/1/start", "").0,
+            405
+        );
+    }
+
+    #[test]
+    fn schedules_routes_validate_channel_and_crud() {
+        let mut state = AppState::new();
+        let (status, _) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio A","source":"sdi://1"}"#,
+        );
+        assert_eq!(status, 201);
+
+        let (status, value) = route(&mut state, "GET", "/api/schedules", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["schedules"].as_array().unwrap().len(), 0);
+
+        for bad in [
+            "{}",
+            r#"{"channel_id":1}"#,
+            r#"{"start_ms":1700000000000}"#,
+            r#"{"channel_id":0,"start_ms":1}"#,
+            r#"{"channel_id":"x","start_ms":1}"#,
+            r#"{"channel_id":1,"start_ms":-5}"#,
+            r#"{"channel_id":1,"start_ms":"soon"}"#,
+            r#"{"channel_id":1,"start_ms":1,"note":5}"#,
+        ] {
+            let (status, value) = route(&mut state, "POST", "/api/schedules", bad);
+            assert_eq!(status, 400, "bad schedule body {bad:?}");
+            assert!(value["error"].is_string());
+        }
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/schedules",
+            r#"{"channel_id":99,"start_ms":1700000000000}"#,
+        );
+        assert_eq!(status, 404);
+        assert!(value["error"].as_str().unwrap().contains("channel 99"));
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/schedules",
+            r#"{"channel_id":1,"start_ms":1700000000000,"note":" Morning show "}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["id"], 1);
+        assert_eq!(value["schedule"]["id"], 1);
+        assert_eq!(value["schedule"]["channel_id"], 1);
+        assert_eq!(value["schedule"]["start_ms"], 1_700_000_000_000i64);
+        assert_eq!(value["schedule"]["note"], "Morning show");
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/schedules",
+            r#"{"channel_id":1,"start_ms":1700003600000}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["id"], 2);
+        assert!(value["schedule"]["note"].is_null());
+
+        let (status, value) = route(&mut state, "GET", "/api/schedules", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["schedules"].as_array().unwrap().len(), 2);
+        assert_eq!(value["schedules"][0]["note"], "Morning show");
+
+        let (status, value) = route(&mut state, "DELETE", "/api/schedules/1", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["removed"]["id"], 1);
+        let (status, _) = route(&mut state, "DELETE", "/api/schedules/1", "");
+        assert_eq!(status, 404);
+        let (status, _) = route(&mut state, "DELETE", "/api/schedules/abc", "");
+        assert_eq!(status, 400);
+        assert_eq!(state.schedules.len(), 1);
+        assert_eq!(route(&mut state, "PUT", "/api/schedules/1", "").0, 405);
+    }
+
+    #[test]
+    fn settings_and_outputs_updates_validate_and_persist() {
+        let mut state = AppState::new();
+
+        let (status, value) = route(&mut state, "GET", "/api/settings", "");
+        assert_eq!(status, 200);
+        let settings = &value["settings"];
+        for section in store::SETTINGS_SECTIONS {
+            assert!(settings[section].is_object(), "missing section {section}");
+        }
+        assert_eq!(settings["network"]["ws_port"], 8083);
+        assert_eq!(settings["network"]["rest_port"], 18000);
+        assert_eq!(settings["network"]["interface"], "loopback");
+        assert_eq!(settings["thumbnails"]["width"], 320);
+        assert_eq!(settings["notifications"]["email_enabled"], false);
+        assert_eq!(settings["advanced"]["log_level"], "info");
+
+        // Partial merge at field depth; untouched fields and sections survive.
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/settings",
+            r#"{"network":{"ws_port":9001},"thumbnails":{"width":640}}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["settings"]["network"]["ws_port"], 9001);
+        assert_eq!(value["settings"]["network"]["rest_port"], 18000);
+        assert_eq!(value["settings"]["thumbnails"]["width"], 640);
+        assert_eq!(value["settings"]["thumbnails"]["height"], 180);
+        assert_eq!(state.settings["network"]["ws_port"], 9001);
+
+        // Wrapped patch shape works too.
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/settings",
+            r#"{"settings":{"notifications":{"email_enabled":true,"email":"ops@example.test"}}}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["settings"]["notifications"]["email_enabled"], true);
+        assert_eq!(
+            value["settings"]["notifications"]["email"],
+            "ops@example.test"
+        );
+        assert_eq!(value["settings"]["network"]["ws_port"], 9001);
+
+        for bad in [
+            "",
+            "[]",
+            r#"{"bogus":{}}"#,
+            r#"{"network":{"ws_port":0}}"#,
+            r#"{"network":{"ws_port":70000}}"#,
+            r#"{"network":{"interface":"public"}}"#,
+            r#"{"network":{"unknown":1}}"#,
+            r#"{"notifications":{"email":"not-an-email"}}"#,
+            r#"{"notifications":{"email_enabled":true,"email":""}}"#,
+            r#"{"thumbnails":{"width":2}}"#,
+            r#"{"thumbnails":{"interval":0}}"#,
+            r#"{"social_accounts":{"accounts":[{"provider":"x"}]}}"#,
+            r#"{"audio_descriptions":{"descriptions":[{"name":"","descriptor":"d"}]}}"#,
+            r#"{"advanced":{"log_level":"trace"}}"#,
+        ] {
+            let (status, value) = route(&mut state, "POST", "/api/settings", bad);
+            assert_eq!(status, 400, "bad settings body {bad:?}");
+            assert!(value["error"].is_string());
+        }
+        assert_eq!(state.settings["network"]["ws_port"], 9001);
+        assert_eq!(state.settings["notifications"]["email_enabled"], true);
+
+        // Complete valid settings document with list entries.
+        let (status, _) = route(
+            &mut state,
+            "POST",
+            "/api/settings",
+            r#"{"external_resources":{"resources":[{"name":"Lower thirds","location":"asset://lower-thirds"}]},"social_accounts":{"accounts":[{"provider":"studio","account":"ocstream"}]},"audio_descriptions":{"descriptions":[{"name":"English AD","descriptor":"main"}]},"advanced":{"log_level":"debug","debug":true}}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            state.settings["external_resources"]["resources"][0]["name"],
+            "Lower thirds"
+        );
+        assert_eq!(
+            state.settings["social_accounts"]["accounts"][0]["provider"],
+            "studio"
+        );
+        assert_eq!(
+            state.settings["audio_descriptions"]["descriptions"][0]["descriptor"],
+            "main"
+        );
+        assert_eq!(state.settings["advanced"]["log_level"], "debug");
+        assert_eq!(route(&mut state, "DELETE", "/api/settings", "").0, 405);
+
+        // Outputs config: PUT and POST both replace state after validation.
+        let mut updated = default_outputs_value();
+        updated["endpoint"] = json!("https://s3.example.test:9443");
+        updated["bucket"] = json!("broadcast-output");
+        updated["access_key"] = json!("access");
+        updated["secret_key"] = json!("secret");
+        updated["mode"] = json!("deploy");
+        let (status, value) = route(
+            &mut state,
+            "PUT",
+            "/api/outputs/config",
+            &serde_json::to_string(&updated).unwrap(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["outputs"]["bucket"], "broadcast-output");
+        assert_eq!(value["outputs"]["mode"], "deploy");
+        assert_eq!(state.outputs.bucket, "broadcast-output");
+        let (_, value) = route(&mut state, "GET", "/api/outputs/config", "");
+        assert_eq!(value["outputs"]["endpoint"], "https://s3.example.test:9443");
+
+        // Wrapped body and POST alias are accepted.
+        let mut wrapped = default_outputs_value();
+        wrapped["bucket"] = json!("wrapped-bucket");
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/outputs/config",
+            &format!(
+                r#"{{"outputs":{}}}"#,
+                serde_json::to_string(&wrapped).unwrap()
+            ),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["outputs"]["bucket"], "wrapped-bucket");
+
+        // Invalid updates are rejected and leave the stored configuration intact.
+        let mut bad = default_outputs_value();
+        bad["endpoint"] = json!("ftp://example.test");
+        let (status, value) = route(
+            &mut state,
+            "PUT",
+            "/api/outputs/config",
+            &serde_json::to_string(&bad).unwrap(),
+        );
+        assert_eq!(status, 400);
+        assert!(value["error"].as_str().unwrap().contains("endpoint"));
+        assert_eq!(state.outputs.bucket, "wrapped-bucket");
+        let (status, _) = route(&mut state, "PUT", "/api/outputs/config", "{}");
+        assert_eq!(status, 400);
+        assert_eq!(
+            route(&mut state, "DELETE", "/api/outputs/config", "").0,
+            405
+        );
+    }
+
+    #[test]
+    fn config_import_applies_atomically_and_validates() {
+        let mut state = AppState::new();
+        route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio A","source":"sdi://1"}"#,
+        );
+        assert_eq!(state.channels.list().len(), 1);
+
+        let mut outputs = default_outputs_value();
+        outputs["bucket"] = json!("imported-bucket");
+        outputs["mode"] = json!("deploy");
+        let import = json!({
+            "format": "opencapture-stream/configuration@1",
+            "channels": [],
+            "outputs": outputs,
+            "settings": {
+                "network": {"rest_port": 18001},
+                "thumbnails": {"height": 240}
+            },
+            "sources": [
+                {"name": "Camera 1", "kind": "SDI", "url": "sdi://1", "config": {"input": 1}},
+                {"id": 42, "name": "Stream 1", "kind": "rtmp"}
+            ],
+            "programs": [
+                {"name": "News", "description": "Evening", "renditions": ["1080p", {"name": "low"}]}
+            ],
+            "schedules": [
+                {"channel_id": 1, "start_ms": 1_700_000_000_000i64, "note": "Opening"},
+                {"channel_id": "1", "start_ms": 1_700_000_600_000i64}
+            ]
+        });
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/config/import",
+            &serde_json::to_string(&import).unwrap(),
+        );
+        assert_eq!(status, 200, "import response: {value}");
+        assert_eq!(value["ok"], true);
+        let applied = value["applied"].as_array().unwrap();
+        for section in ["outputs", "settings", "sources", "programs", "schedules"] {
+            assert!(
+                applied.iter().any(|item| item == section),
+                "missing {section}"
+            );
+        }
+        assert_eq!(value["counts"]["sources"], 2);
+        assert_eq!(value["counts"]["programs"], 1);
+        assert_eq!(value["counts"]["schedules"], 2);
+
+        assert_eq!(state.outputs.bucket, "imported-bucket");
+        assert_eq!(state.outputs.mode, as_deploy_mode());
+        assert_eq!(state.settings["network"]["rest_port"], 18001);
+        assert_eq!(state.settings["network"]["ws_port"], 8083);
+        assert_eq!(state.settings["thumbnails"]["height"], 240);
+        assert_eq!(state.settings["thumbnails"]["width"], 320);
+
+        let (_, value) = route(&mut state, "GET", "/api/sources", "");
+        let sources = value["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0]["id"], 1);
+        assert_eq!(sources[0]["name"], "Camera 1");
+        assert_eq!(sources[0]["config"]["input"], 1);
+        assert_eq!(sources[1]["id"], 2);
+        assert_eq!(sources[1]["kind"], "RTMP");
+        assert_eq!(sources[1]["url"], "");
+
+        let (_, value) = route(&mut state, "GET", "/api/programs", "");
+        assert_eq!(value["programs"].as_array().unwrap().len(), 1);
+        assert_eq!(value["programs"][0]["name"], "News");
+        assert_eq!(value["programs"][0]["renditions"][1]["name"], "low");
+
+        let (_, value) = route(&mut state, "GET", "/api/schedules", "");
+        let schedules = value["schedules"].as_array().unwrap();
+        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules[0]["id"], 1);
+        assert_eq!(schedules[0]["channel_id"], 1);
+        assert_eq!(schedules[0]["note"], "Opening");
+        assert_eq!(schedules[1]["id"], 2);
+        assert!(schedules[1]["note"].is_null());
+
+        // A new schedule after import gets the next monotonic id.
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/schedules",
+            r#"{"channel_id":1,"start_ms":1700001200000}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["id"], 3);
+
+        // Invalid outputs reject the whole import and leave all sections untouched.
+        let mut bad_outputs = default_outputs_value();
+        bad_outputs["endpoint"] = json!("ftp://bad");
+        let bad_import = json!({
+            "outputs": bad_outputs,
+            "settings": {"network": {"ws_port": 9999}},
+            "sources": [{"name": "Should Not Apply", "kind": "SDI"}],
+            "programs": [],
+            "schedules": []
+        });
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/config/import",
+            &serde_json::to_string(&bad_import).unwrap(),
+        );
+        assert_eq!(status, 400);
+        assert!(value["error"].as_str().unwrap().contains("outputs"));
+        assert_eq!(state.sources.len(), 2);
+        assert_eq!(state.programs.len(), 1);
+        assert_eq!(state.schedules.len(), 3);
+        assert_eq!(state.settings["network"]["ws_port"], 8083);
+        assert_eq!(state.outputs.bucket, "imported-bucket");
+
+        // Invalid sources or schedules also leave state unchanged.
+        let bad_sources = json!({
+            "sources": [{"name": "Good", "kind": "SDI"}, {"name": "Bad", "kind": "VHS"}],
+            "settings": {"network": {"ws_port": 9999}}
+        });
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/config/import",
+            &serde_json::to_string(&bad_sources).unwrap(),
+        );
+        assert_eq!(status, 400);
+        assert!(value["error"].as_str().unwrap().contains("sources[1]"));
+        assert_eq!(state.sources.len(), 2);
+        assert_eq!(state.settings["network"]["ws_port"], 8083);
+
+        let bad_schedule = json!({"schedules": [{"channel_id": 99, "start_ms": 5}]});
+        let (status, _) = route(
+            &mut state,
+            "POST",
+            "/api/config/import",
+            &serde_json::to_string(&bad_schedule).unwrap(),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(state.schedules.len(), 3);
+
+        for bad in ["", "[]", "{}", r#"{"sources": {}}"#, r#"{"settings": []}"#] {
+            let (status, _) = route(&mut state, "POST", "/api/config/import", bad);
+            assert_eq!(status, 400, "bad import body {bad:?}");
+        }
+        assert_eq!(route(&mut state, "GET", "/api/config/import", "").0, 405);
+    }
+
+    fn as_deploy_mode() -> crate::outputs::OutputMode {
+        crate::outputs::OutputMode::Deploy
     }
 }

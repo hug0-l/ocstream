@@ -225,6 +225,33 @@ impl Workers {
     }
 }
 
+/// Optional descriptive metadata attached to a channel. All fields are
+/// accepted by `POST /api/channels` and updated through `PUT /api/channels/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelDetails {
+    pub description: String,
+    pub program: String,
+    pub video_stream: String,
+    pub audio_stream: String,
+    pub captioning: bool,
+    pub package: String,
+    pub outputs: String,
+}
+
+/// Partial update for an existing channel; `None` leaves the field unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelUpdate {
+    pub name: Option<String>,
+    pub source: Option<String>,
+    pub description: Option<String>,
+    pub program: Option<String>,
+    pub video_stream: Option<String>,
+    pub audio_stream: Option<String>,
+    pub captioning: Option<bool>,
+    pub package: Option<String>,
+    pub outputs: Option<String>,
+}
+
 /// One configured channel and its current lifecycle/worker state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -233,17 +260,42 @@ pub struct Channel {
     pub source: String,
     pub state: ChannelState,
     pub workers: Workers,
+    pub description: String,
+    pub program: String,
+    pub video_stream: String,
+    pub audio_stream: String,
+    pub captioning: bool,
+    pub package: String,
+    pub outputs: String,
 }
 
 impl Channel {
-    /// Construct a fresh channel in `Waiting` with all workers stopped.
+    /// Construct a fresh channel in `Waiting` with all workers stopped and
+    /// empty optional metadata.
     pub fn new(id: u32, name: impl Into<String>, source: impl Into<String>) -> Self {
+        Self::with_details(id, name, source, ChannelDetails::default())
+    }
+
+    /// Construct a fresh channel with optional descriptive metadata.
+    pub fn with_details(
+        id: u32,
+        name: impl Into<String>,
+        source: impl Into<String>,
+        details: ChannelDetails,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
             source: source.into(),
             state: ChannelState::Waiting,
             workers: Workers::none(),
+            description: details.description,
+            program: details.program,
+            video_stream: details.video_stream,
+            audio_stream: details.audio_stream,
+            captioning: details.captioning,
+            package: details.package,
+            outputs: details.outputs,
         }
     }
 
@@ -304,6 +356,13 @@ impl Channel {
             "source": self.source,
             "state": self.state.as_str(),
             "workers": self.workers.to_json(),
+            "description": self.description,
+            "program": self.program,
+            "video_stream": self.video_stream,
+            "audio_stream": self.audio_stream,
+            "captioning": self.captioning,
+            "package": self.package,
+            "outputs": self.outputs,
         })
     }
 }
@@ -340,6 +399,16 @@ impl ChannelManager {
     /// Create a channel in `Waiting` with no workers. IDs start at 1 and names
     /// and sources are trimmed and required to be non-empty.
     pub fn create(&mut self, name: &str, source: &str) -> Result<u32, ChannelError> {
+        self.create_with_details(name, source, ChannelDetails::default())
+    }
+
+    /// Create a channel with optional descriptive metadata.
+    pub fn create_with_details(
+        &mut self,
+        name: &str,
+        source: &str,
+        details: ChannelDetails,
+    ) -> Result<u32, ChannelError> {
         let name = name.trim();
         let source = source.trim();
         if name.is_empty() {
@@ -357,8 +426,68 @@ impl ChannelManager {
             .checked_add(1)
             .ok_or_else(|| ChannelError::InvalidInput("channel id space is exhausted".into()))?;
         self.next_id = id;
-        self.channels.push(Channel::new(id, name, source));
+        self.channels
+            .push(Channel::with_details(id, name, source, details));
         Ok(id)
+    }
+
+    /// Apply a partial update to a channel's configuration. Missing ids yield
+    /// `NotFound`; blank names/sources yield `InvalidInput` and change nothing.
+    pub fn update(&mut self, id: u32, update: ChannelUpdate) -> Result<(), ChannelError> {
+        // Validate before mutating so a rejected update leaves the channel untouched.
+        let name = match update.name {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(ChannelError::InvalidInput(
+                        "channel name must not be empty".into(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let source = match update.source {
+            Some(source) => {
+                let trimmed = source.trim();
+                if trimmed.is_empty() {
+                    return Err(ChannelError::InvalidInput(
+                        "channel source must not be empty".into(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let channel = self.get_mut(id)?;
+        if let Some(name) = name {
+            channel.name = name;
+        }
+        if let Some(source) = source {
+            channel.source = source;
+        }
+        if let Some(description) = update.description {
+            channel.description = description.trim().to_string();
+        }
+        if let Some(program) = update.program {
+            channel.program = program.trim().to_string();
+        }
+        if let Some(video_stream) = update.video_stream {
+            channel.video_stream = video_stream.trim().to_string();
+        }
+        if let Some(audio_stream) = update.audio_stream {
+            channel.audio_stream = audio_stream.trim().to_string();
+        }
+        if let Some(captioning) = update.captioning {
+            channel.captioning = captioning;
+        }
+        if let Some(package) = update.package {
+            channel.package = package.trim().to_string();
+        }
+        if let Some(outputs) = update.outputs {
+            channel.outputs = outputs.trim().to_string();
+        }
+        Ok(())
     }
 
     /// Remove a channel by id and return it.
