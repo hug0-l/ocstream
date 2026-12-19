@@ -140,6 +140,33 @@ fn etcd_client() -> Option<crate::etcd_v3::EtcdV3Client> {
         .map(crate::etcd_v3::EtcdV3Client::new)
 }
 
+static ETCD_STATE_LEASE: std::sync::OnceLock<std::sync::Mutex<Option<(i64, crate::etcd_v3::LeaseKeeper)>>> =
+    std::sync::OnceLock::new();
+
+/// Save the state document to etcd under a kept-alive lease. Reuses the running
+/// [`LeaseKeeper`] and re-grants a 5 s lease if it expired or a put failed.
+fn etcd_save_state(client: &crate::etcd_v3::EtcdV3Client, bytes: &[u8]) -> Result<(), String> {
+    let cell = ETCD_STATE_LEASE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((lease, keeper)) = guard.as_ref() {
+        if keeper.last_error().is_none() && client.put(ETCD_STATE_KEY, bytes, Some(*lease)).is_ok() {
+            return Ok(());
+        }
+    }
+    let lease = match client.lease_grant(crate::etcd_v3::DEFAULT_LEASE_TTL_SECS) {
+        Ok(id) => id,
+        Err(_) => return client.put(ETCD_STATE_KEY, bytes, None),
+    };
+    let keeper = crate::etcd_v3::LeaseKeeper::spawn(&client.endpoint, lease, Duration::from_secs(1));
+    match client.put(ETCD_STATE_KEY, bytes, Some(lease)) {
+        Ok(()) => {
+            *guard = Some((lease, keeper));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl AppState {
     /// New empty in-memory state using the built-in output and SNMP defaults.
     pub fn new() -> Self {
@@ -340,7 +367,7 @@ impl AppState {
             .map_err(|err| format!("cannot serialize state: {err}"))?;
         text.push('\n');
         if let Some(client) = etcd_client() {
-            match client.put(ETCD_STATE_KEY, text.as_bytes(), None) {
+            match etcd_save_state(&client, text.as_bytes()) {
                 Ok(()) => return Ok(()),
                 Err(err) => eprintln!("ocstream: etcd save failed ({err}); falling back to file"),
             }
