@@ -17,6 +17,7 @@ pub mod outputs;
 pub mod protocol;
 pub mod s3push;
 pub mod snmp;
+pub mod ws;
 pub mod ui;
 
 pub use channel::{Channel, ChannelError, ChannelManager, ChannelState, WorkerKind, Workers};

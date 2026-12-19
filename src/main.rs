@@ -5,13 +5,14 @@
 use std::fs;
 use std::net::TcpListener;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use ocstream::http::{self, AppState};
-use ocstream::{identity, OidMap, S3OutputConfig, SnmpAgentConfig};
+use ocstream::{identity, ws, OidMap, S3OutputConfig, SnmpAgentConfig};
 use serde_json::{json, Value};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocstream version | serve <port> | gen-config <path>");
+    eprintln!("usage: ocstream version | serve <port> | serve-ws <port> | gen-config <path>");
     ExitCode::from(64)
 }
 
@@ -40,6 +41,30 @@ fn cmd_serve(port_text: &str) -> ExitCode {
     eprintln!("ocstream: HTTP API listening on http://127.0.0.1:{port} (Ctrl+C to stop)");
     let mut state = AppState::new();
     if let Err(err) = http::serve(&mut state, listener) {
+        eprintln!("ocstream: server stopped with error: {err}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_serve_ws(port_text: &str) -> ExitCode {
+    let port: u16 = match port_text.parse::<u16>() {
+        Ok(port) if port > 0 => port,
+        _ => {
+            eprintln!("ocstream: port must be an integer in 1..=65535");
+            return ExitCode::from(64);
+        }
+    };
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("ocstream: cannot bind 127.0.0.1:{port}: {err}");
+            return ExitCode::from(6);
+        }
+    };
+    eprintln!("ocstream: WebSocket command server listening on ws://127.0.0.1:{port} (Ctrl+C to stop)");
+    let state = Arc::new(Mutex::new(AppState::new()));
+    if let Err(err) = ws::serve_shared(state, listener) {
         eprintln!("ocstream: server stopped with error: {err}");
         return ExitCode::from(1);
     }
@@ -83,9 +108,10 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [command] if matches!(command.as_str(), "version" | "--version") => cmd_version(),
         [command, port] if command.as_str() == "serve" => cmd_serve(port),
+        [command, port] if command.as_str() == "serve-ws" => cmd_serve_ws(port),
         [command, path] if command.as_str() == "gen-config" => cmd_gen_config(path),
         [command] if matches!(command.as_str(), "-h" | "--help") => {
-            println!("usage: ocstream version | serve <port> | gen-config <path>");
+            println!("usage: ocstream version | serve <port> | serve-ws <port> | gen-config <path>");
             ExitCode::SUCCESS
         }
         _ => usage(),
