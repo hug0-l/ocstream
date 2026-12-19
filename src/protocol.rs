@@ -297,6 +297,19 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                     .unwrap_or("")
                     .trim()
                     .to_string(),
+                source_url: str_field(&data, &["SourceUrl", "source_url"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                output_dir: str_field(&data, &["OutputDir", "output_dir"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                segment_secs: data
+                    .get("SegmentSecs")
+                    .or_else(|| data.get("segment_secs"))
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok()),
             };
             match state.channels.create_with_details(name, source, details) {
                 Ok(id) => vec![reply(c, &identifier, json!({ "value": id.to_string() }))],

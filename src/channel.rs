@@ -36,6 +36,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::media_pipeline::{
+    MediaPipelineConfig, MediaPipelines, DEFAULT_SEGMENT_SECS, MAX_SEGMENT_SECS, MIN_SEGMENT_SECS,
+};
+
 /// Channel lifecycle state. String form is PascalCase (`Waiting`, `Recording`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelState {
@@ -247,6 +251,14 @@ pub struct ChannelDetails {
     pub captioning: bool,
     pub package: String,
     pub outputs: String,
+    /// Optional media pipeline input (`lavfi:<graph>`, file path or URL). When
+    /// non-empty, starting the channel spawns a real ffmpeg HLS segmenter.
+    pub source_url: String,
+    /// Optional media pipeline output directory; empty selects
+    /// `data/channels/<channel id>`.
+    pub output_dir: String,
+    /// Optional HLS segment duration in seconds (1..=60); `None` uses 2 s.
+    pub segment_secs: Option<u32>,
 }
 
 /// Partial update for an existing channel; `None` leaves the field unchanged.
@@ -261,6 +273,9 @@ pub struct ChannelUpdate {
     pub captioning: Option<bool>,
     pub package: Option<String>,
     pub outputs: Option<String>,
+    pub source_url: Option<String>,
+    pub output_dir: Option<String>,
+    pub segment_secs: Option<u32>,
 }
 
 /// One configured channel and its current lifecycle/worker state.
@@ -278,6 +293,9 @@ pub struct Channel {
     pub captioning: bool,
     pub package: String,
     pub outputs: String,
+    pub source_url: String,
+    pub output_dir: String,
+    pub segment_secs: u32,
 }
 
 impl Channel {
@@ -307,7 +325,29 @@ impl Channel {
             captioning: details.captioning,
             package: details.package,
             outputs: details.outputs,
+            source_url: details.source_url,
+            output_dir: details.output_dir,
+            segment_secs: details.segment_secs.unwrap_or(DEFAULT_SEGMENT_SECS),
         }
+    }
+
+    /// Resolved media pipeline configuration for this channel, when a
+    /// `source_url` is configured. An empty `output_dir` selects the default
+    /// `data/channels/<channel id>` directory.
+    pub fn media_config(&self) -> Option<MediaPipelineConfig> {
+        let input = self.source_url.trim();
+        if input.is_empty() {
+            return None;
+        }
+        let output_dir = if self.output_dir.trim().is_empty() {
+            crate::media_pipeline::default_output_dir(self.id)
+        } else {
+            PathBuf::from(self.output_dir.trim())
+        };
+        Some(
+            MediaPipelineConfig::new(self.id, input, output_dir)
+                .with_segment_secs(self.segment_secs.clamp(MIN_SEGMENT_SECS, MAX_SEGMENT_SECS)),
+        )
     }
 
     /// Start a `Waiting` channel: `Waiting -> Queued -> Recording`.
@@ -374,6 +414,9 @@ impl Channel {
             "captioning": self.captioning,
             "package": self.package,
             "outputs": self.outputs,
+            "source_url": self.source_url,
+            "output_dir": self.output_dir,
+            "segment_secs": self.segment_secs,
         })
     }
 
@@ -429,7 +472,26 @@ impl Channel {
             captioning: optional_bool(obj, "captioning", "channel")?,
             package: optional_string(obj, "package", "channel")?,
             outputs: optional_string(obj, "outputs", "channel")?,
+            source_url: optional_string(obj, "source_url", "channel")?,
+            output_dir: optional_string(obj, "output_dir", "channel")?,
+            segment_secs: optional_segment_secs(obj, "channel")?,
         })
+    }
+}
+
+fn optional_segment_secs(obj: &Map<String, Value>, context: &str) -> Result<u32, String> {
+    match obj.get("segment_secs") {
+        None | Some(Value::Null) => Ok(DEFAULT_SEGMENT_SECS),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| (MIN_SEGMENT_SECS..=MAX_SEGMENT_SECS).contains(value))
+            .ok_or_else(|| {
+                format!(
+                    "{context}.segment_secs must be an integer in {MIN_SEGMENT_SECS}..={MAX_SEGMENT_SECS}"
+                )
+            }),
+        Some(_) => Err(format!("{context}.segment_secs must be an integer")),
     }
 }
 
@@ -587,6 +649,7 @@ pub struct ChannelManager {
     channels: Vec<Channel>,
     next_id: u32,
     procs: Arc<ProcessTable>,
+    pipelines: MediaPipelines,
     worker_exe: Option<PathBuf>,
 }
 
@@ -721,6 +784,13 @@ impl ChannelManager {
             }
             None => None,
         };
+        if let Some(segment_secs) = update.segment_secs {
+            if !(MIN_SEGMENT_SECS..=MAX_SEGMENT_SECS).contains(&segment_secs) {
+                return Err(ChannelError::InvalidInput(format!(
+                    "segment_secs must be {MIN_SEGMENT_SECS}..={MAX_SEGMENT_SECS}"
+                )));
+            }
+        }
         let channel = self.get_mut(id)?;
         if let Some(name) = name {
             channel.name = name;
@@ -749,6 +819,15 @@ impl ChannelManager {
         if let Some(outputs) = update.outputs {
             channel.outputs = outputs.trim().to_string();
         }
+        if let Some(source_url) = update.source_url {
+            channel.source_url = source_url.trim().to_string();
+        }
+        if let Some(output_dir) = update.output_dir {
+            channel.output_dir = output_dir.trim().to_string();
+        }
+        if let Some(segment_secs) = update.segment_secs {
+            channel.segment_secs = segment_secs;
+        }
         Ok(())
     }
 
@@ -761,6 +840,7 @@ impl ChannelManager {
             .position(|c| c.id == id)
             .ok_or(ChannelError::NotFound(id))?;
         self.procs.kill_channel(id);
+        self.pipelines.stop(id);
         Ok(self.channels.remove(pos))
     }
 
@@ -824,26 +904,47 @@ impl ChannelManager {
             self.procs.kill_channel(id);
             return Err(err);
         }
+        // A channel with a configured media input also gets its real ffmpeg
+        // HLS live segmenter child; a spawn failure fails the whole start so
+        // no worker children are leaked.
+        let pipeline_config = self
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .and_then(|channel| channel.media_config());
+        if let Some(config) = pipeline_config {
+            if let Err(message) = self.pipelines.start(&config) {
+                if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == id) {
+                    let _ = channel.fail();
+                }
+                self.pipelines.stop(id);
+                self.procs.kill_channel(id);
+                return Err(ChannelError::WorkerSpawn(format!("media pipeline: {message}")));
+            }
+        }
         Ok(())
     }
 
     /// Stop a `Recording` channel: `Recording -> Pending`. The program and
     /// preview child processes are killed and reaped; the encode child stays
-    /// alive to drain and finalize the pending output.
+    /// alive to drain and finalize the pending output. The per-channel media
+    /// pipeline child is also terminated.
     pub fn stop(&mut self, id: u32) -> Result<(), ChannelError> {
         let channel = self.get_mut(id)?;
         channel.stop()?;
         self.procs.kill(id, WorkerKind::Program);
         self.procs.kill(id, WorkerKind::Preview);
+        self.pipelines.stop(id);
         Ok(())
     }
 
     /// Complete a `Pending` channel: `Pending -> Complete`. The draining
-    /// encode child process is killed and reaped.
+    /// encode child process (and any media pipeline child) is killed and reaped.
     pub fn complete(&mut self, id: u32) -> Result<(), ChannelError> {
         let channel = self.get_mut(id)?;
         channel.complete()?;
         self.procs.kill(id, WorkerKind::Encode);
+        self.pipelines.stop(id);
         Ok(())
     }
 
@@ -852,7 +953,34 @@ impl ChannelManager {
         let channel = self.get_mut(id)?;
         channel.fail()?;
         self.procs.kill_channel(id);
+        self.pipelines.stop(id);
         Ok(())
+    }
+
+    /// Shared media pipeline table for this manager.
+    pub fn pipelines(&self) -> &MediaPipelines {
+        &self.pipelines
+    }
+
+    /// Media pipeline snapshot for one channel (running or configured).
+    pub fn pipeline_json(&self, channel_id: u32) -> Value {
+        let fallback = self
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .and_then(|channel| channel.media_config());
+        self.pipelines.snapshot(channel_id, fallback.as_ref()).to_json()
+    }
+
+    /// Media pipeline snapshots for every configured channel plus any live
+    /// child whose channel configuration no longer names an input.
+    pub fn pipelines_json(&self) -> Value {
+        let configured: Vec<(u32, MediaPipelineConfig)> = self
+            .channels
+            .iter()
+            .filter_map(|channel| channel.media_config().map(|cfg| (channel.id, cfg)))
+            .collect();
+        self.pipelines.list_json(&configured)
     }
 
     /// Kill child processes that no longer correspond to a running worker flag
@@ -868,6 +996,17 @@ impl ChannelManager {
                 .is_some_and(|channel| channel.workers.is_running(kind));
             if !expected {
                 self.procs.kill(channel_id, kind);
+            }
+        }
+        let pipeline_ids: Vec<u32> = self.pipelines.snapshot_ids();
+        for channel_id in pipeline_ids {
+            let expected = self.channels.iter().any(|channel| {
+                channel.id == channel_id
+                    && channel.state == ChannelState::Recording
+                    && channel.media_config().is_some()
+            });
+            if !expected {
+                self.pipelines.stop(channel_id);
             }
         }
     }
@@ -923,6 +1062,7 @@ impl ChannelManager {
             channels,
             next_id: declared.max(max_id),
             procs: Arc::new(ProcessTable::default()),
+            pipelines: MediaPipelines::new(),
             worker_exe: None,
         })
     }

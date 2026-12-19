@@ -643,3 +643,48 @@ WebSocket from the browser.
   loop with a 200 ms idle sleep, and `POST /api/schedules/tick` (optional `{"now_ms":N}`) exposes
   it deterministically, returning `{"ok":true,"now_ms":N,"started":[channel ids]}`.
 - `gen-config` is unchanged; its output is not the state-file format.
+
+## Specimen-gap round: media pipeline, preview wiring, SNMP agent, REST token auth, push queue (2026-12-19)
+
+- **Per-channel media pipeline (`src/media_pipeline.rs`)**: channels accept optional
+  `source_url`, `output_dir` and `segment_secs` (1..=60, default 2). `POST /api/channels/{id}/start`
+  spawns one real `ffmpeg` HLS live segmenter child per configured channel (`lavfi:<graph>`, looped
+  local file, or URL) writing `<output_dir>/index.m3u8` plus `seg%06d.ts` segments (default output
+  root `data/channels/<id>`, override `OCSTREAM_CHANNELS_DIR`; ffmpeg binary override `FFMPEG_BIN`).
+  The child is tracked in `ChannelManager`/`AppState`; `stop`/`complete`/`fail`/remove/drop kill and
+  reap it. Start/stop responses include a `pipeline` snapshot; `GET /api/pipelines` lists all
+  configured and running pipelines with PID, playlist path, existence and segments.
+- **Preview fMP4 wiring (`POST /api/preview/replay`, `src/preview.rs`)**: accepts `path`,
+  `data_base64` or `data_hex` for a fragmented MP4 stream plus optional `duration` (u32, default 0);
+  returns the replayed `ftyp`+`moov` init segment with the `moov` duration patched at offset 32 as
+  `init_base64`/`init_hex`; optional 16-byte hex `identifier`/`context` also returns a framed
+  binary preview message (`frame_base64`). Subscriber state endpoints: `POST /api/preview/subscribers`
+  (`{"id"?}`), `POST /api/preview/subscribers/{id}/poll` (`{"saw_data"?}`; data resets the empty
+  counter, the 301st consecutive empty poll auto-closes), `GET /api/preview/subscribers`,
+  `DELETE /api/preview/subscribers/{id}`.
+- **SNMPv2c UDP agent (`src/snmp_agent.rs`)**: std-only BER encode/decode and GetRequest (0xA0) /
+  GetNextRequest (0xA1) -> Response (0xA2) over UDP with community check. Objects come from the
+  configured `OidMap` (each object exposed as scalar `<oid>.0`, GET accepts base or `.0`, GETNEXT
+  walks numerically and ends with `endOfMibView`); values derive from live state (`product_name`,
+  `product_version`, `service_state`, `channel_count`, `channel_state`). `snmp.bind`
+  (default `127.0.0.1:163`, port 0 = ephemeral for tests) is configurable with `snmp.community`.
+  `GET /api/snmp/agent`, `POST /api/snmp/agent/start` (`{"bind"?,"community"?}`), and
+  `POST /api/snmp/agent/stop` drive the background thread; `serve` auto-starts it when
+  `snmp.enabled` is true and refreshes the view after each request.
+- **User store and REST token auth (`src/users.rs`)**: `POST /api/users`
+  (`{"user_name"|"name","password","role"?,"permissions"?}`) creates a GUID-identified user with
+  `base64(salt24):base64(PBKDF2-HMAC-SHA1(password, salt, 1000, 20))` password storage; roles are
+  `Administrator` (default, grants `ApiAccess`), `Operator`, `Viewer`, or explicit `permissions`.
+  `GET /api/users`, `GET /api/users/{id}`, `GET /api/auth`, `POST /api/auth`
+  (`{"require_api_token":bool}`, default `false`) manage the store and setting; env
+  `OCSTREAM_REQUIRE_API_TOKEN=1` forces it on. When enabled, every `/api` request except public
+  `GET /api/auth` needs header `token: <user GUID>` for a user with `ApiAccess`; otherwise HTTP 401
+  with the exact plain-text body `Unauthorized. To get authorization, see <host>:18000/Help`.
+- **Push queue scheduler (`src/push_daemon.rs`)**: `POST /api/push/queue/process`
+  (`{"dir","prefix"?,"compress_manifest"?,"now_secs"?,"retry_interval_secs"?}`) drains a directory
+  queue through the SigV4 push client using `push_policy` retries (2 local tries in round 1, 1 in
+  later rounds, 3 outer rounds then drop, default 10 s between rounds), master-playlist-once and
+  variant-release gating, and `put_manifest` stored-gzip + content-type + prefix keys.
+  `GET /api/push/queue` reports runtime queue state; setting `OCSTREAM_PUSH_QUEUE_DIR` (plus
+  optional `OCSTREAM_PUSH_QUEUE_PREFIX`, `OCSTREAM_PUSH_QUEUE_INTERVAL_MS`) also runs the queue
+  from the `serve` loop.

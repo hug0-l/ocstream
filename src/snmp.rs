@@ -13,12 +13,17 @@ use serde_json::{json, Map, Value};
 /// Documentation enterprise subtree (IANA enterprise number 32473), used only as
 /// a replaceable placeholder until the deployment's own PEN is assigned.
 pub const PLACEHOLDER_ENTERPRISE_BASE: &str = "1.3.6.1.4.1.32473.1";
+/// Default UDP bind address of the SNMP agent (specimen agent port 163 on
+/// loopback unless configured otherwise). Port 0 is accepted for tests and
+/// selects an ephemeral port.
+pub const DEFAULT_AGENT_BIND: &str = "127.0.0.1:163";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnmpConfigError {
     EmptyCommunity,
     InvalidCommunity(String),
     InvalidTrapDestination(String),
+    InvalidBind(String),
     InvalidOid(String),
     InvalidOidKey(String),
     NotAnObject,
@@ -39,6 +44,10 @@ impl fmt::Display for SnmpConfigError {
             SnmpConfigError::InvalidTrapDestination(destination) => write!(
                 f,
                 "snmp.trap_destination must be empty or host:port with port 1..=65535 (got '{destination}')"
+            ),
+            SnmpConfigError::InvalidBind(bind) => write!(
+                f,
+                "snmp.bind must be an IP socket address ip:port (got '{bind}')"
             ),
             SnmpConfigError::InvalidOid(oid) => write!(f, "invalid SNMP OID: {oid}"),
             SnmpConfigError::InvalidOidKey(key) => {
@@ -64,6 +73,8 @@ pub struct SnmpAgentConfig {
     pub enabled: bool,
     pub community: String,
     pub trap_destination: String,
+    /// UDP bind address (`ip:port`, port 0 = ephemeral) for the SNMPv2c agent.
+    pub bind: String,
 }
 
 impl Default for SnmpAgentConfig {
@@ -72,6 +83,7 @@ impl Default for SnmpAgentConfig {
             enabled: false,
             community: "opencapture".into(),
             trap_destination: String::new(),
+            bind: DEFAULT_AGENT_BIND.into(),
         }
     }
 }
@@ -89,6 +101,7 @@ impl SnmpAgentConfig {
         {
             return Err(SnmpConfigError::InvalidCommunity(self.community.clone()));
         }
+        validate_bind(&self.bind)?;
         validate_trap_destination(&self.trap_destination)
     }
 
@@ -97,6 +110,7 @@ impl SnmpAgentConfig {
             "enabled": self.enabled,
             "community": self.community,
             "trap_destination": self.trap_destination,
+            "bind": self.bind,
         })
     }
 
@@ -110,12 +124,31 @@ impl SnmpAgentConfig {
         };
         let community = required_string(obj, "community")?.to_string();
         let trap_destination = required_string(obj, "trap_destination")?.to_string();
+        // `bind` is optional on load so state files/configs written before the
+        // agent existed keep loading and get the default bind address.
+        let bind = match obj.get("bind") {
+            None | Some(Value::Null) => DEFAULT_AGENT_BIND.to_string(),
+            Some(Value::String(value)) => value.clone(),
+            Some(_) => return Err(SnmpConfigError::InvalidFieldType("bind")),
+        };
         Ok(Self {
             enabled,
             community,
             trap_destination,
+            bind,
         })
     }
+}
+
+fn validate_bind(bind: &str) -> Result<(), SnmpConfigError> {
+    let trimmed = bind.trim();
+    if trimmed.is_empty() || trimmed != bind {
+        return Err(SnmpConfigError::InvalidBind(bind.to_string()));
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .map(|_| ())
+        .map_err(|_| SnmpConfigError::InvalidBind(bind.to_string()))
 }
 
 fn required_string<'a>(
@@ -321,6 +354,7 @@ mod tests {
             enabled: false,
             community: String::new(),
             trap_destination: String::new(),
+            bind: DEFAULT_AGENT_BIND.into(),
         };
         assert!(disabled_empty.validate().is_ok());
         disabled_empty.community = "bad community".into();
@@ -349,6 +383,7 @@ mod tests {
                 enabled: true,
                 community: "opencapture".into(),
                 trap_destination: destination.into(),
+                bind: DEFAULT_AGENT_BIND.into(),
             };
             assert!(
                 cfg.validate().is_ok(),
@@ -377,6 +412,7 @@ mod tests {
                 enabled: false,
                 community: "opencapture".into(),
                 trap_destination: destination.into(),
+                bind: DEFAULT_AGENT_BIND.into(),
             };
             assert_eq!(
                 cfg.validate(),
@@ -392,11 +428,13 @@ mod tests {
             enabled: true,
             community: "noc-view".into(),
             trap_destination: "127.0.0.1:162".into(),
+            bind: "127.0.0.1:1163".into(),
         };
         let value = cfg.to_json();
         assert_eq!(value["enabled"], true);
         assert_eq!(value["community"], "noc-view");
         assert_eq!(value["trap_destination"], "127.0.0.1:162");
+        assert_eq!(value["bind"], "127.0.0.1:1163");
         let parsed = SnmpAgentConfig::from_json(&value).unwrap();
         assert_eq!(parsed, cfg);
         assert!(parsed.validate().is_ok());
@@ -597,5 +635,36 @@ mod tests {
         ] {
             assert!(!is_valid_oid(bad), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn agent_bind_is_validated_and_optional_in_json() {
+        let cfg = SnmpAgentConfig::default();
+        assert_eq!(cfg.bind, DEFAULT_AGENT_BIND);
+        assert!(cfg.validate().is_ok());
+        for good in ["127.0.0.1:0", "127.0.0.1:1163", "[::1]:1163", "0.0.0.0:163"] {
+            let mut c = SnmpAgentConfig::default();
+            c.bind = good.into();
+            assert!(c.validate().is_ok(), "{good} should be accepted");
+        }
+        for bad in ["", "127.0.0.1", "localhost:163", "127.0.0.1:99999", " 127.0.0.1:163", "http://x:1"] {
+            let mut c = SnmpAgentConfig::default();
+            c.bind = bad.into();
+            assert!(
+                matches!(c.validate(), Err(SnmpConfigError::InvalidBind(_))),
+                "{bad:?} should be rejected"
+            );
+        }
+        // Configs without `bind` load with the default bind address.
+        let legacy = json!({"enabled": false, "community": "opencapture", "trap_destination": ""});
+        let parsed = SnmpAgentConfig::from_json(&legacy).unwrap();
+        assert_eq!(parsed.bind, DEFAULT_AGENT_BIND);
+        // Wrong type is rejected.
+        let mut wrong = legacy.clone();
+        wrong["bind"] = json!(163);
+        assert_eq!(
+            SnmpAgentConfig::from_json(&wrong),
+            Err(SnmpConfigError::InvalidFieldType("bind"))
+        );
     }
 }

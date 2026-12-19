@@ -26,6 +26,13 @@
 //! | POST   | `/api/outputs/push` | SigV4-signed HTTP PUT of one object to the configured S3 endpoint |
 //! | POST   | `/api/config/import` | validate and apply configuration sections atomically |
 //! | GET    | `/api/snmp` | current SNMP agent + OID map configuration and validation |
+//! | GET/POST | `/api/snmp/agent`, `/api/snmp/agent/start`, `/api/snmp/agent/stop` | SNMPv2c UDP agent status / start / stop |
+//! | GET    | `/api/pipelines` | per-channel media pipeline snapshots (ffmpeg HLS child, playlist, segments) |
+//! | POST   | `/api/preview/replay` | fMP4 `ftyp`+`moov` init replay with duration patched at offset 32 |
+//! | GET/POST/DELETE | `/api/preview/subscribers[/{id}[/poll]]` | preview polling subscribers (auto-close after 300 empty polls) |
+//! | GET/POST | `/api/users`, `/api/users/{id}` | user store (GUID identifiers, PBKDF2 password hashes, permissions) |
+//! | GET/POST | `/api/auth` | optional REST `token` requirement (`require_api_token`, default off) |
+//! | GET/POST | `/api/push/queue`, `/api/push/queue/process` | push scheduler status / directory queue pass |
 //! | GET    | `/` | embedded Web GUI (`text/html`) |
 //! | GET    | `/ui/app.js` | embedded Web GUI script (`text/javascript`) |
 //! | GET    | `/ui/style.css` | embedded Web GUI stylesheet (`text/css`) |
@@ -50,12 +57,17 @@ use crate::outputs::S3OutputConfig;
 use crate::packages::{
     self, PackageError, PackageStore, PackageType, PackageUpdate,
 };
+use crate::preview::{self, PreviewSubscriber};
+use crate::push_daemon::{self, PushDaemon};
+use std::collections::BTreeMap;
 use crate::s3push::{self, PushError, S3PushState};
 use crate::snmp::{OidMap, SnmpAgentConfig};
+use crate::snmp_agent::{AgentRuntime, AgentView};
 use crate::store::{
     self, ProgramPatch, ProgramStore, ScheduledChannel, SourcePatch, SourceStore, StoreError,
 };
 use crate::ui::{self, UiAsset};
+use crate::users::{self, AuthSettings, TokenAuth, UserError, UserStore};
 
 /// Environment variable overriding the state file path used by `serve`/`serve-ws`.
 pub const STATE_PATH_ENV: &str = "OCSTREAM_STATE_PATH";
@@ -90,6 +102,8 @@ pub struct AppState {
     pub outputs: S3OutputConfig,
     pub snmp: SnmpAgentConfig,
     pub oids: OidMap,
+    /// Background SNMPv2c UDP agent (runtime only, not written to the state file).
+    pub snmp_agent: AgentRuntime,
     pub sources: SourceStore,
     pub programs: ProgramStore,
     /// Output packages (`hls`, `dash`, `rtmp`, ...), persisted in the state file.
@@ -97,9 +111,18 @@ pub struct AppState {
     /// Result of the most recent `POST /api/outputs/push` attempt (runtime only,
     /// not written to the state file).
     pub last_push: Option<S3PushState>,
+    /// Live preview polling subscribers (runtime only, keyed by subscriber id).
+    pub preview_subscribers: BTreeMap<String, PreviewSubscriber>,
+    pub next_preview_id: u32,
     pub schedules: Vec<ScheduledChannel>,
     pub next_schedule_id: u32,
     pub settings: Value,
+    /// Stored users whose GUIDs act as REST `token` header values.
+    pub users: UserStore,
+    /// Optional REST authentication settings (`require_api_token`).
+    pub auth: AuthSettings,
+    /// Runtime push-queue scheduler state (not persisted in the state file).
+    pub push_queue: PushDaemon,
     /// State file written after every successful mutating route/command.
     /// `None` keeps the state purely in memory (used by `AppState::new()`).
     state_path: Option<PathBuf>,
@@ -112,13 +135,19 @@ impl Default for AppState {
             outputs: S3OutputConfig::default(),
             snmp: SnmpAgentConfig::default(),
             oids: OidMap::default(),
+            snmp_agent: AgentRuntime::new(),
             sources: SourceStore::new(),
             programs: ProgramStore::new(),
             packages: PackageStore::new(),
             last_push: None,
+            preview_subscribers: BTreeMap::new(),
+            next_preview_id: 1,
             schedules: Vec::new(),
             next_schedule_id: 1,
             settings: store::default_settings(),
+            users: UserStore::new(),
+            auth: AuthSettings::default(),
+            push_queue: PushDaemon::new(),
             state_path: None,
         }
     }
@@ -250,6 +279,8 @@ impl AppState {
             "outputs": self.outputs.to_json(),
             "snmp": self.snmp.to_json(),
             "oids": self.oids.to_json(),
+            "users": self.users.snapshot_json(),
+            "auth": self.auth.to_json(),
         })
     }
 
@@ -342,19 +373,36 @@ impl AppState {
             .map_err(|err| format!("snmp: {err}"))?;
         let oids = OidMap::from_json(required_section(obj, "oids")?)
             .map_err(|err| format!("oids: {err}"))?;
+        // `users` and `auth` are optional on load for state files written
+        // before the user store / REST token check existed.
+        let users = match obj.get("users") {
+            None | Some(Value::Null) => UserStore::new(),
+            Some(value) => UserStore::from_snapshot_json(value)
+                .map_err(|err| format!("users: {err}"))?,
+        };
+        let auth = match obj.get("auth") {
+            None | Some(Value::Null) => AuthSettings::default(),
+            Some(value) => AuthSettings::from_json(value).map_err(|err| format!("auth: {err}"))?,
+        };
 
         Ok(Self {
             channels,
             outputs,
             snmp,
             oids,
+            snmp_agent: AgentRuntime::new(),
             sources,
             programs,
             packages,
             last_push: None,
+            preview_subscribers: BTreeMap::new(),
+            next_preview_id: 1,
             schedules,
             next_schedule_id,
             settings,
+            users,
+            auth,
+            push_queue: PushDaemon::new(),
             state_path: None,
         })
     }
@@ -376,6 +424,15 @@ impl AppState {
             return Ok(());
         };
         atomic_write(path, text.as_bytes())
+    }
+
+    /// Push the current live view (product/channel values over the configured
+    /// OID map) into the running SNMP agent, if any.
+    pub fn refresh_snmp_agent_view(&self) {
+        if self.snmp_agent.is_running() {
+            let view = AgentView::from_state(self, &self.oids);
+            self.snmp_agent.update_view(view);
+        }
     }
 
     /// Run due schedules at `now_ms`: for every not-yet-fired schedule whose
@@ -489,7 +546,9 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
     let is_mutating_method = matches!(method_upper.as_str(), "POST" | "PUT" | "DELETE");
     let is_command = matches!((method_upper.as_str(), parts.as_slice()), ("POST", ["api", "command"]));
     if !is_mutating_method || is_command {
-        return route_inner(state, method, path, body);
+        let result = route_inner(state, method, path, body);
+        state.refresh_snmp_agent_view();
+        return result;
     }
     // Routes that never change the persisted JSON state: asset file operations,
     // package materialization (files only) and S3 push (runtime `last_push` only).
@@ -499,6 +558,13 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
             | ["api", "assets", _]
             | ["api", "packages", _, "materialize"]
             | ["api", "outputs", "push"]
+            | ["api", "preview", "replay"]
+            | ["api", "preview", "subscribers"]
+            | ["api", "preview", "subscribers", _]
+            | ["api", "preview", "subscribers", _, "poll"]
+            | ["api", "snmp", "agent", "start"]
+            | ["api", "snmp", "agent", "stop"]
+            | ["api", "push", "queue", "process"]
     );
     let is_tick = matches!(
         (method_upper.as_str(), parts.as_slice()),
@@ -524,10 +590,13 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
                 // Clones share the child-process table; terminate any worker
                 // spawned by the rolled-back request.
                 state.channels.reconcile_processes();
+                state.snmp_agent.stop();
             }
+            state.refresh_snmp_agent_view();
             return (500, json!({ "error": format!("state save failed: {err}") }));
         }
     }
+    state.refresh_snmp_agent_view();
     (status, value)
 }
 
@@ -559,6 +628,7 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("PUT", ["api", "channels", id]) => update_channel(state, id, body),
         ("POST", ["api", "channels", id, action]) => channel_action(state, id, action),
         ("GET", ["api", "workers"]) => (200, state.channels.workers_json()),
+        ("GET", ["api", "pipelines"]) => (200, state.channels.pipelines_json()),
         ("GET", ["api", "sources"]) => (200, sources_json(state)),
         ("POST", ["api", "sources"]) => create_source(state, body),
         ("PUT", ["api", "sources", id]) => update_source(state, id, body),
@@ -579,7 +649,14 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("GET", ["api", "schedules"]) => (200, schedules_json(state)),
         ("POST", ["api", "schedules"]) => create_schedule(state, body),
         ("POST", ["api", "hls", "segment"]) => segment_hls_route(body),
-    ("POST", ["api", "schedules", "tick"]) => tick_schedules_route(state, body),
+        ("POST", ["api", "preview", "replay"]) => preview_replay_route(body),
+        ("GET", ["api", "preview", "subscribers"]) => (200, preview_subscribers_json(state)),
+        ("POST", ["api", "preview", "subscribers"]) => preview_subscriber_create(state, body),
+        ("POST", ["api", "preview", "subscribers", id, "poll"]) => {
+            preview_subscriber_poll(state, id, body)
+        }
+        ("DELETE", ["api", "preview", "subscribers", id]) => preview_subscriber_delete(state, id),
+        ("POST", ["api", "schedules", "tick"]) => tick_schedules_route(state, body),
         ("DELETE", ["api", "schedules", id]) => remove_schedule(state, id),
         ("GET", ["api", "settings"]) => (200, json!({ "settings": state.settings })),
         ("POST", ["api", "settings"]) => update_settings(state, body),
@@ -592,6 +669,21 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("POST", ["api", "outputs", "push"]) => push_output(state, body),
         ("POST", ["api", "config", "import"]) => import_config(state, body),
         ("GET", ["api", "snmp"]) => (200, snmp_json(state)),
+        ("GET", ["api", "snmp", "agent"]) => snmp_agent_status_route(state),
+        ("POST", ["api", "snmp", "agent", "start"]) => snmp_agent_start_route(state, body),
+        ("POST", ["api", "snmp", "agent", "stop"]) => snmp_agent_stop_route(state),
+        ("GET", ["api", "users"]) => (
+            200,
+            json!({
+                "users": state.users.list().iter().map(|user| user.to_json()).collect::<Vec<_>>(),
+            }),
+        ),
+        ("POST", ["api", "users"]) => create_user_route(state, body),
+        ("GET", ["api", "users", id]) => get_user_route(state, id),
+        ("GET", ["api", "auth"]) => (200, auth_json(state)),
+        ("POST", ["api", "auth"]) => update_auth_route(state, body),
+        ("GET", ["api", "push", "queue"]) => push_queue_status_route(state),
+        ("POST", ["api", "push", "queue", "process"]) => push_queue_process_route(state, body),
         ("POST", ["api", "command"]) => {
             if body.trim().is_empty() {
                 return (400, json!({ "error": "request body is empty" }));
@@ -621,6 +713,9 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "version"]
             | ["api", "channels"]
             | ["api", "workers"]
+            | ["api", "pipelines"]
+            | ["api", "preview", "replay"]
+            | ["api", "preview", "subscribers"]
             | ["api", "sources"]
             | ["api", "programs"]
             | ["api", "packages"]
@@ -632,7 +727,17 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "outputs", "push"]
             | ["api", "config", "import"]
             | ["api", "snmp"]
+            | ["api", "snmp", "agent"]
+            | ["api", "snmp", "agent", "start"]
+            | ["api", "snmp", "agent", "stop"]
+            | ["api", "users"]
+            | ["api", "auth"]
+            | ["api", "push", "queue"]
+            | ["api", "push", "queue", "process"]
             | ["api", "command"]
+    ) || matches!(
+        parts,
+        ["api", "users", id] if !id.is_empty()
     ) || matches!(
         parts,
         ["api", "channels", id, action]
@@ -654,6 +759,10 @@ fn known_path(parts: &[&str]) -> bool {
     ) || matches!(
         parts,
         ["api", "assets", name] if !name.is_empty()
+    ) || matches!(
+        parts,
+        ["api", "preview", "subscribers", id] | ["api", "preview", "subscribers", id, "poll"]
+            if !id.is_empty()
     )
 }
 
@@ -673,12 +782,336 @@ fn snmp_json(state: &AppState) -> Value {
     })
 }
 
+/* ------------------------------------------------------------------------- */
+/* Users and REST token authentication                                       */
+/* ------------------------------------------------------------------------- */
+
+/// Effective REST token requirement: the persisted `require_api_token`
+/// setting OR the `OCSTREAM_REQUIRE_API_TOKEN` environment override.
+pub fn effective_require_api_token(state: &AppState) -> bool {
+    state.auth.require_api_token || users::env_require_api_token()
+}
+
+fn auth_json(state: &AppState) -> Value {
+    json!({
+        "require_api_token": state.auth.require_api_token,
+        "env_override": users::env_require_api_token(),
+        "effective_require_api_token": effective_require_api_token(state),
+        "token_header": "token",
+        "required_permission": users::PERMISSION_API_ACCESS,
+        "unauthorized_body": users::UNAUTHORIZED_BODY,
+    })
+}
+
+fn update_auth_route(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let require = match obj.get("require_api_token") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 'require_api_token' must be a boolean" }),
+            )
+        }
+        None => {
+            return (
+                400,
+                json!({ "error": "field 'require_api_token' is required" }),
+            )
+        }
+    };
+    state.auth.require_api_token = require;
+    (200, auth_json(state))
+}
+
+fn create_user_route(state: &mut AppState, body: &str) -> (u16, Value) {
+    if body.trim().is_empty() {
+        return (400, json!({ "error": "User details required." }));
+    }
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(_) => return (400, json!({ "error": "User details required." })),
+    };
+    let name = match obj.get("user_name").or_else(|| obj.get("name")) {
+        Some(Value::String(value)) => value.trim().to_string(),
+        Some(_) => return (400, json!({ "error": "field 'user_name' must be a string" })),
+        None => return (400, json!({ "error": "User name required." })),
+    };
+    if name.is_empty() {
+        return (400, json!({ "error": "User name required." }));
+    }
+    let password = match obj.get("password") {
+        Some(Value::String(value)) if !value.is_empty() => value.clone(),
+        Some(Value::String(_)) | None => return (400, json!({ "error": "Password required." })),
+        Some(_) => return (400, json!({ "error": "field 'password' must be a string" })),
+    };
+    let role = match obj.get("role").or_else(|| obj.get("user_role")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return (400, json!({ "error": "field 'role' must be a string" })),
+    };
+    let permissions = match obj.get("permissions") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut list = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(text) if !text.trim().is_empty() => list.push(text.clone()),
+                    _ => {
+                        return (
+                            400,
+                            json!({ "error": "field 'permissions' must be an array of non-empty strings" }),
+                        )
+                    }
+                }
+            }
+            Some(list)
+        }
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 'permissions' must be an array of strings" }),
+            )
+        }
+    };
+    match state
+        .users
+        .create(&name, &password, role.as_deref(), permissions)
+    {
+        Ok(user) => (
+            201,
+            json!({
+                "ok": true,
+                "id": user.identifier,
+                "identifier": user.identifier,
+                "name": user.name,
+                "description": user.description,
+                "user": user.to_json(),
+            }),
+        ),
+        Err(UserError::InvalidInput(message)) => (400, json!({ "error": message })),
+        Err(err @ UserError::DuplicateName(_)) => (409, json!({ "error": err.to_string() })),
+    }
+}
+
+fn get_user_route(state: &AppState, id: &str) -> (u16, Value) {
+    match state.users.get(id) {
+        Some(user) => (200, json!({ "ok": true, "user": user.to_json() })),
+        None => (
+            404,
+            json!({ "error": format!("Could not find user with identifier {id}") }),
+        ),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Push queue scheduler (push_policy + gzip/prefix manifest upload)          */
+/* ------------------------------------------------------------------------- */
+
+fn push_queue_status_route(state: &AppState) -> (u16, Value) {
+    let env = push_daemon::env_queue_config().map(|(dir, prefix, interval_ms)| {
+        json!({
+            "dir": dir.to_string_lossy().replace('\\', "/"),
+            "prefix": prefix,
+            "interval_ms": interval_ms,
+        })
+    });
+    (
+        200,
+        json!({
+            "ok": true,
+            "queue": state.push_queue.status_json(),
+            "env_queue": env,
+        }),
+    )
+}
+
+/// `POST /api/push/queue/process`
+///
+/// Body: `{"dir": "<queue dir>", "prefix"?: "out/run", "compress_manifest"?:
+/// true, "now_secs"?: <f64>, "retry_interval_secs"?: <f64>}`. Scans the
+/// directory and pushes pending files to the configured S3-compatible output
+/// under the push policy (2 local tries in round 1, 1 in later rounds, 3 outer
+/// rounds then drop; master once; variant gating; gzip manifests).
+fn push_queue_process_route(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let dir = match obj.get("dir") {
+        Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_string(),
+        Some(Value::String(_)) | None => {
+            return (400, json!({ "error": "field 'dir' is required" }))
+        }
+        Some(_) => return (400, json!({ "error": "field 'dir' must be a string" })),
+    };
+    let path = Path::new(&dir);
+    if !path.is_dir() {
+        return (
+            400,
+            json!({ "error": format!("queue directory '{dir}' does not exist or is not a directory") }),
+        );
+    }
+    let prefix = match obj.get("prefix") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(value)) => value.clone(),
+        Some(_) => return (400, json!({ "error": "field 'prefix' must be a string" })),
+    };
+    let compress_manifest = match obj.get("compress_manifest") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return (400, json!({ "error": "field 'compress_manifest' must be a boolean" })),
+    };
+    let now_secs = match obj.get("now_secs") {
+        None | Some(Value::Null) => (now_epoch_ms() as f64) / 1000.0,
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(value) if value.is_finite() => value,
+            _ => return (400, json!({ "error": "field 'now_secs' must be a finite number" })),
+        },
+        Some(_) => return (400, json!({ "error": "field 'now_secs' must be a number" })),
+    };
+    let retry_interval_secs = match obj.get("retry_interval_secs") {
+        None | Some(Value::Null) => push_daemon::DEFAULT_RETRY_INTERVAL_SECS,
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(value) if value.is_finite() && value >= 0.0 => value,
+            _ => {
+                return (
+                    400,
+                    json!({ "error": "field 'retry_interval_secs' must be a non-negative number" }),
+                )
+            }
+        },
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 'retry_interval_secs' must be a number" }),
+            )
+        }
+    };
+    if let Err(err) = state.outputs.validate() {
+        return (400, json!({ "error": format!("outputs: {err}") }));
+    }
+    let report = state.push_queue.process(
+        &state.outputs,
+        path,
+        &prefix,
+        compress_manifest,
+        now_secs,
+        retry_interval_secs,
+    );
+    (200, report)
+}
+
+fn snmp_agent_status_route(state: &AppState) -> (u16, Value) {
+    let error = snmp_validation_error(state);
+    state.refresh_snmp_agent_view();
+    (
+        200,
+        state
+            .snmp_agent
+            .status_json(&state.snmp, &state.oids, error.as_deref()),
+    )
+}
+
+/// `POST /api/snmp/agent/start`
+///
+/// Optional body overrides persisted agent settings before starting:
+/// `{"bind": "127.0.0.1:0", "community": "public"}`. Starts the UDP serve
+/// thread with the current [`OidMap`] and live channel values.
+fn snmp_agent_start_route(state: &mut AppState, body: &str) -> (u16, Value) {
+    if !body.trim().is_empty() {
+        let obj = match parse_body_object(body) {
+            Ok(obj) => obj,
+            Err(err) => return err,
+        };
+        let mut next = state.snmp.clone();
+        for key in ["bind", "community", "trap_destination"] {
+            match obj.get(key) {
+                None => {}
+                Some(Value::String(value)) => match key {
+                    "bind" => next.bind = value.trim().to_string(),
+                    "community" => next.community = value.clone(),
+                    _ => next.trap_destination = value.trim().to_string(),
+                },
+                Some(_) => {
+                    return (
+                        400,
+                        json!({ "error": format!("field '{key}' must be a string") }),
+                    )
+                }
+            }
+        }
+        if let Some(value) = obj.get("enabled") {
+            match value {
+                Value::Bool(flag) => next.enabled = *flag,
+                _ => return (400, json!({ "error": "field 'enabled' must be a boolean" })),
+            }
+        } else {
+            next.enabled = true;
+        }
+        if let Err(err) = next.validate() {
+            return (400, json!({ "error": err.to_string() }));
+        }
+        // The OID map must also be valid, otherwise the agent has nothing sane
+        // to serve.
+        if let Err(err) = state.oids.validate() {
+            return (400, json!({ "error": err.to_string() }));
+        }
+        state.snmp = next;
+    }
+    if let Err(err) = state.snmp.validate() {
+        return (400, json!({ "error": err.to_string() }));
+    }
+    if let Err(err) = state.oids.validate() {
+        return (400, json!({ "error": err.to_string() }));
+    }
+    let view = AgentView::from_state(state, &state.oids);
+    match state.snmp_agent.start(&state.snmp, view) {
+        Ok(bound) => {
+            let error = snmp_validation_error(state);
+            let (status, mut value) = snmp_agent_status_route(state);
+            value["started"] = json!(true);
+            value["bound"] = json!(bound.to_string());
+            let _ = error;
+            (status, value)
+        }
+        Err(err) => (500, json!({ "error": err })),
+    }
+}
+
+fn snmp_agent_stop_route(state: &mut AppState) -> (u16, Value) {
+    state.snmp_agent.stop();
+    let error = snmp_validation_error(state);
+    let (status, mut value) = (
+        200,
+        state
+            .snmp_agent
+            .status_json(&state.snmp, &state.oids, error.as_deref()),
+    );
+    value["stopped"] = json!(true);
+    (status, value)
+}
+
+fn snmp_validation_error(state: &AppState) -> Option<String> {
+    state
+        .snmp
+        .validate()
+        .err()
+        .map(|err| err.to_string())
+        .or_else(|| state.oids.validate().err().map(|err| err.to_string()))
+}
+
 /// Body of one response produced by [`route_http`]: either JSON or an embedded
 /// Web GUI asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseBody {
     Json(Value),
     Asset(UiAsset),
+    /// Plain-text body sent verbatim (used by the 401 token failure).
+    Text(String),
 }
 
 /// Complete logical response for one request, before wire formatting.
@@ -703,6 +1136,56 @@ impl HttpResponse {
 /// Non-GET requests to an asset path return `405` with a JSON error body, like
 /// any other known route called with the wrong method.
 pub fn route_http(state: &mut AppState, method: &str, path: &str, body: &str) -> HttpResponse {
+    route_http_with_headers(state, method, path, body, &[])
+}
+
+/// Whether a request target is subject to REST token auth when enabled.
+/// Every `/api` route requires a token except the public `GET /api/auth`
+/// status probe (and, obviously, non-API paths such as `/health` or the UI).
+pub fn api_path_requires_auth(method: &str, path: &str) -> bool {
+    let path_only = path.split('?').next().unwrap_or(path);
+    if !(path_only == "/api" || path_only.starts_with("/api/")) {
+        return false;
+    }
+    if method.eq_ignore_ascii_case("GET") && path_only == "/api/auth" {
+        return false;
+    }
+    true
+}
+
+/// Look up the `token` header (case-insensitive name) in `headers`.
+fn token_header<'a>(headers: &'a [(String, String)]) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("token"))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Full HTTP router with request headers: enforces the optional REST token
+/// check before delegating to the embedded UI router / [`route`].
+///
+/// When [`effective_require_api_token`] is true, an `/api` request must carry
+/// a `token` header equal to the GUID of a stored user with `ApiAccess`;
+/// otherwise the response is HTTP 401 with the exact plain-text body
+/// [`users::UNAUTHORIZED_BODY`].
+pub fn route_http_with_headers(
+    state: &mut AppState,
+    method: &str,
+    path: &str,
+    body: &str,
+    headers: &[(String, String)],
+) -> HttpResponse {
+    if effective_require_api_token(state) && api_path_requires_auth(method, path) {
+        let authorized = token_header(headers)
+            .map(|token| matches!(state.users.authorize_token(token), TokenAuth::Authorized(_)))
+            .unwrap_or(false);
+        if !authorized {
+            return HttpResponse {
+                status: 401,
+                body: ResponseBody::Text(users::UNAUTHORIZED_BODY.to_string()),
+            };
+        }
+    }
     let path_only = path.split('?').next().unwrap_or(path);
     let trimmed = path_only.trim_matches('/');
     let parts: Vec<&str> = if trimmed.is_empty() {
@@ -781,7 +1264,23 @@ fn parse_channel_details(obj: &Map<String, Value>) -> Result<ChannelDetails, Str
         captioning,
         package: channel_detail_string(obj, "package")?,
         outputs: channel_detail_string(obj, "outputs")?,
+        source_url: channel_detail_string(obj, "source_url")?,
+        output_dir: channel_detail_string(obj, "output_dir")?,
+        segment_secs: optional_segment_secs(obj)?,
     })
+}
+
+fn optional_segment_secs(obj: &Map<String, Value>) -> Result<Option<u32>, String> {
+    match obj.get("segment_secs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| (1..=60).contains(value))
+            .map(Some)
+            .ok_or_else(|| "field 'segment_secs' must be an integer in 1..=60".to_string()),
+        Some(_) => Err("field 'segment_secs' must be an integer".to_string()),
+    }
 }
 
 fn parse_required_string<'a>(
@@ -873,6 +1372,18 @@ fn update_channel(state: &mut AppState, id_text: &str, body: &str) -> (u16, Valu
     }
     match optional_string_field(&obj, "outputs") {
         Ok(value) => update.outputs = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "source_url") {
+        Ok(value) => update.source_url = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "output_dir") {
+        Ok(value) => update.output_dir = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_segment_secs(&obj) {
+        Ok(value) => update.segment_secs = value,
         Err(message) => return (400, json!({ "error": message })),
     }
     match obj.get("captioning") {
@@ -1501,6 +2012,245 @@ fn segment_hls_route(body: &str) -> (u16, Value) {
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Preview fMP4 wiring (init replay + polling subscribers)                   */
+/* ------------------------------------------------------------------------- */
+
+fn decode_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let clean: String = text
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| text.trim().strip_prefix("0X"))
+        .unwrap_or(text.trim())
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if clean.len() % 2 != 0 {
+        return Err("hex input must have an even number of digits".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or("invalid hex character")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("invalid hex character")?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn decode_hex_16(text: &str, field: &str) -> Result<[u8; 16], String> {
+    let bytes = decode_hex_bytes(text).map_err(|err| format!("field '{field}': {err}"))?;
+    if bytes.len() != 16 {
+        return Err(format!("field '{field}' must be 32 hex characters (16 bytes)"));
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// `POST /api/preview/replay`
+///
+/// Body: `{"path": "<fmp4 file>"}` or `{"data_base64": "..."}` or
+/// `{"data_hex": "..."}`; optional `"duration": <u32>` (patched into the
+/// `moov` box at offset 32), optional `"identifier"`/`"context"` (32 hex chars
+/// each) to also frame the replayed init bytes as
+/// `identifier(16) || context(16) || payload`.
+fn preview_replay_route(body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let stream: Vec<u8> = if let Some(path) = obj.get("path").and_then(Value::as_str) {
+        if path.trim().is_empty() {
+            return (400, json!({ "error": "path must not be empty" }));
+        }
+        match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => return (400, json!({ "error": format!("cannot read {path}: {err}") })),
+        }
+    } else if let Some(b64) = obj.get("data_base64").and_then(Value::as_str) {
+        match crate::cred_store::base64_decode(b64) {
+            Ok(bytes) => bytes,
+            Err(err) => return (400, json!({ "error": format!("invalid data_base64: {err}") })),
+        }
+    } else if let Some(hex) = obj.get("data_hex").and_then(Value::as_str) {
+        match decode_hex_bytes(hex) {
+            Ok(bytes) => bytes,
+            Err(err) => return (400, json!({ "error": format!("invalid data_hex: {err}") })),
+        }
+    } else {
+        return (
+            400,
+            json!({ "error": "one of path, data_base64 or data_hex is required" }),
+        );
+    };
+    let duration = match obj.get("duration") {
+        None | Some(Value::Null) => 0u32,
+        Some(Value::Number(number)) => match number.as_u64().and_then(|v| u32::try_from(v).ok()) {
+            Some(value) => value,
+            None => return (400, json!({ "error": "field 'duration' must be an unsigned 32-bit integer" })),
+        },
+        Some(_) => return (400, json!({ "error": "field 'duration' must be an unsigned 32-bit integer" })),
+    };
+    let Some(init) = preview::replay_init(&stream, duration) else {
+        return (
+            400,
+            json!({ "error": "input has no extractable ftyp+moov init segment (or is too short to patch duration at offset 32)" }),
+        );
+    };
+    let mut response = json!({
+        "ok": true,
+        "duration": duration,
+        "length": init.len(),
+        "patched_offset": preview::MOOV_DURATION_OFFSET,
+        "init_base64": crate::cred_store::base64_encode(&init),
+        "init_hex": crate::sigv4::hex_encode(&init),
+        "has_ftyp": init.windows(4).any(|w| w == b"ftyp"),
+        "has_moov": init.windows(4).any(|w| w == b"moov"),
+    });
+    match (
+        obj.get("identifier").and_then(Value::as_str),
+        obj.get("context").and_then(Value::as_str),
+    ) {
+        (None, None) => {}
+        (Some(id), Some(ctx)) => {
+            let id = match decode_hex_16(id, "identifier") {
+                Ok(v) => v,
+                Err(err) => return (400, json!({ "error": err })),
+            };
+            let ctx = match decode_hex_16(ctx, "context") {
+                Ok(v) => v,
+                Err(err) => return (400, json!({ "error": err })),
+            };
+            let frame = preview::frame_binary(&id, &ctx, &init);
+            response["frame_base64"] = json!(crate::cred_store::base64_encode(&frame));
+            response["frame_length"] = json!(frame.len());
+        }
+        _ => {
+            return (
+                400,
+                json!({ "error": "identifier and context must both be 32 hex characters when either is given" }),
+            )
+        }
+    }
+    (200, response)
+}
+
+fn preview_subscribers_json(state: &AppState) -> Value {
+    let subscribers: Vec<Value> = state
+        .preview_subscribers
+        .iter()
+        .map(|(id, sub)| {
+            json!({
+                "id": id,
+                "empty_polls": sub.empty_polls,
+                "closed": sub.closed,
+            })
+        })
+        .collect();
+    json!({
+        "subscribers": subscribers,
+        "empty_poll_limit": preview::PREVIEW_EMPTY_POLL_LIMIT,
+    })
+}
+
+fn preview_subscriber_create(state: &mut AppState, body: &str) -> (u16, Value) {
+    let requested = if body.trim().is_empty() {
+        None
+    } else {
+        let obj = match parse_body_object(body) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
+        match obj.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.trim().to_string()),
+            Some(_) => return (400, json!({ "error": "field 'id' must be a string" })),
+        }
+    };
+    if let Some(id) = requested {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return (
+                400,
+                json!({ "error": "subscriber id must be 1..=64 characters of [A-Za-z0-9._-]" }),
+            );
+        }
+        if state.preview_subscribers.contains_key(&id) {
+            return (409, json!({ "error": format!("preview subscriber '{id}' already exists") }));
+        }
+        state
+            .preview_subscribers
+            .insert(id.clone(), PreviewSubscriber::new());
+        return (
+            201,
+            json!({
+                "ok": true,
+                "subscriber": { "id": id, "empty_polls": 0, "closed": false },
+            }),
+        );
+    }
+    let id = format!("preview-{}", state.next_preview_id);
+    state.next_preview_id = state.next_preview_id.saturating_add(1);
+    state
+        .preview_subscribers
+        .insert(id.clone(), PreviewSubscriber::new());
+    (
+        201,
+        json!({
+            "ok": true,
+            "subscriber": { "id": id, "empty_polls": 0, "closed": false },
+        }),
+    )
+}
+
+fn preview_subscriber_poll(state: &mut AppState, id: &str, body: &str) -> (u16, Value) {
+    let saw_data = if body.trim().is_empty() {
+        false
+    } else {
+        let obj = match parse_body_object(body) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
+        match obj.get("saw_data") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return (400, json!({ "error": "field 'saw_data' must be a boolean" })),
+        }
+    };
+    let Some(sub) = state.preview_subscribers.get_mut(id) else {
+        return (404, json!({ "error": format!("preview subscriber '{id}' not found") }));
+    };
+    let was_closed = sub.closed;
+    // Once auto-closed a subscriber stays closed; further polls only report it.
+    if !sub.closed {
+        sub.record_poll(saw_data);
+    }
+    let auto_closed = !was_closed && sub.closed;
+    (
+        200,
+        json!({
+            "ok": true,
+            "id": id,
+            "empty_polls": sub.empty_polls,
+            "closed": sub.closed,
+            "auto_closed": auto_closed,
+            "empty_poll_limit": preview::PREVIEW_EMPTY_POLL_LIMIT,
+        }),
+    )
+}
+
+fn preview_subscriber_delete(state: &mut AppState, id: &str) -> (u16, Value) {
+    match state.preview_subscribers.remove(id) {
+        Some(_) => (200, json!({ "ok": true, "id": id, "removed": true })),
+        None => (404, json!({ "error": format!("preview subscriber '{id}' not found") })),
+    }
+}
+
 fn materialize_package(state: &AppState, id_text: &str) -> (u16, Value) {
     let id = match parse_package_id(id_text) {
         Ok(id) => id,
@@ -1935,8 +2685,10 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
         Ok(()) => match state.channels.get(id) {
             Some(channel) => {
                 // Channel JSON stays unchanged; live worker rows (including
-                // each worker PID) are returned alongside it.
+                // each worker PID) and the channel media pipeline snapshot
+                // are returned alongside it.
                 let workers = state.channels.workers_for_channel_json(id);
+                let pipeline = state.channels.pipeline_json(id);
                 (
                     200,
                     json!({
@@ -1944,6 +2696,7 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
                         "state": channel.state.as_str(),
                         "channel": channel.to_json(),
                         "workers": workers,
+                        "pipeline": pipeline,
                     }),
                 )
             }
@@ -1971,6 +2724,7 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
 struct Request {
     method: String,
     target: String,
+    headers: Vec<(String, String)>,
     body: String,
 }
 
@@ -2001,8 +2755,45 @@ pub fn serve(state: &mut AppState, listener: TcpListener) -> io::Result<()> {
             }
         }
     }
+    // Start the configured SNMPv2c UDP agent before entering the serve loop.
+    if state.snmp.enabled && !state.snmp_agent.is_running() {
+        let view = AgentView::from_state(state, &state.oids);
+        match state.snmp_agent.start(&state.snmp, view) {
+            Ok(addr) => eprintln!("ocstream: SNMP agent listening on udp://{addr}"),
+            Err(err) => eprintln!("ocstream: cannot start SNMP agent: {err}"),
+        }
+    }
+    // Optional env-driven push queue: OCSTREAM_PUSH_QUEUE_DIR (+ prefix/interval).
+    let push_env = push_daemon::env_queue_config();
+    let mut last_push_tick_ms: Option<u64> = None;
     let mut poll_tick: u32 = 0;
     loop {
+        if let Some((push_dir, push_prefix, push_interval_ms)) = &push_env {
+            let now_ms = now_epoch_ms();
+            let due = match last_push_tick_ms {
+                None => true,
+                Some(last) => now_ms.saturating_sub(last) >= *push_interval_ms,
+            };
+            if due {
+                last_push_tick_ms = Some(now_ms);
+                if state.outputs.validate().is_ok() {
+                    let report = push_daemon::env_tick(
+                        &state.push_queue,
+                        &state.outputs,
+                        push_dir,
+                        push_prefix,
+                    );
+                    let uploaded = report["uploaded"].as_u64().unwrap_or(0);
+                    let dropped = report["dropped"].as_u64().unwrap_or(0);
+                    if uploaded > 0 || dropped > 0 {
+                        eprintln!(
+                            "ocstream: push queue pass on {}: uploaded={uploaded} dropped={dropped}",
+                            push_dir.display()
+                        );
+                    }
+                }
+            }
+        }
         if etcd_enabled && poll_tick % 5 == 0 {
             if let Some(client) = etcd_client() {
                 if let Ok(kvs) = client.range(ETCD_STATE_KEY, "") {
@@ -2051,7 +2842,13 @@ pub fn handle_connection(mut stream: TcpStream, state: &mut AppState) {
 
     match read_request(&mut stream) {
         Ok(request) => {
-            let response = route_http(state, &request.method, &request.target, &request.body);
+            let response = route_http_with_headers(
+                state,
+                &request.method,
+                &request.target,
+                &request.body,
+                &request.headers,
+            );
             let _ = write_http_response(&mut stream, &response);
         }
         Err(RequestError::TooLarge(message)) => {
@@ -2134,6 +2931,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
     }
 
     let mut content_length: Option<usize> = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -2147,6 +2945,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
         if name.is_empty() {
             return Err(RequestError::BadRequest("empty header name".into()));
         }
+        headers.push((
+            name.to_ascii_lowercase(),
+            value.trim().to_string(),
+        ));
         if name.eq_ignore_ascii_case("content-length") {
             let value = value.trim();
             if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -2204,6 +3006,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
     Ok(Request {
         method: method.to_string(),
         target: target.to_string(),
+        headers,
         body,
     })
 }
@@ -2213,6 +3016,7 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -2228,7 +3032,19 @@ fn write_http_response(stream: &mut TcpStream, response: &HttpResponse) -> io::R
     match &response.body {
         ResponseBody::Json(value) => write_json_response(stream, response.status, value),
         ResponseBody::Asset(asset) => write_asset_response(stream, response.status, asset),
+        ResponseBody::Text(text) => write_text_response(stream, response.status, text),
     }
+}
+
+fn write_text_response(stream: &mut TcpStream, status: u16, text: &str) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        reason_phrase(status),
+        text.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(text.as_bytes())?;
+    stream.flush()
 }
 
 /// Content-Security-Policy for the embedded GUI: same-origin assets and API
