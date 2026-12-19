@@ -28,6 +28,8 @@ pub const PREVIEW_HLS_HTML: &str = include_str!("../ui/preview-hls.html");
 pub const PREVIEW_DASH_HTML: &str = include_str!("../ui/preview-dash.html");
 /// `GET /ui/preview.js` — shared standalone-preview behaviour.
 pub const PREVIEW_JS: &str = include_str!("../ui/preview.js");
+/// `GET /ui/preview-parse.js` — shared HLS/DASH manifest parsers for previews/tests.
+pub const PREVIEW_PARSE_JS: &str = include_str!("../ui/preview-parse.js");
 /// `GET /ui/preview.css` — standalone-preview styling.
 pub const PREVIEW_CSS: &str = include_str!("../ui/preview.css");
 
@@ -50,6 +52,13 @@ pub const PREVIEW_SCRIPT: UiAsset = UiAsset {
     path: "/ui/preview.js",
     content_type: "text/javascript; charset=utf-8",
     body: PREVIEW_JS,
+};
+
+/// Embedded shared preview manifest parser script.
+pub const PREVIEW_PARSE_SCRIPT: UiAsset = UiAsset {
+    path: "/ui/preview-parse.js",
+    content_type: "text/javascript; charset=utf-8",
+    body: PREVIEW_PARSE_JS,
 };
 
 /// Embedded standalone-preview stylesheet.
@@ -90,6 +99,7 @@ pub fn asset_for(parts: &[&str]) -> Option<UiAsset> {
         ["ui", "app.js"] => Some(APP),
         ["ui", "style.css"] => Some(STYLE),
         ["ui", "preview.js"] => Some(PREVIEW_SCRIPT),
+        ["ui", "preview-parse.js"] => Some(PREVIEW_PARSE_SCRIPT),
         ["ui", "preview.css"] => Some(PREVIEW_STYLE),
         ["preview", "hls.html"] => Some(PREVIEW_HLS),
         ["preview", "dash.html"] => Some(PREVIEW_DASH),
@@ -213,6 +223,7 @@ mod tests {
             ("preview-hls.html", PREVIEW_HLS_HTML),
             ("preview-dash.html", PREVIEW_DASH_HTML),
             ("preview.js", PREVIEW_JS),
+            ("preview-parse.js", PREVIEW_PARSE_JS),
             ("preview.css", PREVIEW_CSS),
         ] {
             let lower = body.to_ascii_lowercase();
@@ -303,6 +314,9 @@ mod tests {
             "caption-clear",
             "caption-track-pill",
             "caption-preview-timeline",
+            "caption-preview-video-note",
+            "captions-video-note",
+            "package-preview-ecc",
             "program-copy-button",
             "rendition-add-button",
             "segment-material-add",
@@ -317,6 +331,15 @@ mod tests {
         assert!(APP_JS.contains("translateDynamic(message)"));
         assert!(APP_JS.contains("已儲存。"));
         assert!(APP_JS.contains("即時 · $1 個節目"));
+        assert!(APP_JS.contains("錯誤更正"));
+        assert!(APP_JS.contains("找不到頻道 $1"));
+        assert!(APP_JS.contains("PERSIST_SESSION_KEY"));
+        assert!(APP_JS.contains("localStorage.setItem(PERSIST_SESSION_KEY"));
+        assert!(APP_JS.contains("localStorage.getItem(PERSIST_SESSION_KEY)"));
+        assert!(APP_JS.contains("function applyCueOverlay("));
+        assert!(APP_JS.contains("function applyCaptionVideoPreview("));
+        assert!(APP_JS.contains("package-preview-ecc"));
+        assert!(APP_JS.contains("tz_offset_minutes"));
         assert!(APP_JS.contains("renderPackageQr"));
         assert!(APP_JS.contains("fetchJson('/api/qr'"));
         assert!(APP_JS.contains("/captions`"));
@@ -327,18 +350,36 @@ mod tests {
             assert!(html.contains("id=\"preview-segments\""));
         }
         for needle in [
-            "function parseHls(",
-            "function parseDash(",
-            "#EXT-X-STREAM-INF",
-            "#EXT-X-ENDLIST",
-            "SegmentTemplate",
-            "DOMParser",
+            "OCPreviewParse",
+            "parseHls(",
+            "parseDash(",
             "renderDetails",
             "renderSegments",
             "preview-segments",
+            "ContentProtection",
             "playback is not available",
         ] {
             assert!(PREVIEW_JS.contains(needle), "preview.js is missing {needle:?}");
+        }
+        for needle in [
+            "function parseHls(",
+            "function parseDash(",
+            "#EXT-X-STREAM-INF",
+            "#EXT-X-MEDIA",
+            "#EXT-X-ENDLIST",
+            "#EXT-X-KEY",
+            "SegmentTemplate",
+            "SegmentTimeline",
+            "SegmentList",
+            "SegmentBase",
+            "BaseURL",
+            "ContentProtection",
+        ] {
+            assert!(PREVIEW_PARSE_JS.contains(needle), "preview-parse.js is missing {needle:?}");
+        }
+        for html in [PREVIEW_HLS_HTML, PREVIEW_DASH_HTML] {
+            assert!(html.contains("/ui/preview-parse.js"));
+            assert!(html.contains("/ui/preview.js"));
         }
         for label in [
             "Trigger Conditions",
@@ -353,7 +394,9 @@ mod tests {
             "Channel Captioning Preview",
             "QR code",
             "Caption Track",
-            "Import WebVTT / SRT file",
+            "Import WebVTT / SRT / SCC file",
+            "SCC (CEA-608)",
+            "Error correction",
             "Save Captions",
             "Clear Captions",
             "StartPreview",

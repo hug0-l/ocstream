@@ -61,11 +61,16 @@ package materialization and built-in SigV4 HTTP push; no media capture/encode pi
       programs, assets, schedules and channels, nested program editing (renditions, segments,
       materials, trigger conditions, audio tracks, drag/resize preview stage), encoder stream
       presets and validated codec editors, package variants / configuration / materialization /
-      per-variant playlists/manifests + master playlist, standards-compliant QR code preview
-      (`POST /api/qr`), real caption track upload (WebVTT/SRT/inline/cues) with timeline
-      preview dialog and `/live/captions/...` screen, structured recurring schedule events,
-      standalone HLS and MPEG-DASH preview pages with manifest parsing details and segment
-      fallback, editable Packages/outputs configuration, seven-tab editable Settings with an
+      per-variant playlists/manifests + master playlist (real per-variant ffmpeg transcoding to the
+      variant's configured resolution/bitrate/codec when a source exists), standards-compliant QR
+      code preview (`POST /api/qr`, ECC L/M/Q/H, versions 1..=40) with an error-correction selector,
+      real caption track upload (WebVTT with regions/settings/voice tags, SRT, SCC with basic
+      CEA-608 decoding, inline, cues JSON) with styled timeline preview dialog, optional same-origin
+      live HLS video preview and `/live/captions/...` screen, structured recurring schedule events
+      using the browser's local timezone offset, standalone HLS and MPEG-DASH preview pages with
+      shared manifest parsing (`preview-parse.js`: HLS variants + `EXT-X-MEDIA` alternate renditions;
+      DASH BaseURL, SegmentTemplate/Timeline, SegmentList, SegmentBase, multi-Period timelines and
+      `ContentProtection` DRM detection) and segment/variant fallback, editable Packages/outputs configuration, seven-tab editable Settings with an
       English / Traditional Chinese (`zh-Hant`) language selector (`localStorage`) including
       dynamic toasts/statuses/tooltips, real configuration import/export, real asset upload and
       real `POST /api/command` Protocol Console
@@ -78,9 +83,13 @@ package materialization and built-in SigV4 HTTP push; no media capture/encode pi
       rollback + `500` on save failure
 - [x] Schedule executor: `AppState::tick_schedules(now_ms)` starts due `Waiting` channels
       (`fired` for one-off schedules; recurring `daily`/`weekly`/`monthly` schedules honor
-      `weekdays` (S M T W T F S), event-time windows (`time_start`..`time_end`), month-end anchors
-      (`month_day`), `range_start_ms`/`range_end_ms` and `end_ms`, skipping non-matching days and
-      missed windows before re-arming), runs inside the
+      `weekdays` (S M T W T F S), local event-time windows (`time_start`..`time_end`, including
+      overnight windows) and weekday/month-end matching evaluated in the schedule's local wall
+      clock via persisted `tz_offset_minutes` (east of UTC, default 0 for legacy schedules),
+      month-end anchors (`month_day`), `range_start_ms`/`range_end_ms` and `end_ms`, skipping
+      non-matching days and missed windows before re-arming; monthly recurrences apply `weekdays`
+      as an extra filter on the anchor day so months whose anchor falls on another weekday are
+      skipped), runs inside the
       non-blocking 200 ms `serve` loop, and is exposed deterministically as `POST /api/schedules/tick`
 - [x] CLI: `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, plus the hidden
       internal `worker --kind program|encode|preview --channel <id> [--id <guid>]` child loop
@@ -191,19 +200,19 @@ and return HTML, JavaScript and CSS instead.
 | PUT | `/api/packages/{id}/variants/{vid}` | partial variant fields | 200 | `{"ok":true,"variant":{...},"package":{...}}` |
 | DELETE | `/api/packages/{id}/variants/{vid}` | – | 200 | `{"ok":true,"id":vid,"removed":{...},"package":{...}}` |
 | POST | `/api/packages/{id}/variants/{vid}/copy` | – | 201 | `{"ok":true,"variant":{...},"package":{...}}` |
-| POST | `/api/channels/{id}/preview` | ignored | 200 | `{"ok":true,"channel_id":1,"preview":{"channel_id","machine_id":"local","captioning":bool,"video_stream","audio_stream","program","source","path":"/live/captions/local/1","hash":"#/live/captions/local/1","cue_source":"channel\|generated\|none","cue_count":N,"captions":[{"start_ms","end_ms","text"}]}}` (read-only; stored `caption_cues` win, captioning-enabled channels without cues fall back to generated samples) |
-| GET | `/api/channels/{id}/captions` | – | 200 | `{"ok":true,"channel_id":1,"captioning":bool,"count":N,"cues":[{"start_ms","end_ms","text"}]}` |
-| PUT/POST | `/api/channels/{id}/captions` | `{"content":"WEBVTT… / 1\\n00:00:00,500 --> … / inline lines / JSON","format"?:"vtt\|srt\|inline\|cues"}` or `{"cues":[…]}` | 200 | `{"ok":true,"channel_id":1,"count":N,"cues":[…],"channel":{...}}` (invalid or empty caption input is `400`; at most 500 cues, 500 chars per cue) |
+| POST | `/api/channels/{id}/preview` | ignored | 200 | `{"ok":true,"channel_id":1,"preview":{"channel_id","machine_id":"local","captioning":bool,"video_stream","audio_stream","program","source","path":"/live/captions/local/1","hash":"#/live/captions/local/1","cue_source":"channel\|generated\|none","cue_count":N,"captions":[{"start_ms","end_ms","text","settings","region","speaker"}],"preview_available":bool,"preview_url":null\|"/channels/1/live/index.m3u8","preview_message":"..."}}` (read-only; stored `caption_cues` win, captioning-enabled channels without cues fall back to generated samples; `preview_url` is present when the channel media-pipeline output directory contains `index.m3u8`) |
+| GET | `/api/channels/{id}/captions` | - | 200 | `{"ok":true,"channel_id":1,"captioning":bool,"count":N,"cues":[{"start_ms","end_ms","text","settings","region","speaker"}]}` |
+| PUT/POST | `/api/channels/{id}/captions` | `{"content":"WEBVTT... / SRT / Scenarist_SCC... / inline lines / cues JSON","format"?:"vtt\|srt\|scc\|inline\|cues"}` or `{"cues":[...]}` | 200 | `{"ok":true,"channel_id":1,"count":N,"cues":[...],"channel":{...}}` (WebVTT cue settings/regions/voice tags preserved as `settings`/`region`/`speaker`; SCC basic CEA-608 text decoded; invalid or empty caption input is `400`; at most 500 cues, 500 chars per cue) |
 | DELETE | `/api/channels/{id}/captions` | – | 200 | `{"ok":true,"channel_id":1,"count":0,"cues":[],"channel":{...}}` |
-| POST | `/api/qr` | `{"text":"http://…/preview/hls.html?stream=…"}` (1..=271 bytes) | 200 | `{"ok":true,"payload","ecc":"L","version":1..=10,"size":17+4*version,"mask":0..=7,"modules":["0101…",…],"svg":"<svg …>"}` — standards-compliant QR Code (byte mode, ECC L, Reed–Solomon + masking); never mutates state |
+| POST | `/api/qr` | `{"text":"http://.../preview/hls.html?stream=...","ecc"?:"L\|M\|Q\|H"}` (up to 2953 bytes at ECC L / version 40) | 200 | `{"ok":true,"payload","ecc":"L..H","version":1..=40,"size":17+4*version,"mask":0..=7,"utf8_eci":bool,"encoding":"iso-8859-1"\|"utf-8","modules":["0101...",...],"svg":"<svg ...>"}` - standards-compliant QR Code (byte mode, all ECC levels L/M/Q/H, versions 1..=40, Reed-Solomon + masking, UTF-8 ECI assignment 26 for non-ASCII payloads); never mutates state |
 | DELETE | `/api/programs/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | GET | `/api/assets` | – | 200 | `{"assets":[{"name":"...","size":N}]}` |
 | POST | `/api/assets` | `{"name":"logo.png","content_base64":"..."}` | 201 | `{"ok":true,"asset":{"name":"logo.png","size":N}}` |
 | DELETE | `/api/assets/{name}` | – | 200 | `{"ok":true,"name":"logo.png"}` |
-| GET | `/api/schedules` | – | 200 | `{"schedules":[{"id","channel_id","start_ms","end_ms","note","fired","recurrence","weekdays","month_day","range_start_ms","range_end_ms","time_start","time_end","title"}]}` |
-| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"...", "recurrence"?:"once\|daily\|weekly\|monthly", "weekdays"?:[1,3,5], "month_day"?:1..31, "end_ms"?:…, "range_start_ms"?:…, "range_end_ms"?:…, "time_start"?:"09:00", "time_end"?:"10:00", "title"?:"…"}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` (new schedule has `"fired":false`, `"recurrence":"once"` by default; monthly schedules anchor `month_day` from `start_ms`; `end_ms <= start_ms` or `range_end_ms < range_start_ms` is `400` `"invalid range…"`) |
+| GET | `/api/schedules` | - | 200 | `{"schedules":[{"id","channel_id","start_ms","end_ms","note","fired","recurrence","weekdays","month_day","tz_offset_minutes","range_start_ms","range_end_ms","time_start","time_end","title"}]}` |
+| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"...", "recurrence"?:"once\|daily\|weekly\|monthly", "weekdays"?:[1,3,5], "month_day"?:1..31, "tz_offset_minutes"?:-840..840, "end_ms"?:..., "range_start_ms"?:..., "range_end_ms"?:..., "time_start"?:"09:00", "time_end"?:"10:00", "title"?:"..."}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` (new schedule has `"fired":false`, `"recurrence":"once"` by default, `tz_offset_minutes` defaults to `0` (UTC); monthly schedules anchor `month_day` from the local date of `start_ms`; `end_ms <= start_ms`, `range_end_ms < range_start_ms` or out-of-range timezone offset is `400`) |
 | POST | `/api/schedules/{id}` | partial event fields (same keys as create plus `fired`) | 200 | `{"ok":true,"id":1,"schedule":{...}}` (existing `PUT /api/schedules/{id}` remains `405`) |
-| POST | `/api/schedules/tick` | optional `{"now_ms":1700000000000}` (empty body/`null`/omitted = current epoch ms) | 200 | `{"ok":true,"now_ms":N,"started":[channel ids]}` (one-off schedules set `fired`; recurring schedules run only on matching recurrence days/weekdays, skip missed event-time windows, skip forward to `range_start_ms`, and advance `start_ms` to the next occurrence until `end_ms`/`range_end_ms` is exceeded) |
+| POST | `/api/schedules/tick` | optional `{"now_ms":1700000000000}` (empty body/`null`/omitted = current epoch ms) | 200 | `{"ok":true,"now_ms":N,"started":[channel ids]}` (one-off schedules set `fired`; recurring schedules run only on matching recurrence days/weekdays/wall-clock windows in `tz_offset_minutes`, apply `weekdays` as an extra anchor-day filter for monthly recurrence, skip missed event-time and overnight windows, skip forward to `range_start_ms`, and advance `start_ms` to the next occurrence until `end_ms`/`range_end_ms` is exceeded) |
 | DELETE | `/api/schedules/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | GET | `/api/settings` | – | 200 | `{"settings":{...seven tab objects...}}` |
 | POST | `/api/settings` | partial (or `{"settings":{...}}`) settings patch | 200 | `{"ok":true,"settings":{...}}` |
@@ -218,9 +227,10 @@ and return HTML, JavaScript and CSS instead.
 | GET | `/ui/style.css` | – | 200 | Web GUI stylesheet (`text/css; charset=utf-8`), `style.css` |
 | GET | `/preview/hls.html` | optional `?stream=/packages/<id>/index.m3u8` | 200 | Standalone HLS preview page (`text/html`), same-origin `preview.js`/`preview.css` only |
 | GET | `/preview/dash.html` | optional `?stream=/packages/<id>/manifest.mpd` | 200 | Standalone MPEG-DASH preview page (`text/html`) |
-| GET | `/ui/preview.js`, `/ui/preview.css` | – | 200 | Shared standalone-preview script / stylesheet |
-| GET | `/live/captions/{machine_id}/{channel_id}` | – | 200 | Serves the embedded SPA document for the in-app `#/live/captions/{machine_id}/{channel_id}` captioning preview screen (other methods `405`) |
-| GET | `/packages/{id}/{file}` or `/packages/{id}/variants/{vid}/{file}` | – | 200 | Materialized package/variant artifact (`index.m3u8` `application/vnd.apple.mpegurl`, `master.m3u8`, `manifest.mpd` `application/dash+xml`, `.ts` `video/mp2t`, `.mp4`, `.m4s`, `descriptor.json`); each path segment must be allow-listed (max depth 3), traversal/unknown files `404`, non-GET `405` |
+| GET | `/ui/preview-parse.js`, `/ui/preview.js`, `/ui/preview.css` | - | 200 | Shared standalone-preview HLS/DASH manifest parser (`OCPreviewParse`: HLS `EXT-X-MEDIA` alternate renditions, DASH BaseURL/SegmentTemplate/Timeline/SegmentList/SegmentBase/multi-Period/DRM) / page script / stylesheet |
+| GET | `/live/captions/{machine_id}/{channel_id}` | - | 200 | Serves the embedded SPA document for the in-app `#/live/captions/{machine_id}/{channel_id}` captioning preview screen (other methods `405`) |
+| GET | `/packages/{id}/{file}` or `/packages/{id}/variants/{vid}/{file}` | - | 200 | Materialized package/variant artifact (`index.m3u8` `application/vnd.apple.mpegurl`, `master.m3u8`, `manifest.mpd` `application/dash+xml`, `.ts` `video/mp2t`, `.mp4`, `.m4s`, `descriptor.json`); each path segment must be allow-listed (max depth 3), traversal/unknown files `404`, non-GET `405` |
+| GET | `/channels/{id}/live/{file}` | - | 200 | Same-origin live channel HLS preview artifact (`index.m3u8` `application/vnd.apple.mpegurl`, `.ts` `video/mp2t`, `.m4s`, `.mp4`) read from the channel's media-pipeline output directory (default `data/channels/<id>`); missing files/unknown channels `404`, non-GET `405` |
 
 `GET /api/snmp` returns the current SNMP agent configuration (`snmp`), the placeholder/configurable
 OID map (`snmp_oids`, same shape as the `gen-config` `snmp_oids` section), a combined `valid`
@@ -330,13 +340,14 @@ Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/complete"
   `{"id","name","package_type","channel_id","config","variants":[...]}` and `packages.next_variant_id`
   keeps variant ids monotonic; each encoder item is `{"id","name","encoder_type","streams":[...]}`
   with `encoders.next_stream_id`), `schedules` (with `fired`, `recurrence`, `weekdays`,
-  `month_day`, `end_ms`, `range_start_ms`, `range_end_ms`, `time_start`, `time_end`, `title`),
+  `month_day`, `tz_offset_minutes`, `end_ms`, `range_start_ms`, `range_end_ms`, `time_start`, `time_end`, `title`),
   `next_schedule_id`, `settings`, `outputs` (including `region`), `snmp` and `oids`. Asset bytes,
   materialized package files and the last push state are not included. A state document written
   before `packages`/`encoders`/`region`/variant/schedule-event fields existed still loads: missing
   `packages` or `encoders` is an empty store, missing `variants` is `[]`, missing event fields
   default to a one-off activation (`recurrence: "once"`, `weekdays: []`, null `month_day` and
-  bounds/title; monthly schedules derive `month_day` from `start_ms`), missing channel
+  bounds/title; monthly schedules derive `month_day` from the local date of `start_ms`, and
+  missing `tz_offset_minutes` defaults to `0` for legacy UTC schedules), missing channel
   `caption_cues` is `[]`, and missing `outputs.region` defaults to `us-east-1`.
 - **Load:** `AppState::load_or_new(path)` returns fresh defaults bound to `path` if the file is
   missing. An unreadable file, malformed JSON, unsupported `format_version`, wrong field types,
@@ -367,6 +378,23 @@ Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/complete"
   `tick_schedules(current epoch ms)` (saving when a channel started), then accepts one pending
   connection and handles it in blocking mode, or sleeps 200 ms on `WouldBlock`. Schedules therefore
   fire while the server is idle. `serve-ws` does not tick schedules.
+- `GET /api/qr` never mutates state. Packages with variants produce a `master.m3u8` carrying the computed `BANDWIDTH`/`CODECS` attributes for each variant; per-variant materialization transcodes via ffmpeg to the variant's configured `width`/`height`, `video_bitrate_kbps` (or `bandwidth_bps`) and `video_codec` (`h264`/`hevc`/`av1`, `copy:true`/`transcode:false` opts out to remux) using `-vf scale`, `-b:v`, `-c:v` and AAC audio, falling back to placeholder files only when no readable source exists.
+- **Schedule executor:** recurring occurrences are computed in the schedule's local wall clock
+  (`start_ms + tz_offset_minutes`); `weekdays` filters daily/weekly recurrences and, for monthly
+  recurrences, additionally requires the anchor day (`month_day`, clamped to month end) to fall on
+  one of the listed local weekdays, skipping months that do not match. Event-time windows are
+  inclusive at `time_start` and exclusive past `time_end`; an end at or before the start wraps past
+  local midnight (for example 22:00-02:00). Legacy schedules without `tz_offset_minutes` remain UTC.
+- The standalone preview pages load `/ui/preview-parse.js` (same-origin) for manifest parsing:
+  HLS variants and `#EXT-X-MEDIA` alternate renditions, media segments/encryption/playlist type;
+  DASH `BaseURL` chains, `SegmentTemplate` (duration + `SegmentTimeline`), `SegmentList`,
+  `SegmentBase`/`Initialization` ranges, multi-`Period` timelines and generic
+  `ContentProtection` DRM detection displayed in the details panel, with raw manifest and fallback
+  messages when native playback is unavailable.
+- `GET /api/channels/{id}/preview` reports `preview_available`/`preview_url` (`/channels/{id}/live/index.m3u8`)
+  when the channel's output directory has a live `index.m3u8`; the captioning dialog and screen bind
+  that same-origin playlist to their video element and show a clear note when the browser cannot
+  play HLS natively. WebVTT cue settings/regions/voice tags position and style the preview overlay.
 - **`POST /api/schedules/tick`:** deterministic trigger for tests and GUI refresh. Body is optional:
   `{"now_ms": <non-negative integer>}` (numeric strings accepted; `null`/omitted/empty body use the
   current epoch milliseconds). Returns `{"ok":true,"now_ms":N,"started":[...channel ids...]}`.
@@ -396,9 +424,13 @@ are copied.
 ### Auth gate and shell
 
 - **Sign In** (`#/signin`): client-side gate with `Username`, `Password`, `Remember Me` and `Sign In`.
-  Only `admin` with any non-empty password is accepted; the local session lives in `sessionStorage`
-  (`ocstream.demo.session`) and `Remember Me` keeps only the username for the tab. Signed-out visits
-  to any `#/live/*` route redirect to `#/signin`.
+  Only `admin` with any non-empty password is accepted; the local session is stored in
+  `sessionStorage` (`ocstream.demo.session`) and mirrored to `localStorage`
+  (`ocstream.demo.session.persist`, 8-hour expiry, cleared on Log Out) so opening the
+  `/live/captions/...` route in a new tab stays signed in and resumes the caption screen without
+  another login; `Remember Me` keeps only the username for the tab/remembered account. Signed-out
+  visits to any `#/live/*` route redirect to `#/signin`, keeping the intended route and resuming
+  it after sign-in.
 - **Top bar**: own SVG logo, product/service/version, ON AIR tally, live worker badge
   (`active / total`), connection pill, language selector (`English` / `繁體中文`, stored in
   `localStorage`), account menu (`Change Password`, `Log Out`) and overflow menu
@@ -417,9 +449,9 @@ are copied.
 | Sources | `/api/sources` (GET/POST/PUT/DELETE) | Real CRUD: source list, `Configure Source` form (Name, Source type SDI/TS/RTMP/SRT/NDI/ST2110, URL, JSON config) for create and edit, `Source Statistics`, `Remove Source`, descriptor preview, and `Audio Tracks` / `Text Tracks` lists stored in the source config (`audio_tracks` / `text_tracks`) with add and remove actions |
 | Programs | `/api/programs` (GET/POST/PUT/DELETE), `/api/programs/{id}/copy`, segment conditions + audio-track routes, `/api/assets` | Real CRUD plus nested depth editor: program list and `Configure Program` form on the left, `Copy Program` / `Remove Program`, and a `Program → Rendition → Segment → Material` tree with add/edit/copy/remove and up/down reorder for every level. `Rendition` dialog edits audio tracks (name, language, channels, description); `Trigger Conditions` dialog edits start/end condition type, value and offset (`PUT …/conditions`); segment detail shows an own 16:9 preview stage with draggable/resizable material layers (guides + labels toggles, geometry persisted through `PUT /api/programs/{id}`), a `Materials` layer list, and the `Resource Browser` modal backed by `GET /api/assets` (filter by kind/name, metadata preview, upload shortcut, select) |
 | Encoders | `/api/encoders` (GET/POST/PUT/DELETE, copy, streams CRUD, presets) + `/api/workers` | Encoder list and detail (`Configure Encoder`, `Copy Encoder`, `Remove Encoder`) plus a `Streams` panel with the `Add a new stream.` preset menu (each built-in preset, `Custom Stream`, `All Presets`), a streams table (codec/profile/resolution, bitrate + rate control + GOP, audio summary) and `Edit` / `Duplicate` / `Remove` actions. `Configure Stream` exposes real H.264 / HEVC / AV1 + AAC / Opus / MP3 / AC-3 fields with client + server validation; live worker counts and per-channel slots stay in the `Workers` panel |
-| Packages | `/api/packages` (+ variants, copy, materialize, materialization, preview), `POST /api/qr` and `/api/outputs/config` | Package list and detail with `Edit Package` / `Copy Package` / `Remove Package` / `Preview Package`, a `Variants` panel (add, edit, duplicate, remove variants with rendition, video/audio streams and JSON config), a `Package configuration` JSON editor saved through `PUT /api/packages/{id}`, and a `Materialization status` card (`Materialize`, `Refresh status`, files on disk, master playlist, per-variant materialized counter). `Preview Package` shows the selected variant (or `All variants (default)` → master playlist when present) with its actual top-level/master/variant URL, copy/open actions, files and a standards-compliant QR code rendered on canvas from `POST /api/qr`. The existing Outputs Mode/Bucket/Endpoint/Access key/Secret key editor with `Validate` / `Save` / `Reset` remains below |
-| Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete\|preview}`, `/api/channels/{id}/captions`, `/api/packages` | Machine/channel list, detail pane with state badge, worker chips, lifecycle actions enabled only for the legal next action, `Configure Channel` (create and edit all metadata fields; Packages bundle list with add/remove chips backed by the package list), `Schedule Channel Activation`, `Captioning Preview` dialog (URL copy/open, caption track import/edit, `StartPreview`, timeline and cues), live `Program` tab and `Packages` tab listing packages attached to the channel with `Preview Package`, `Open Packages Screen` and schedule shortcut |
-| Captions screen | `POST /api/channels/{id}/preview`, `/api/channels/{id}/captions`, route `/live/captions/{machine}/{channel}` (and hash `#/live/captions/local/{id}`) | In-app captioning preview: `StartPreview`, mute toggle, progress bar, 16:9 stage with live caption overlays cycled from the stored/generated preview cues, clickable cue list and `Back to Channel`; the path route is served by the embedded SPA shell |
+| Packages | `/api/packages` (+ variants, copy, materialize, materialization, preview), `POST /api/qr` and `/api/outputs/config` | Package list and detail with `Edit Package` / `Copy Package` / `Remove Package` / `Preview Package`, a `Variants` panel (add, edit, duplicate, remove variants with rendition, video/audio streams and JSON config), a `Package configuration` JSON editor saved through `PUT /api/packages/{id}`, and a `Materialization status` card (`Materialize`, `Refresh status`, files on disk, master playlist, per-variant materialized counter). `Preview Package` shows the selected variant (or `All variants (default)` → master playlist when present) with its actual top-level/master/variant URL, copy/open actions, files and a standards-compliant QR code rendered on canvas from `POST /api/qr`. The existing Outputs Mode/Bucket/Endpoint/Access key/Secret key editor with `Validate` / `Save` / `Reset` remains below | Per-variant ffmpeg transcoding targets the variant config resolution/bitrate/codec when a source is present; the QR canvas has an Error correction selector (L/M/Q/H).
+| Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete\|preview}`, `/api/channels/{id}/captions`, `/api/packages` | Machine/channel list, detail pane with state badge, worker chips, lifecycle actions enabled only for the legal next action, `Configure Channel` (create and edit all metadata fields; Packages bundle list with add/remove chips backed by the package list), `Schedule Channel Activation`, `Captioning Preview` dialog (URL copy/open, caption track import/edit, `StartPreview`, timeline and cues), live `Program` tab and `Packages` tab listing packages attached to the channel with `Preview Package`, `Open Packages Screen` and schedule shortcut | Caption import accepts WebVTT (regions/settings/voice tags), SRT, SCC (CEA-608), inline text and cues JSON; the preview dialog styles cues from WebVTT settings/regions and binds a same-origin live HLS video preview when the channel exposes one.
+| Captions screen | `POST /api/channels/{id}/preview`, `/api/channels/{id}/captions`, route `/live/captions/{machine}/{channel}` (and hash `#/live/captions/local/{id}`) | In-app captioning preview: `StartPreview`, mute toggle, progress bar, 16:9 stage with live caption overlays cycled from the stored/generated preview cues, clickable cue list and `Back to Channel`; the path route is served by the embedded SPA shell | When the channel has a live HLS preview playlist the video element is bound to `/channels/{id}/live/index.m3u8` with a clear browser-playback note; otherwise captions cycle on the stage using stored/generated cues.
 | Workers | `/api/workers` | Diagnostics copy of the worker counts and grouped per-channel rows |
 | SNMP | `/api/snmp` | Agent, community, trap destination, enterprise base, OID count and validation status; if a server answers 404 the panel shows "route absent" |
 | Protocol Console | `POST /api/command` | Slide-in diagnostics drawer that sends the request envelope to the server's protocol handler over same-origin HTTP and shows the real reply frame and error envelopes; the standalone WebSocket listener is available via `ocstream serve-ws <port>` |
@@ -656,7 +688,7 @@ OIDs strictly beneath the configured base.
 - UI depth feature tests (`tests/ui_features_test.rs`): program tree persistence with conditions
   and audio-track routes (`ProgramStore::copy`, nested rendition/segment/material payloads),
   encoder CRUD / presets / custom + all-presets streams / validation / snapshot reload, package
-  variants CRUD + copy + materialization status + preview + `/packages/…` artifact serving +
+  variants CRUD + copy + materialization status + preview + `/packages/...` artifact serving +
   standalone preview pages + `/live/captions/...` route, structured schedule events (weekdays,
   ranges, titles, edit route, daily/weekly/monthly recurrence tick re-arming and exhaustion,
   legacy state load), the read-only channel captioning preview route, and the follow-up tests in
@@ -668,6 +700,14 @@ OIDs strictly beneath the configured base.
   cues parsing via `/api/channels/{id}/captions` and preview cue source switching, and every
   extended protocol command for captions, encoders/streams, package variants and program-depth
   entities including periodic state-file persistence;
+- final follow-up tests (`tests/followup2_test.rs`): non-zero UTC offsets with overnight/missed
+  windows and legacy UTC default, monthly anchor-day weekday filtering, QR ECC L/M/Q/H with
+  UTF-8 ECI and versions up to 40 via HTTP + protocol, SCC import + WebVTT metadata captions +
+  live channel preview playlist route and `preview_available` fields, per-variant ffmpeg ladder
+  transcoding checked with ffprobe and decode-to-null (skipped when ffmpeg is unavailable),
+  structured `AddSchedule`/`UpdateSchedule`/`UpdateCalendarEvent` and package materialize/
+  preview/QR protocol commands with persistence, plus `tests/preview_parse_test.js` fixture
+  assertions run through Node (and `node --check` on app/preview scripts);
 - Web GUI alignment tests in `src/ui.rs`: the left navigation keeps the five workspace
   destinations in order (`Sources`, `Programs`, `Encoders`, `Packages`, `Channels`) followed by
   `Workers` / `SNMP` / `Protocol Console`; all seven screen sections exist; the Sign In gate,
@@ -675,9 +715,11 @@ OIDs strictly beneath the configured base.
   order) and the reference port map labels appear in `index.html`; no statically disabled
   placeholder controls, no `Planned`/`not available in this build`/`Save (demo)` copy, and
   functional form/control IDs exist for sources, programs, assets, schedules, settings, channel
-  metadata, outputs save/preview and encoder streams; `app.js` implements the `sessionStorage`
-  auth gate, hash routes, modal dialogs, real CRUD handlers, export/import/log actions, validation,
-  the `POST /api/command` console and same-origin-only `fetchJson(...)` calls;
+  metadata, outputs save/preview and encoder streams; `app.js` implements the persistent
+  `sessionStorage` + `localStorage` auth gate, dynamic zh-Hant rewrites for statuses/errors,
+  same-origin live preview binding, WebVTT overlay styling, hash routes, modal dialogs, real CRUD
+  handlers, export/import/log actions, validation, the `POST /api/command` console and
+  same-origin-only `fetchJson(...)` calls;
 - embedded-asset tests proving the UI references no external URLs, fonts, CDNs or `WebSocket`
   dialing (vanilla same-origin `fetch` only);
 - CLI integration tests for `version`, usage errors, `gen-config` output validation and `serve`

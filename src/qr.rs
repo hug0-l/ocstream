@@ -1,12 +1,13 @@
 //! Standards-compliant QR Code (Model 2) encoder — pure std, byte mode.
 //!
-//! Supports error-correction level **L** for versions 1..=10 (up to 271 bytes
-//! per symbol), which covers preview URLs produced by this service. The
-//! encoder performs the complete ISO/IEC 18004 pipeline: byte-mode data
-//! encoding, Reed–Solomon error correction over GF(256) (primitive polynomial
-//! `0x11D`), block interleaving, function patterns (finders, separators,
-//! timing, alignment, dark module, version info for versions >= 7), all eight
-//! data masks with penalty-based selection, and BCH(15,5) format information.
+//! Supports all four error-correction levels (L/M/Q/H) and versions 1..=40
+//! (21x21 .. 177x177 modules; up to 2953 bytes at version 40-L). The encoder
+//! performs the complete ISO/IEC 18004 pipeline: byte-mode data encoding with
+//! an optional UTF-8 ECI (assignment 26) header for non-ASCII payloads,
+//! Reed–Solomon error correction over GF(256) (`0x11D`), block interleaving,
+//! function patterns (finders, separators, timing, alignment, dark module,
+//! version info for versions >= 7), all eight data masks with penalty-based
+//! selection, and BCH(15,5) format information.
 //!
 //! Output is a module matrix (`modules[y][x]`, `true` = dark) plus helper
 //! renderers for a `0`/`1` string matrix and an SVG document. No external
@@ -14,28 +15,106 @@
 
 use std::fmt;
 
-/// Error-correction level used by this encoder (`L`, ~7% recovery).
+/// Default error-correction level (`L`, ~7% recovery).
 pub const ECC_LEVEL: &str = "L";
-/// Highest supported symbol version (40x40 modules).
-pub const MAX_VERSION: u8 = 10;
-/// Largest byte payload that fits version 10-L in byte mode (271 bytes).
-pub const MAX_BYTES: usize = 271;
+/// Highest supported symbol version (177x177 modules).
+pub const MAX_VERSION: u8 = 40;
+/// Largest ASCII byte payload that fits version 40-L in byte mode (2953 bytes).
+pub const MAX_BYTES: usize = 2953;
+
+/// QR error-correction level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ecc {
+    L,
+    M,
+    Q,
+    H,
+}
+
+impl Ecc {
+    pub const ALL: [Ecc; 4] = [Ecc::L, Ecc::M, Ecc::Q, Ecc::H];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Ecc::L => "L",
+            Ecc::M => "M",
+            Ecc::Q => "Q",
+            Ecc::H => "H",
+        }
+    }
+
+    /// Case-insensitive parse of `L`/`M`/`Q`/`H` (also accepts `low`/`medium`/
+    /// `quartile`/`high`).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "l" | "low" => Some(Ecc::L),
+            "m" | "medium" => Some(Ecc::M),
+            "q" | "quartile" => Some(Ecc::Q),
+            "h" | "high" => Some(Ecc::H),
+            _ => None,
+        }
+    }
+
+    fn table_index(self) -> usize {
+        match self {
+            Ecc::L => 0,
+            Ecc::M => 1,
+            Ecc::Q => 2,
+            Ecc::H => 3,
+        }
+    }
+
+    /// Two-bit format-information value (ISO/IEC 18004 Table 12).
+    fn format_bits(self) -> u32 {
+        match self {
+            Ecc::L => 0b01,
+            Ecc::M => 0b00,
+            Ecc::Q => 0b11,
+            Ecc::H => 0b10,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_format_bits(bits: u32) -> Option<Self> {
+        match bits & 0b11 {
+            0b01 => Some(Ecc::L),
+            0b00 => Some(Ecc::M),
+            0b11 => Some(Ecc::Q),
+            0b10 => Some(Ecc::H),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Ecc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Why a payload could not be encoded as a QR symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QrError {
     Empty,
-    TooLong { bytes: usize, max: usize },
+    TooLong {
+        bytes: usize,
+        ecc: &'static str,
+        max: usize,
+    },
+    UnknownEcc(String),
 }
 
 impl fmt::Display for QrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             QrError::Empty => f.write_str("QR payload must not be empty"),
-            QrError::TooLong { bytes, max } => write!(
+            QrError::TooLong { bytes, ecc, max } => write!(
                 f,
-                "QR payload is {bytes} bytes; version {MAX_VERSION}-{ECC_LEVEL} supports at most {max} bytes"
+                "QR payload is {bytes} bytes; version {MAX_VERSION}-{ecc} supports at most {max} bytes"
             ),
+            QrError::UnknownEcc(text) => {
+                write!(f, "unsupported QR error-correction level '{text}' (use L, M, Q or H)")
+            }
         }
     }
 }
@@ -46,11 +125,14 @@ impl std::error::Error for QrError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QrCode {
     pub version: u8,
+    pub ecc: Ecc,
     pub size: usize,
     /// `modules[y][x]`, `true` = dark. Does not include the quiet zone.
     pub modules: Vec<Vec<bool>>,
     /// Mask pattern 0..=7 selected by the penalty score.
     pub mask: u8,
+    /// Whether a UTF-8 ECI (assignment 26) header was emitted.
+    pub utf8_eci: bool,
 }
 
 impl QrCode {
@@ -93,29 +175,63 @@ impl QrCode {
             }
         }
         format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pixels}\" height=\"{pixels}\" viewBox=\"0 0 {pixels} {pixels}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR code version {version}\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/><path fill=\"#0b111a\" d=\"{path}\"/></svg>",
-            version = self.version
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pixels}\" height=\"{pixels}\" viewBox=\"0 0 {pixels} {pixels}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR code version {version} error correction {ecc}\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/><path fill=\"#0b111a\" d=\"{path}\"/></svg>",
+            version = self.version,
+            ecc = self.ecc.as_str()
         )
     }
 }
+
+/// ECC codewords per block for versions 0..=40 (index 0 is a placeholder).
+const ECC_CODEWORDS_PER_BLOCK: [[i16; 41]; 4] = [
+    // L
+    [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    // M
+    [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+    // Q
+    [-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    // H
+    [-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+];
+
+/// Number of error-correction blocks for versions 0..=40 (index 0 placeholder).
+const NUM_ERROR_CORRECTION_BLOCKS: [[i16; 41]; 4] = [
+    // L
+    [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+    // M
+    [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+    // Q
+    [-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+    // H
+    [-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81],
+];
 
 #[derive(Debug, Clone, Copy)]
 struct VersionInfo {
     total_codewords: usize,
     ecc_per_block: usize,
-    group1_blocks: usize,
-    group1_data: usize,
-    group2_blocks: usize,
-    group2_data: usize,
+    blocks: usize,
 }
 
 impl VersionInfo {
     fn data_codewords(&self) -> usize {
-        self.group1_blocks * self.group1_data + self.group2_blocks * self.group2_data
+        self.total_codewords - self.ecc_per_block * self.blocks
     }
 
-    fn blocks(&self) -> usize {
-        self.group1_blocks + self.group2_blocks
+    /// Data-codeword lengths per block: `(short_count, short_len, long_count, long_len)`.
+    fn block_layout(&self) -> (usize, usize, usize, usize) {
+        let short_total = self.total_codewords / self.blocks;
+        let long_count = self.total_codewords % self.blocks;
+        let short_count = self.blocks - long_count;
+        let short_data = short_total - self.ecc_per_block;
+        (short_count, short_data, long_count, short_data + 1)
+    }
+
+    /// Byte-mode payload capacity for `eci` (UTF-8 ECI header) payloads.
+    fn capacity_bytes(version: u8, info: &VersionInfo, eci: bool) -> usize {
+        let data_bits = info.data_codewords() * 8;
+        let overhead = 4 + Self::count_bits(version) + if eci { 12 } else { 0 };
+        data_bits.saturating_sub(overhead) / 8
     }
 
     fn count_bits(version: u8) -> usize {
@@ -125,84 +241,104 @@ impl VersionInfo {
             16
         }
     }
-
-    fn capacity_bytes(version: u8, info: &VersionInfo) -> usize {
-        let bits = info.data_codewords() * 8;
-        let overhead = 4 + Self::count_bits(version);
-        (bits - overhead) / 8
-    }
 }
 
-/// Error-correction level L block table for versions 1..=10.
-fn version_info(version: u8) -> Option<VersionInfo> {
-    let info = match version {
-        1 => VersionInfo { total_codewords: 26, ecc_per_block: 7, group1_blocks: 1, group1_data: 19, group2_blocks: 0, group2_data: 0 },
-        2 => VersionInfo { total_codewords: 44, ecc_per_block: 10, group1_blocks: 1, group1_data: 34, group2_blocks: 0, group2_data: 0 },
-        3 => VersionInfo { total_codewords: 70, ecc_per_block: 15, group1_blocks: 1, group1_data: 55, group2_blocks: 0, group2_data: 0 },
-        4 => VersionInfo { total_codewords: 100, ecc_per_block: 20, group1_blocks: 1, group1_data: 80, group2_blocks: 0, group2_data: 0 },
-        5 => VersionInfo { total_codewords: 134, ecc_per_block: 26, group1_blocks: 1, group1_data: 108, group2_blocks: 0, group2_data: 0 },
-        6 => VersionInfo { total_codewords: 172, ecc_per_block: 18, group1_blocks: 2, group1_data: 68, group2_blocks: 0, group2_data: 0 },
-        7 => VersionInfo { total_codewords: 196, ecc_per_block: 20, group1_blocks: 2, group1_data: 78, group2_blocks: 0, group2_data: 0 },
-        8 => VersionInfo { total_codewords: 242, ecc_per_block: 24, group1_blocks: 2, group1_data: 97, group2_blocks: 0, group2_data: 0 },
-        9 => VersionInfo { total_codewords: 292, ecc_per_block: 30, group1_blocks: 2, group1_data: 116, group2_blocks: 0, group2_data: 0 },
-        10 => VersionInfo { total_codewords: 346, ecc_per_block: 18, group1_blocks: 2, group1_data: 68, group2_blocks: 2, group2_data: 69 },
-        _ => return None,
+/// Number of data modules (raw bits) available in a symbol of `version`.
+fn num_raw_data_modules(version: u8) -> usize {
+    let v = usize::from(version);
+    let mut result = (16 * v + 128) * v + 64;
+    if v >= 2 {
+        let num_align = v / 7 + 2;
+        result -= (25 * num_align - 10) * num_align - 55;
+        if v >= 7 {
+            result -= 36;
+        }
+    }
+    result
+}
+
+fn version_info(version: u8, ecc: Ecc) -> Option<VersionInfo> {
+    if !(1..=MAX_VERSION).contains(&version) {
+        return None;
+    }
+    let idx = usize::from(version);
+    let table = ecc.table_index();
+    let ecc_per_block = ECC_CODEWORDS_PER_BLOCK[table][idx];
+    let blocks = NUM_ERROR_CORRECTION_BLOCKS[table][idx];
+    if ecc_per_block <= 0 || blocks <= 0 {
+        return None;
+    }
+    Some(VersionInfo {
+        total_codewords: num_raw_data_modules(version) / 8,
+        ecc_per_block: ecc_per_block as usize,
+        blocks: blocks as usize,
+    })
+}
+
+/// Alignment-pattern center coordinates for any version 1..=40.
+fn alignment_positions(version: u8) -> Vec<usize> {
+    if version <= 1 {
+        return Vec::new();
+    }
+    let v = usize::from(version);
+    let num_align = v / 7 + 2;
+    let step = if v == 32 {
+        26
+    } else {
+        (v * 4 + num_align * 2 + 1) / (num_align * 2 - 2) * 2
     };
-    Some(info)
-}
-
-/// Alignment-pattern center coordinates for versions 1..=10.
-fn alignment_positions(version: u8) -> &'static [usize] {
-    match version {
-        1 => &[],
-        2 => &[6, 18],
-        3 => &[6, 22],
-        4 => &[6, 26],
-        5 => &[6, 30],
-        6 => &[6, 34],
-        7 => &[6, 22, 38],
-        8 => &[6, 24, 42],
-        9 => &[6, 26, 46],
-        10 => &[6, 28, 50],
-        _ => &[],
+    let size = v * 4 + 17;
+    let mut result = vec![6usize; num_align];
+    let mut pos = size - 7;
+    for i in (1..num_align).rev() {
+        result[i] = pos;
+        pos -= step;
     }
+    result
 }
 
-/// Encode `text` (UTF-8 bytes) as a QR Code byte-mode symbol, choosing the
-/// smallest version that fits (1..=10, ECC level L).
+/// Encode `text` (UTF-8 bytes) with the default ECC level L, choosing the
+/// smallest version that fits (1..=40).
 pub fn encode_text(text: &str) -> Result<QrCode, QrError> {
+    encode_text_with_ecc(text, Ecc::L)
+}
+
+/// Encode `text` (UTF-8 bytes) with a specific ECC level, choosing the smallest
+/// version that fits (1..=40). Non-ASCII payloads prepend a UTF-8 ECI header.
+pub fn encode_text_with_ecc(text: &str, ecc: Ecc) -> Result<QrCode, QrError> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return Err(QrError::Empty);
     }
-    if bytes.len() > MAX_BYTES {
-        return Err(QrError::TooLong {
-            bytes: bytes.len(),
-            max: MAX_BYTES,
-        });
-    }
+    let utf8_eci = bytes.iter().any(|&byte| byte >= 0x80);
     let mut chosen: Option<(u8, VersionInfo)> = None;
     for version in 1..=MAX_VERSION {
-        let info = version_info(version).ok_or(QrError::TooLong {
+        let info = version_info(version, ecc).ok_or(QrError::TooLong {
             bytes: bytes.len(),
+            ecc: ecc.as_str(),
             max: MAX_BYTES,
         })?;
-        if bytes.len() <= VersionInfo::capacity_bytes(version, &info) {
+        if bytes.len() <= VersionInfo::capacity_bytes(version, &info, utf8_eci) {
             chosen = Some((version, info));
             break;
         }
     }
-    let (version, info) = chosen.ok_or(QrError::TooLong {
-        bytes: bytes.len(),
-        max: MAX_BYTES,
-    })?;
-    let data_codewords = build_data_codewords(bytes, version, &info);
+    let Some((version, info)) = chosen else {
+        let max = version_info(MAX_VERSION, ecc)
+            .map(|info| VersionInfo::capacity_bytes(MAX_VERSION, &info, utf8_eci))
+            .unwrap_or(0);
+        return Err(QrError::TooLong {
+            bytes: bytes.len(),
+            ecc: ecc.as_str(),
+            max,
+        });
+    };
+    let data_codewords = build_data_codewords(bytes, version, &info, utf8_eci);
     debug_assert_eq!(data_codewords.len(), info.data_codewords());
     let all_codewords = interleave_blocks(&data_codewords, &info);
 
-    let size = 17 + 4 * version as usize;
-    let (func, data_slots) = build_function_matrix(version, size);
-    // Place raw (unmasked) data bits into non-function modules.
+    let size = 17 + 4 * usize::from(version);
+    let (func, _) = build_function_matrix(version, size);
     let mut raw_bits = Vec::with_capacity(all_codewords.len() * 8);
     for byte in &all_codewords {
         for bit in (0..8).rev() {
@@ -234,9 +370,7 @@ pub fn encode_text(text: &str) -> Result<QrCode, QrError> {
         }
         right -= 2;
     }
-    debug_assert!(data_slots > 0);
 
-    // Try all eight masks, keep the one with the lowest penalty.
     let mut best: Option<(u32, u8, Vec<Vec<bool>>)> = None;
     for mask in 0..8u8 {
         let mut candidate = vec![vec![false; size]; size];
@@ -251,7 +385,7 @@ pub fn encode_text(text: &str) -> Result<QrCode, QrError> {
                 };
             }
         }
-        draw_format_bits(&mut candidate, size, mask);
+        draw_format_bits(&mut candidate, size, ecc, mask);
         let penalty = penalty_score(&candidate);
         let better = match &best {
             None => true,
@@ -266,16 +400,28 @@ pub fn encode_text(text: &str) -> Result<QrCode, QrError> {
     let (_, mask, modules) = best.expect("at least one mask candidate");
     Ok(QrCode {
         version,
+        ecc,
         size,
         modules,
         mask,
+        utf8_eci,
     })
 }
 
-/// Build the final data codewords (mode, count, payload, terminator, pad).
-fn build_data_codewords(bytes: &[u8], version: u8, info: &VersionInfo) -> Vec<u8> {
+/// Build the final data codewords (optional UTF-8 ECI, byte mode, count,
+/// payload, terminator, bit padding, pad bytes).
+fn build_data_codewords(
+    bytes: &[u8],
+    version: u8,
+    info: &VersionInfo,
+    utf8_eci: bool,
+) -> Vec<u8> {
     let total_bits = info.data_codewords() * 8;
     let mut bits: Vec<bool> = Vec::with_capacity(total_bits);
+    if utf8_eci {
+        push_bits(&mut bits, 0b0111, 4); // ECI mode indicator
+        push_bits(&mut bits, 0b0001_1010, 8); // ECI assignment 26 (UTF-8), 1-byte form
+    }
     push_bits(&mut bits, 0b0100, 4);
     push_bits(&mut bits, bytes.len() as u32, VersionInfo::count_bits(version));
     for &byte in bytes {
@@ -328,8 +474,7 @@ fn gf_mul(a: u8, b: u8) -> u8 {
     z as u8
 }
 
-/// Reed–Solomon generator polynomial of the given degree, highest term
-/// first (`g[0] == 1`).
+/// Reed–Solomon generator polynomial of the given degree, leading term first.
 fn rs_generator(degree: usize) -> Vec<u8> {
     let mut g = vec![1u8];
     let mut root = 1u8;
@@ -364,21 +509,19 @@ fn rs_remainder(data: &[u8], degree: usize) -> Vec<u8> {
 
 /// Split data into RS blocks, append ECC per block and interleave.
 fn interleave_blocks(data: &[u8], info: &VersionInfo) -> Vec<u8> {
-    let mut data_blocks: Vec<&[u8]> = Vec::with_capacity(info.blocks());
-    let mut ecc_blocks: Vec<Vec<u8>> = Vec::with_capacity(info.blocks());
+    let (short_count, short_data, long_count, long_data) = info.block_layout();
+    let mut data_blocks: Vec<&[u8]> = Vec::with_capacity(info.blocks);
+    let mut ecc_blocks: Vec<Vec<u8>> = Vec::with_capacity(info.blocks);
     let mut offset = 0usize;
-    for index in 0..info.blocks() {
-        let len = if index < info.group1_blocks {
-            info.group1_data
-        } else {
-            info.group2_data
-        };
+    for index in 0..info.blocks {
+        let len = if index < short_count { short_data } else { long_data };
         let block = &data[offset..offset + len];
         offset += len;
         data_blocks.push(block);
         ecc_blocks.push(rs_remainder(block, info.ecc_per_block));
     }
-    let max_data = info.group1_data.max(info.group2_data);
+    debug_assert_eq!(short_count + long_count, info.blocks);
+    let max_data = short_data.max(long_data);
     let mut out = Vec::with_capacity(info.total_codewords);
     for i in 0..max_data {
         for block in &data_blocks {
@@ -395,8 +538,6 @@ fn interleave_blocks(data: &[u8], info: &VersionInfo) -> Vec<u8> {
     out
 }
 
-/// Build the function-pattern grid. Returns `(cells, data_slot_count)` where
-/// each cell is `(value, is_function)`.
 fn set_func(func: &mut [Vec<(bool, bool)>], x: usize, y: usize, value: bool) {
     func[y][x] = (value, true);
 }
@@ -421,18 +562,23 @@ fn draw_finder_pattern(func: &mut [Vec<(bool, bool)>], size: usize, ox: usize, o
     }
 }
 
+/// Build the function-pattern grid. Returns `(cells, data_slot_count)` where
+/// each cell is `(value, is_function)`.
 fn build_function_matrix(version: u8, size: usize) -> (Vec<Vec<(bool, bool)>>, usize) {
     let mut func = vec![vec![(false, false); size]; size];
-    // Finder patterns + separators at three corners.
     draw_finder_pattern(&mut func, size, 0, 0);
     draw_finder_pattern(&mut func, size, size - 7, 0);
     draw_finder_pattern(&mut func, size, 0, size - 7);
 
-    // Alignment patterns (skip combinations overlapping finders).
     let positions = alignment_positions(version);
-    for &cy in positions {
-        for &cx in positions {
-            if func[cy][cx].1 {
+    for &cy in &positions {
+        for &cx in &positions {
+            // Skip only the three combinations overlapping finder patterns;
+            // alignment patterns on the timing row/column overwrite timing.
+            if (cx == 6 && cy == 6)
+                || (cx == 6 && cy == size - 7)
+                || (cx == size - 7 && cy == 6)
+            {
                 continue;
             }
             for dy in -2i64..=2 {
@@ -446,7 +592,6 @@ fn build_function_matrix(version: u8, size: usize) -> (Vec<Vec<(bool, bool)>>, u
         }
     }
 
-    // Timing patterns.
     for i in 0..size {
         if !func[i][6].1 {
             set_func(&mut func, 6, i, i % 2 == 0);
@@ -456,10 +601,9 @@ fn build_function_matrix(version: u8, size: usize) -> (Vec<Vec<(bool, bool)>>, u
         }
     }
 
-    // Reserve format information + dark module using mask 0 as placeholder.
     {
         let mut placeholder = vec![vec![false; size]; size];
-        draw_format_bits(&mut placeholder, size, 0);
+        draw_format_bits(&mut placeholder, size, Ecc::L, 0);
         for y in 0..size {
             for x in 0..size {
                 if is_format_position(x, y, size) || (x == 8 && y == size - 8) {
@@ -469,7 +613,6 @@ fn build_function_matrix(version: u8, size: usize) -> (Vec<Vec<(bool, bool)>>, u
         }
     }
 
-    // Version information for versions >= 7.
     if version >= 7 {
         let mut rem = u32::from(version);
         for _ in 0..12 {
@@ -493,16 +636,10 @@ fn build_function_matrix(version: u8, size: usize) -> (Vec<Vec<(bool, bool)>>, u
     (func, data_slots)
 }
 
-/// Whether `(x, y)` is one of the 15 format-information module positions of
-/// either copy (including the always-dark module for the reference grid).
 fn is_format_position(x: usize, y: usize, size: usize) -> bool {
-    // First copy: column 8 rows 0..=8 except timing row 6, row 8 cols 0..=8
-    // except timing col 6.
     if (x == 8 && y <= 8 && y != 6) || (y == 8 && x <= 8 && x != 6) {
         return true;
     }
-    // Second copy: row 8 right side (size-8..size) and column 8 bottom side
-    // (size-7..size).
     if y == 8 && x >= size - 8 {
         return true;
     }
@@ -512,11 +649,10 @@ fn is_format_position(x: usize, y: usize, size: usize) -> bool {
     false
 }
 
-/// Draw the 15-bit BCH(15,5) format information for ECC level L and `mask`
-/// (both copies plus the always-dark module).
-fn draw_format_bits(modules: &mut [Vec<bool>], size: usize, mask: u8) {
-    let ecc_bits: u32 = 0b01; // L
-    let data = (ecc_bits << 3) | u32::from(mask & 0b111);
+/// Draw the 15-bit BCH(15,5) format information for `ecc` and `mask` (both
+/// copies plus the always-dark module).
+fn draw_format_bits(modules: &mut [Vec<bool>], size: usize, ecc: Ecc, mask: u8) {
+    let data = (ecc.format_bits() << 3) | u32::from(mask & 0b111);
     let mut rem = data;
     for _ in 0..10 {
         rem = (rem << 1) ^ ((rem >> 9) * 0x537);
@@ -526,7 +662,6 @@ fn draw_format_bits(modules: &mut [Vec<bool>], size: usize, mask: u8) {
     let mut set = |x: usize, y: usize, value: bool| {
         modules[y][x] = value;
     };
-    // Copy 1
     for i in 0..=5u32 {
         set(8, i as usize, bit(i));
     }
@@ -536,14 +671,12 @@ fn draw_format_bits(modules: &mut [Vec<bool>], size: usize, mask: u8) {
     for i in 9..15u32 {
         set((14 - i) as usize, 8, bit(i));
     }
-    // Copy 2
     for i in 0..8u32 {
         set(size - 1 - i as usize, 8, bit(i));
     }
     for i in 8..15u32 {
         set(8, size - 15 + i as usize, bit(i));
     }
-    // Dark module
     set(8, size - 8, true);
 }
 
@@ -566,7 +699,6 @@ fn mask_bit(mask: u8, x: usize, y: usize) -> bool {
 fn penalty_score(modules: &[Vec<bool>]) -> u32 {
     let size = modules.len();
     let mut penalty = 0u32;
-    // N1: runs of 5+ same-colored modules in rows and columns.
     for y in 0..size {
         let mut run = 1u32;
         for x in 1..size {
@@ -597,7 +729,6 @@ fn penalty_score(modules: &[Vec<bool>]) -> u32 {
             }
         }
     }
-    // N2: 2x2 blocks of the same color.
     for y in 0..size - 1 {
         for x in 0..size - 1 {
             let c = modules[y][x];
@@ -606,7 +737,6 @@ fn penalty_score(modules: &[Vec<bool>]) -> u32 {
             }
         }
     }
-    // N3: finder-like 1:1:3:1:1 patterns with 4 light modules on either side.
     let pattern_a = [true, false, true, true, true, false, true, false, false, false, false];
     let pattern_b = [false, false, false, false, true, false, true, true, true, false, true];
     for y in 0..size {
@@ -631,7 +761,6 @@ fn penalty_score(modules: &[Vec<bool>]) -> u32 {
             }
         }
     }
-    // N4: dark/light balance.
     let dark = modules.iter().flatten().filter(|&&m| m).count();
     let total = size * size;
     let percent = dark * 100 / total;
@@ -644,11 +773,11 @@ fn penalty_score(modules: &[Vec<bool>]) -> u32 {
 mod tests {
     use super::*;
 
-    /// Independent test-side decoder: reads format bits, unmasks, checks RS
-    /// syndromes and extracts the byte-mode payload from the rendered matrix.
+    /// Independent test-side decoder: reads format bits, recovers ECC level and
+    /// mask, unmasks, deinterleaves, verifies RS syndromes and extracts the
+    /// byte-mode payload (skipping a UTF-8 ECI header when present).
     fn decode_payload(code: &QrCode) -> Result<Vec<u8>, String> {
         let size = code.size;
-        // Read both format copies and check they agree.
         let mut copy1 = Vec::new();
         for i in 0..=5 {
             copy1.push(code.modules[i][8]);
@@ -676,7 +805,6 @@ mod tests {
             }
         }
         let unmasked = format_bits ^ 0x5412;
-        // BCH check: recompute remainder over the 15-bit word (data 5 bits = top 5 of the masked payload).
         let data = unmasked >> 10;
         let rem_expected = unmasked & 0x3FF;
         let mut rem = data;
@@ -688,15 +816,15 @@ mod tests {
         }
         let ecc_bits = (data >> 3) & 0b11;
         let mask = (data & 0b111) as u8;
-        if ecc_bits != 0b01 {
-            return Err(format!("unexpected ECC bits {ecc_bits}"));
+        let ecc = Ecc::from_format_bits(ecc_bits).ok_or("bad ECC format bits")?;
+        if ecc != code.ecc {
+            return Err(format!("ECC mismatch: format {ecc}, struct {}", code.ecc));
         }
         if mask != code.mask {
             return Err(format!("mask mismatch: format {mask}, struct {}", code.mask));
         }
-        let info = version_info(code.version).ok_or("bad version")?;
+        let info = version_info(code.version, ecc).ok_or("bad version/ECC")?;
         let (func, _) = build_function_matrix(code.version, size);
-        // Rebuild masked data stream from matrix.
         let mut bits = Vec::new();
         let mut right = size as i64 - 1;
         while right >= 1 {
@@ -727,20 +855,16 @@ mod tests {
             codewords.push(byte);
         }
         codewords.truncate(info.total_codewords);
-        // Deinterleave into blocks and verify each block's RS syndrome is zero.
-        let mut blocks: Vec<Vec<u8>> = Vec::new();
-        let mut data_lens: Vec<usize> = Vec::new();
-        for index in 0..info.blocks() {
-            let len = if index < info.group1_blocks {
-                info.group1_data
-            } else {
-                info.group2_data
-            };
-            data_lens.push(len);
-            blocks.push(Vec::with_capacity(len + info.ecc_per_block));
-        }
+        let (short_count, short_data, _long_count, long_data) = info.block_layout();
+        let data_lens: Vec<usize> = (0..info.blocks)
+            .map(|index| if index < short_count { short_data } else { long_data })
+            .collect();
+        let mut blocks: Vec<Vec<u8>> = data_lens
+            .iter()
+            .map(|len| Vec::with_capacity(len + info.ecc_per_block))
+            .collect();
         let mut pos = 0usize;
-        let max_data = info.group1_data.max(info.group2_data);
+        let max_data = short_data.max(long_data);
         for i in 0..max_data {
             for (b, block) in blocks.iter_mut().enumerate() {
                 if i < data_lens[b] {
@@ -761,7 +885,6 @@ mod tests {
             if rs_remainder(data_part, info.ecc_per_block) != ecc_part {
                 return Err("RS remainder mismatch".into());
             }
-            // Independent syndrome check: evaluate codeword polynomial at α^0..α^(ecc-1).
             let mut root = 1u8;
             for _ in 0..info.ecc_per_block {
                 let mut acc = 0u8;
@@ -774,7 +897,6 @@ mod tests {
                 root = gf_mul(root, 0x02);
             }
         }
-        // Parse byte-mode data stream.
         let mut data_codewords = Vec::new();
         for block in blocks {
             data_codewords.extend_from_slice(&block[..block.len() - info.ecc_per_block]);
@@ -785,33 +907,90 @@ mod tests {
                 stream.push((byte >> bit) & 1 != 0);
             }
         }
-        let mode = read_bits(&stream, 0, 4);
+        let mut cursor = 0usize;
+        let mut mode = read_bits(&stream, cursor, 4)?;
+        cursor += 4;
+        let mut saw_eci = false;
+        if mode == 0b0111 {
+            let first = read_bits(&stream, cursor, 8)?;
+            cursor += 8;
+            if first & 0x80 == 0 {
+                if first != 26 {
+                    return Err(format!("unexpected ECI assignment {first}"));
+                }
+            } else {
+                return Err("unsupported multi-byte ECI".into());
+            }
+            saw_eci = true;
+            mode = read_bits(&stream, cursor, 4)?;
+            cursor += 4;
+        }
+        if saw_eci != code.utf8_eci {
+            return Err("ECI header mismatch".into());
+        }
         if mode != 0b0100 {
             return Err(format!("unexpected mode {mode:04b}"));
         }
         let count_bits = VersionInfo::count_bits(code.version);
-        let count = read_bits(&stream, 4, count_bits) as usize;
+        let count = read_bits(&stream, cursor, count_bits)? as usize;
+        cursor += count_bits;
         let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let start = 4 + count_bits + i * 8;
-            if start + 8 > stream.len() {
-                return Err("data stream ended early".into());
-            }
-            let mut byte = 0u8;
-            for j in 0..8 {
-                byte = (byte << 1) | u8::from(stream[start + j]);
-            }
-            out.push(byte);
+        for _ in 0..count {
+            let byte = read_bits(&stream, cursor, 8)?;
+            cursor += 8;
+            out.push(byte as u8);
         }
         Ok(out)
     }
 
-    fn read_bits(bits: &[bool], start: usize, count: usize) -> u32 {
+    fn read_bits(bits: &[bool], start: usize, count: usize) -> Result<u32, String> {
+        if start + count > bits.len() {
+            return Err("data stream ended early".into());
+        }
         let mut value = 0u32;
         for i in 0..count {
             value = (value << 1) | u32::from(bits[start + i]);
         }
-        value
+        Ok(value)
+    }
+
+    fn assert_symbol(code: &QrCode, expected_payload: &str) {
+        assert_eq!(code.size, 17 + 4 * usize::from(code.version));
+        assert_eq!(code.modules.len(), code.size);
+        assert!(code.modules.iter().all(|row| row.len() == code.size));
+        let n = code.size;
+        for (cx, cy) in [(3usize, 3usize), (n - 4, 3), (3, n - 4)] {
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    assert!(code.dark((cx as i64 + dx) as usize, (cy as i64 + dy) as usize));
+                }
+            }
+            for d in -3i64..=3 {
+                for (x, y) in [
+                    (cx as i64 + d, cy as i64 - 3),
+                    (cx as i64 + d, cy as i64 + 3),
+                    (cx as i64 - 3, cy as i64 + d),
+                    (cx as i64 + 3, cy as i64 + d),
+                ] {
+                    assert!(code.dark(x as usize, y as usize), "finder ring");
+                }
+            }
+        }
+        assert!(code.dark(8, 4 * usize::from(code.version) + 9), "dark module");
+        let aligns = alignment_positions(code.version);
+        let overwritten = |i: usize| -> bool {
+            aligns
+                .iter()
+                .any(|&c| c != 6 && c != n - 7 && (i as i64 - c as i64).abs() <= 2)
+        };
+        for i in 8..n - 8 {
+            if !overwritten(i) {
+                assert_eq!(code.dark(i, 6), i % 2 == 0, "horizontal timing {i}");
+                assert_eq!(code.dark(6, i), i % 2 == 0, "vertical timing {i}");
+            }
+        }
+        let decoded = decode_payload(code).unwrap_or_else(|err| panic!("decode {expected_payload:?}: {err}"));
+        assert_eq!(decoded, expected_payload.as_bytes());
     }
 
     #[test]
@@ -827,64 +1006,118 @@ mod tests {
             &"E".repeat(230),
             &"F".repeat(231),
             &"G".repeat(271),
+            &"H".repeat(1000),
+            &"Z".repeat(MAX_BYTES),
         ];
         let mut seen_versions = std::collections::BTreeSet::new();
         for payload in payloads {
             let code = encode_text(payload).unwrap_or_else(|err| panic!("{payload}: {err}"));
             seen_versions.insert(code.version);
-            assert_eq!(code.size, 17 + 4 * code.version as usize, "size for version {}", code.version);
-            assert_eq!(code.modules.len(), code.size);
-            assert!(code.modules.iter().all(|row| row.len() == code.size));
-            // Quiet-zone-free matrix: 7x7 finder patterns at all three corners.
-            let n = code.size;
-            for (cx, cy) in [(3usize, 3usize), (n - 4, 3), (3, n - 4)] {
-                assert!(code.dark(cx, cy), "finder center {cx},{cy}");
-                for dy in -1i64..=1 {
-                    for dx in -1i64..=1 {
-                        assert!(
-                            code.dark((cx as i64 + dx) as usize, (cy as i64 + dy) as usize),
-                            "finder center block"
-                        );
-                    }
-                }
-                for d in -3i64..=3 {
-                    for (x, y) in [
-                        (cx as i64 + d, cy as i64 - 3),
-                        (cx as i64 + d, cy as i64 + 3),
-                        (cx as i64 - 3, cy as i64 + d),
-                        (cx as i64 + 3, cy as i64 + d),
-                    ] {
-                        assert!(code.dark(x as usize, y as usize), "finder ring");
-                    }
-                }
-            }
-            // Dark module at (8, 4*version+9).
-            assert!(code.dark(8, 4 * code.version as usize + 9));
-            // Timing patterns alternate starting dark at even coordinates.
-            for i in 8..n - 8 {
-                assert_eq!(code.dark(i, 6), i % 2 == 0, "horizontal timing {i}");
-                assert_eq!(code.dark(6, i), i % 2 == 0, "vertical timing {i}");
-            }
-            let decoded = decode_payload(&code).unwrap_or_else(|err| panic!("decode {payload}: {err}"));
-            assert_eq!(decoded, payload.as_bytes());
+            assert_symbol(&code, payload);
         }
-        // Payload sizes exercise several versions including version 10.
-        for version in [1u8, 5, 9, 10] {
+        for version in [1u8, 5, 9, 10, 40] {
             assert!(seen_versions.contains(&version), "expected version {version} among {seen_versions:?}");
         }
     }
 
     #[test]
-    fn rejects_empty_and_oversized_payloads_and_emits_svg() {
-        assert_eq!(encode_text(""), Err(QrError::Empty));
-        let too_long = "x".repeat(MAX_BYTES + 1);
-        match encode_text(&too_long) {
-            Err(QrError::TooLong { bytes, max }) => {
-                assert_eq!(bytes, 272);
-                assert_eq!(max, 271);
+    fn all_ecc_levels_round_trip_and_choose_expected_versions() {
+        // Known byte-mode capacities for ECC level L at the extremes.
+        assert_eq!(VersionInfo::capacity_bytes(1, &version_info(1, Ecc::L).unwrap(), false), 17);
+        assert_eq!(VersionInfo::capacity_bytes(1, &version_info(1, Ecc::M).unwrap(), false), 14);
+        assert_eq!(VersionInfo::capacity_bytes(1, &version_info(1, Ecc::Q).unwrap(), false), 11);
+        assert_eq!(VersionInfo::capacity_bytes(1, &version_info(1, Ecc::H).unwrap(), false), 7);
+        assert_eq!(VersionInfo::capacity_bytes(40, &version_info(40, Ecc::L).unwrap(), false), 2953);
+        assert_eq!(VersionInfo::capacity_bytes(40, &version_info(40, Ecc::M).unwrap(), false), 2331);
+        assert_eq!(VersionInfo::capacity_bytes(40, &version_info(40, Ecc::Q).unwrap(), false), 1663);
+        assert_eq!(VersionInfo::capacity_bytes(40, &version_info(40, Ecc::H).unwrap(), false), 1273);
+        assert_eq!(MAX_BYTES, 2953);
+        for ecc in Ecc::ALL {
+            for payload in ["A", "Hello, QR!", &"x".repeat(60), &"y".repeat(500)] {
+                let code = encode_text_with_ecc(payload, ecc)
+                    .unwrap_or_else(|err| panic!("{ecc} {payload}: {err}"));
+                assert_eq!(code.ecc, ecc);
+                assert_symbol(&code, payload);
+            }
+        }
+        let exact_max = "z".repeat(MAX_BYTES);
+        let code = encode_text(&exact_max).unwrap();
+        assert_eq!(code.version, 40);
+        assert_symbol(&code, &exact_max);
+        match encode_text(&"z".repeat(MAX_BYTES + 1)) {
+            Err(QrError::TooLong { bytes, ecc, max }) => {
+                assert_eq!(bytes, MAX_BYTES + 1);
+                assert_eq!(ecc, "L");
+                assert_eq!(max, MAX_BYTES);
             }
             other => panic!("expected TooLong, got {other:?}"),
         }
+        match encode_text_with_ecc(&"z".repeat(1274), Ecc::H) {
+            Err(QrError::TooLong { max, ecc, .. }) => {
+                assert_eq!(max, 1273);
+                assert_eq!(ecc, "H");
+            }
+            other => panic!("expected TooLong, got {other:?}"),
+        }
+        assert_eq!(Ecc::parse("q"), Some(Ecc::Q));
+        assert_eq!(Ecc::parse("HIGH"), Some(Ecc::H));
+        assert_eq!(Ecc::parse("bogus"), None);
+        assert!(matches!(
+            encode_text_with_ecc("x", Ecc::L),
+            Ok(code) if code.ecc == Ecc::L
+        ));
+    }
+
+    #[test]
+    fn utf8_eci_header_is_emitted_for_non_ascii_payloads() {
+        for payload in ["你好，世界", "Café — naïve", "QR 🎉 日本語", "ünïcödé"] {
+            let utf8_code = encode_text_with_ecc(payload, Ecc::M).unwrap();
+            assert!(utf8_code.utf8_eci, "non-ASCII payload must use ECI 26");
+            assert_symbol(&utf8_code, payload);
+        }
+        let ascii = encode_text("ASCII only").unwrap();
+        assert!(!ascii.utf8_eci);
+        assert_symbol(&ascii, "ASCII only");
+        // ECI header consumes 12 bits; capacity is one byte smaller.
+        let info = version_info(1, Ecc::L).unwrap();
+        assert_eq!(VersionInfo::capacity_bytes(1, &info, true), 16);
+        assert_eq!(VersionInfo::capacity_bytes(1, &info, false), 17);
+        let sixteen = "é".repeat(7) + "aa"; // 16 UTF-8 bytes
+        assert_eq!(sixteen.len(), 16);
+        let code = encode_text(&sixteen).unwrap();
+        assert!(code.utf8_eci);
+        assert_eq!(code.version, 1);
+        assert_symbol(&code, &sixteen);
+    }
+
+    #[test]
+    fn alignment_patterns_and_high_versions_are_valid() {
+        assert_eq!(alignment_positions(1), Vec::<usize>::new());
+        assert_eq!(alignment_positions(2), vec![6, 18]);
+        assert_eq!(alignment_positions(7), vec![6, 22, 38]);
+        assert_eq!(alignment_positions(32), vec![6, 34, 60, 86, 112, 138]);
+        let v40 = alignment_positions(40);
+        assert_eq!(v40.len(), 7);
+        assert_eq!(v40[0], 6);
+        assert_eq!(*v40.last().unwrap(), 177 - 7);
+        // Version 40 with each ECC level: version info bits + alignment matrix.
+        for ecc in Ecc::ALL {
+            let payload = format!("version-40-{ecc}-{}", "q".repeat(600));
+            let code = encode_text_with_ecc(&payload, ecc).unwrap();
+            assert!(code.version >= 10, "expected a high version, got {}", code.version);
+            assert_symbol(&code, &payload);
+        }
+        // 2953-byte URL-like payload decodes back from a version-40 symbol.
+        let url = format!("https://example.test/{}", "segment/".repeat(360));
+        assert!(url.len() <= MAX_BYTES && url.len() > 2000);
+        let code = encode_text(&url).unwrap();
+        assert!(code.version >= 30);
+        assert_symbol(&code, &url);
+    }
+
+    #[test]
+    fn rejects_empty_and_emits_svg() {
+        assert_eq!(encode_text(""), Err(QrError::Empty));
         let code = encode_text("OpenCapture Stream").unwrap();
         let rows = code.to_matrix_strings();
         assert_eq!(rows.len(), code.size);
@@ -893,6 +1126,7 @@ mod tests {
         assert!(svg.starts_with("<svg "));
         assert!(svg.contains("shape-rendering=\"crispEdges\""));
         assert!(svg.contains("aria-label=\"QR code version"));
+        assert!(svg.contains("error correction L"));
         assert!(svg.contains("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>"));
         assert!(svg.ends_with("</svg>"));
         assert!(!svg.contains("<script"));
@@ -900,9 +1134,7 @@ mod tests {
 
     #[test]
     fn format_bits_match_qr_spec_vectors() {
-        // Known format information strings for ECC L (mask 0..7), MSB-first.
-        // ISO/IEC 18004 Table C.1: L/mask0 = 111011111000100, L/mask1 = 111001011110011, ...
-        let expected = [
+        let expected_l = [
             "111011111000100",
             "111001011110011",
             "111110110101010",
@@ -912,13 +1144,10 @@ mod tests {
             "110110001000001",
             "110100101110110",
         ];
-        for (mask, expected_bits) in expected.iter().enumerate() {
+        for (mask, expected_bits) in expected_l.iter().enumerate() {
             let size = 21;
             let mut m = vec![vec![false; size]; size];
-            draw_format_bits(&mut m, size, mask as u8);
-            // Copy 1 bit order is bit 14..0 placed at: col 8 rows 0..5, (8,7),(8,8),(7,8), row 8 cols 5..0.
-            let mut read = Vec::new();
-            // bits at (8,0..=5) hold bits 0..5 (LSB first), so reconstruct MSB-first string.
+            draw_format_bits(&mut m, size, Ecc::L, mask as u8);
             let mut bits = [false; 15];
             for i in 0..=5 {
                 bits[i] = m[i][8];
@@ -929,17 +1158,47 @@ mod tests {
             for i in 9..15 {
                 bits[i] = m[8][14 - i];
             }
-            for i in (0..15).rev() {
-                read.push(if bits[i] { '1' } else { '0' });
-            }
-            let got: String = read.into_iter().collect();
+            let got: String = (0..15).rev().map(|i| if bits[i] { '1' } else { '0' }).collect();
             assert_eq!(&got, expected_bits, "L mask {mask}");
+        }
+        // Every ECC/mask combination round-trips its 5-bit data + BCH remainder.
+        for ecc in Ecc::ALL {
+            for mask in 0..8u8 {
+                let size = 21;
+                let mut m = vec![vec![false; size]; size];
+                draw_format_bits(&mut m, size, ecc, mask);
+                let mut format_bits = 0u32;
+                for i in 0..=5 {
+                    if m[i][8] {
+                        format_bits |= 1 << i;
+                    }
+                }
+                for (i, row, col) in [(6usize, 7usize, 8usize), (7, 8, 8), (8, 8, 7)] {
+                    if m[row][col] {
+                        format_bits |= 1 << i;
+                    }
+                }
+                for i in 9..15 {
+                    if m[8][14 - i] {
+                        format_bits |= 1 << i;
+                    }
+                }
+                let unmasked = format_bits ^ 0x5412;
+                let data = unmasked >> 10;
+                let expected_data = (ecc.format_bits() << 3) | u32::from(mask);
+                assert_eq!(data, expected_data);
+                let mut rem = data;
+                for _ in 0..10 {
+                    rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+                }
+                assert_eq!(rem & 0x3FF, unmasked & 0x3FF);
+                assert!(m[size - 8][8], "dark module");
+            }
         }
     }
 
     #[test]
     fn gf_and_rs_helpers_are_consistent() {
-        // α^0=1, α^1=2, α^8=0x1D (since x^8 = x^4+x^3+x^2+1).
         assert_eq!(gf_mul(1, 1), 1);
         assert_eq!(gf_mul(2, 2), 4);
         let mut p = 1u8;
@@ -947,7 +1206,6 @@ mod tests {
             p = gf_mul(p, 2);
         }
         assert_eq!(p, 0x1D);
-        // A valid codeword has zero remainder by construction.
         let data = [0x10, 0x20, 0x0C, 0x56, 0x61, 0x80, 0xEC, 0x11];
         let rem = rs_remainder(&data, 10);
         assert_eq!(rem.len(), 10);

@@ -1781,6 +1781,145 @@ fn extended_command(state: &mut AppState, c: &str, data: &Value) -> Option<Resul
             }
         }
 
+        /* ---------- Structured schedules + package materialization / preview / QR ---------- */
+        "UpdateSchedule" | "UpdateCalendarEvent" => {
+            let Some(id) = data_u32(data, &["ScheduleId", "schedule_id", "value", "Id", "id"])
+            else {
+                return Some(Err("schedule id is required".into()));
+            };
+            let Some(position) = state.schedules.iter().position(|schedule| schedule.id == id)
+            else {
+                return Some(Err(format!("schedule {id} not found")));
+            };
+            let mut candidate = state.schedules[position].clone();
+            let previous_start = candidate.start_ms;
+            if let Some(channel_value) = pick_value(data, &["ChannelId", "channel_id", "ChannelID"]) {
+                let channel_id = match store::parse_channel_id(channel_value) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if state.channels.get(channel_id).is_none() {
+                    return Some(Err(format!("channel {channel_id} not found")));
+                }
+                candidate.channel_id = channel_id;
+            }
+            if let Some(start_value) = pick_value(data, &["StartMs", "start_ms", "Start", "start"]) {
+                let start_ms = match store::parse_start_ms(start_value) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if start_ms != candidate.start_ms {
+                    candidate.start_ms = start_ms;
+                    candidate.month_day = None;
+                }
+            }
+            if data.get("Note").is_some() || data.get("note").is_some() {
+                candidate.note = match data.get("Note").or_else(|| data.get("note")) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    }
+                    Some(_) => return Some(Err("field 'Note' must be a string".into())),
+                };
+            }
+            if let Err(message) = apply_protocol_schedule_fields(&mut candidate, data) {
+                return Some(Err(message));
+            }
+            if let Err(message) = candidate.validate_event() {
+                return Some(Err(message));
+            }
+            if let Some(fired) = data.get("Fired").or_else(|| data.get("fired")) {
+                match fired {
+                    Value::Bool(flag) => candidate.fired = *flag,
+                    _ => return Some(Err("field 'Fired' must be a boolean".into())),
+                }
+            } else if candidate.start_ms != previous_start {
+                candidate.fired = false;
+            }
+            state.schedules[position] = candidate.clone();
+            Ok(json!({
+                "value": id.to_string(),
+                "Schedule": candidate.to_json(),
+                "schedule": candidate.to_json(),
+            }))
+        }
+        "MaterializePackage" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(package) = state.packages.get(pid).cloned() else {
+                return Some(Err(format!("package {pid} not found")));
+            };
+            match package.materialize() {
+                Ok(paths) => {
+                    let files: Vec<String> = paths
+                        .iter()
+                        .map(|path| path.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    Ok(json!({
+                        "value": pid.to_string(),
+                        "package_type": package.package_type.as_str(),
+                        "Files": files,
+                        "file_count": files.len(),
+                        "Package": package.to_json(),
+                    }))
+                }
+                Err(message) => Err(message),
+            }
+        }
+        "GetPackageMaterialization"
+        | "PackageMaterialization"
+        | "GetPackagePreview"
+        | "PackagePreview" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(package) = state.packages.get(pid) else {
+                return Some(Err(format!("package {pid} not found")));
+            };
+            let mut status = crate::http::package_status_json(package);
+            if c == "GetPackagePreview" || c == "PackagePreview" {
+                if let Some(obj) = status.as_object_mut() {
+                    obj.insert("Package".into(), package.to_json());
+                }
+            }
+            Ok(status)
+        }
+        "GenerateQr" | "CreateQr" => {
+            let Some(text) = str_field(data, &["Text", "text", "Payload", "payload"]) else {
+                return Some(Err("field 'Text' is required".into()));
+            };
+            let ecc = match str_field(data, &["Ecc", "ecc", "ErrorCorrection", "error_correction"]) {
+                Some(text) => match crate::qr::Ecc::parse(text) {
+                    Some(ecc) => ecc,
+                    None => {
+                        return Some(Err(format!(
+                            "field 'Ecc' must be one of L, M, Q, H (got '{text}')"
+                        )))
+                    }
+                },
+                None => crate::qr::Ecc::L,
+            };
+            match crate::qr::encode_text_with_ecc(text, ecc) {
+                Ok(code) => Ok(json!({
+                    "Payload": text,
+                    "Ecc": code.ecc.as_str(),
+                    "Version": code.version,
+                    "Size": code.size,
+                    "Mask": code.mask,
+                    "Utf8Eci": code.utf8_eci,
+                    "Modules": code.to_matrix_strings(),
+                    "Svg": code.to_svg(),
+                })),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+
         /* ---------- Channel captions ---------- */
         "GetChannelCaptions" => {
             let Some(cid) = entity_id(data) else {
@@ -1844,6 +1983,36 @@ fn extended_command(state: &mut AppState, c: &str, data: &Value) -> Option<Resul
     Some(result)
 }
 
+/// Apply structured schedule event fields from PascalCase/snake_case protocol
+/// data (`Recurrence`, `Weekdays`, `MonthDay`, `TzOffsetMinutes`, `EndMs`,
+/// `RangeStartMs`, `RangeEndMs`, `TimeStart`, `TimeEnd`, `Title`) to a schedule.
+fn apply_protocol_schedule_fields(
+    schedule: &mut ScheduledChannel,
+    data: &Value,
+) -> Result<(), String> {
+    let mut obj = Map::new();
+    for (canonical, aliases) in [
+        ("recurrence", &["Recurrence", "recurrence"][..]),
+        ("weekdays", &["Weekdays", "weekdays"][..]),
+        ("month_day", &["MonthDay", "month_day"][..]),
+        (
+            "tz_offset_minutes",
+            &["TzOffsetMinutes", "tz_offset_minutes", "TimeZoneOffsetMinutes"][..],
+        ),
+        ("end_ms", &["EndMs", "end_ms", "End"][..]),
+        ("range_start_ms", &["RangeStartMs", "range_start_ms", "RangeStart"][..]),
+        ("range_end_ms", &["RangeEndMs", "range_end_ms", "RangeEnd"][..]),
+        ("time_start", &["TimeStart", "time_start"][..]),
+        ("time_end", &["TimeEnd", "time_end"][..]),
+        ("title", &["Title", "title"][..]),
+    ] {
+        if let Some(value) = pick_value(data, aliases) {
+            obj.insert(canonical.to_string(), value.clone());
+        }
+    }
+    crate::http::apply_schedule_fields(schedule, &obj)
+}
+
 /// Protocol commands that change `AppState` and therefore trigger a state-file
 /// save (when the state is bound to a state file).
 pub const MUTATING_COMMANDS: &[&str] = &[
@@ -1861,6 +2030,8 @@ pub const MUTATING_COMMANDS: &[&str] = &[
     "RemovePackage",
     "AddSchedule",
     "RemoveSchedule",
+    "UpdateSchedule",
+    "UpdateCalendarEvent",
     // Extended 2026-12-19: captions, encoders/streams, package variants,
     // program-depth entities.
     "SetChannelCaptions",
@@ -2477,7 +2648,13 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
             }
             let id = state.next_schedule_id;
             state.next_schedule_id = id.saturating_add(1);
-            let schedule = ScheduledChannel::new(id, channel_id, start_ms, note);
+            let mut schedule = ScheduledChannel::new(id, channel_id, start_ms, note);
+            if let Err(message) = apply_protocol_schedule_fields(&mut schedule, &data) {
+                return vec![error_reply(c, &identifier, &message)];
+            }
+            if let Err(message) = schedule.validate_event() {
+                return vec![error_reply(c, &identifier, &message)];
+            }
             let payload = schedule.to_json();
             state.schedules.push(schedule);
             vec![reply(

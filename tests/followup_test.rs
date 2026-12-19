@@ -720,10 +720,30 @@ fn qr_route_returns_standard_qr_matrix_and_svg_for_preview_urls() {
     assert_eq!(status, 200, "{tiny}");
     assert_eq!(tiny["version"], 1);
     assert_eq!(tiny["size"], 21);
-    let (status, long) = route(&mut state, "POST", "/api/qr", &json!({"text": "x".repeat(271)}).to_string());
+    // 271 bytes still fits version 10-L (272 bytes moves to version 11).
+    let (status, long) = route(&mut state, "POST", "/api/qr", &json!({"text": "x".repeat(272)}).to_string());
     assert_eq!(status, 200, "{long}");
-    assert_eq!(long["version"], 10);
-    assert_eq!(long["size"], 57);
+    assert_eq!(long["version"], 11);
+    assert_eq!(long["size"], 61);
+    assert_eq!(long["ecc"], "L");
+    // ECC parameter + extended versions up to 40.
+    let (status, high) = route(&mut state, "POST", "/api/qr", r#"{"text":"ECC check","ecc":"h"}"#);
+    assert_eq!(status, 200, "{high}");
+    assert_eq!(high["ecc"], "H");
+    assert_eq!(high["version"], 2);
+    let (status, maxed) = route(&mut state, "POST", "/api/qr", &json!({"text": "x".repeat(2953), "ecc": "L"}).to_string());
+    assert_eq!(status, 200, "{maxed}");
+    assert_eq!(maxed["version"], 40);
+    assert_eq!(maxed["size"], 177);
+    let (status, utf8) = route(&mut state, "POST", "/api/qr", r#"{"text":"你好 QR 🎉"}"#);
+    assert_eq!(status, 200, "{utf8}");
+    assert_eq!(utf8["utf8_eci"], true);
+    assert_eq!(utf8["encoding"], "utf-8");
+    let (status, bad_ecc) = route(&mut state, "POST", "/api/qr", r#"{"text":"x","ecc":"Z"}"#);
+    assert_eq!(status, 400);
+    assert!(bad_ecc["error"].as_str().unwrap().contains("L, M, Q, H"));
+    let (status, bad_ecc) = route(&mut state, "POST", "/api/qr", r#"{"text":"x","ecc":5}"#);
+    assert_eq!(status, 400);
 
     // Validation errors.
     for bad in [
@@ -736,10 +756,14 @@ fn qr_route_returns_standard_qr_matrix_and_svg_for_preview_urls() {
         assert_eq!(status, 400, "body {bad:?} -> {value}");
         assert!(value["error"].is_string());
     }
-    let too_long = json!({"text": "x".repeat(272)}).to_string();
+    let too_long = json!({"text": "x".repeat(2954)}).to_string();
     let (status, value) = route(&mut state, "POST", "/api/qr", &too_long);
     assert_eq!(status, 400, "{value}");
-    assert!(value["error"].as_str().unwrap().contains("271"));
+    assert!(value["error"].as_str().unwrap().contains("2953"));
+    let too_long_h = json!({"text": "x".repeat(1274), "ecc": "H"}).to_string();
+    let (status, value) = route(&mut state, "POST", "/api/qr", &too_long_h);
+    assert_eq!(status, 400, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("1273"));
     let (status, _) = route(&mut state, "GET", "/api/qr", "");
     assert_eq!(status, 405);
     // Encoding is stateless: no persisted state change.

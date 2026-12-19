@@ -640,6 +640,11 @@ pub struct ScheduledChannel {
     /// clamping (for example the 31st -> Feb 28/29 -> Mar 31) stays stable
     /// across re-arms. Defaults to the day of `start_ms` for legacy loads.
     pub month_day: Option<u8>,
+    /// Local timezone offset east of UTC in minutes (for example UTC+8 = 480).
+    /// `time_start`/`time_end` and recurrence day/weekday/month-day matching are
+    /// evaluated in local wall-clock time (`start_ms + tz_offset_minutes`);
+    /// legacy schedules default to 0 (UTC).
+    pub tz_offset_minutes: i32,
     /// Optional event end (epoch ms); must be after `start_ms`.
     pub end_ms: Option<u64>,
     /// Optional recurrence range start (epoch ms).
@@ -666,6 +671,7 @@ impl ScheduledChannel {
             recurrence: "once".into(),
             weekdays: Vec::new(),
             month_day: None,
+            tz_offset_minutes: 0,
             end_ms: None,
             range_start_ms: None,
             range_end_ms: None,
@@ -685,6 +691,7 @@ impl ScheduledChannel {
             "recurrence": self.recurrence,
             "weekdays": self.weekdays,
             "month_day": self.month_day,
+            "tz_offset_minutes": self.tz_offset_minutes,
             "end_ms": self.end_ms,
             "range_start_ms": self.range_start_ms,
             "range_end_ms": self.range_end_ms,
@@ -743,8 +750,25 @@ impl ScheduledChannel {
                 .ok_or_else(|| "schedule: month_day must be an integer in 1..=31".to_string())?,
             Some(_) => return Err("schedule: month_day must be an integer in 1..=31".into()),
         };
+        let tz_offset_minutes = match obj.get("tz_offset_minutes") {
+            None | Some(Value::Null) => 0i32,
+            Some(Value::Number(number)) => number
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|minutes| (-MAX_TZ_OFFSET_MINUTES..=MAX_TZ_OFFSET_MINUTES).contains(minutes))
+                .ok_or_else(|| {
+                    format!(
+                        "schedule: tz_offset_minutes must be an integer in -{MAX_TZ_OFFSET_MINUTES}..={MAX_TZ_OFFSET_MINUTES}"
+                    )
+                })?,
+            Some(_) => {
+                return Err(format!(
+                    "schedule: tz_offset_minutes must be an integer in -{MAX_TZ_OFFSET_MINUTES}..={MAX_TZ_OFFSET_MINUTES}"
+                ))
+            }
+        };
         if recurrence == "monthly" && month_day.is_none() {
-            month_day = Some(utc_day_of_month(start_ms));
+            month_day = Some(local_day_of_month(start_ms, tz_offset_minutes));
         }
         let end_ms = parse_optional_epoch(obj.get("end_ms"), "end_ms")
             .map_err(|err| format!("schedule: {err}"))?;
@@ -766,6 +790,7 @@ impl ScheduledChannel {
             recurrence,
             weekdays,
             month_day,
+            tz_offset_minutes,
             end_ms,
             range_start_ms,
             range_end_ms,
@@ -807,73 +832,115 @@ impl ScheduledChannel {
                 return Err("month_day must be an integer in 1..=31".into());
             }
         }
+        if !(-MAX_TZ_OFFSET_MINUTES..=MAX_TZ_OFFSET_MINUTES).contains(&self.tz_offset_minutes) {
+            return Err(format!(
+                "tz_offset_minutes must be an integer in -{MAX_TZ_OFFSET_MINUTES}..={MAX_TZ_OFFSET_MINUTES}"
+            ));
+        }
         Ok(())
     }
 
-    /// Time-of-day (ms since UTC midnight) at which occurrences of this
-    /// schedule start: `time_start` when configured, otherwise the clock time
-    /// of `start_ms`.
+    /// Offset in milliseconds east of UTC for local wall-clock evaluation.
+    fn tz_offset_ms(&self) -> i64 {
+        i64::from(self.tz_offset_minutes) * 60_000
+    }
+
+    /// Local wall-clock milliseconds (`ms + tz_offset`).
+    fn local_ms(&self, ms: u64) -> i64 {
+        ms as i64 + self.tz_offset_ms()
+    }
+
+    /// Local day number (days since 1970-01-01 local) of an epoch-ms instant.
+    pub(crate) fn local_day_of_ms(&self, ms: u64) -> i64 {
+        self.local_day_of(ms)
+    }
+
+    /// Local day number (days since 1970-01-01 local) of an epoch-ms instant.
+    fn local_day_of(&self, ms: u64) -> i64 {
+        self.local_ms(ms).div_euclid(DAY_MS as i64)
+    }
+
+    /// Time-of-day (ms since local midnight) at which occurrences start:
+    /// `time_start` (local wall clock) when configured, otherwise the local
+    /// clock time of `start_ms`.
     fn occurrence_tod_ms(&self) -> u64 {
         if let Some(minutes) = self.time_start.as_deref().and_then(clock_minutes) {
             return u64::from(minutes) * 60_000;
         }
-        self.start_ms % DAY_MS
+        self.local_ms(self.start_ms).rem_euclid(DAY_MS as i64) as u64
     }
 
-    /// The occurrence on the same UTC calendar day as `start_ms`, normalized to
-    /// the schedule's occurrence time-of-day.
+    /// UTC epoch ms for a local day number + local time-of-day.
+    fn local_to_utc(&self, local_day: i64, tod_ms: u64) -> Option<u64> {
+        let local = i128::from(local_day) * i128::from(DAY_MS) + i128::from(tod_ms);
+        let utc = local - i128::from(self.tz_offset_ms());
+        if utc < 0 || utc > i128::from(u64::MAX) {
+            None
+        } else {
+            Some(utc as u64)
+        }
+    }
+
+    /// The occurrence on the same local calendar day as `start_ms`, normalized
+    /// to the schedule's occurrence time-of-day (returned as UTC epoch ms).
     pub(crate) fn normalized_occurrence_start(&self) -> u64 {
-        let day_start = (self.start_ms / DAY_MS).saturating_mul(DAY_MS);
-        day_start.saturating_add(self.occurrence_tod_ms())
+        let day = self.local_day_of(self.start_ms);
+        self.local_to_utc(day, self.occurrence_tod_ms())
+            .unwrap_or(self.start_ms)
     }
 
-    /// Inclusive end (epoch ms) of the occurrence's event-time window, when
-    /// `time_end` is configured. A window whose end is at or before its start
-    /// wraps past midnight (for example 22:00–02:00).
+    /// Inclusive end (UTC epoch ms) of the occurrence's local event-time
+    /// window, when `time_end` is configured. A window whose local end is at or
+    /// before its local start wraps past local midnight (for example 22:00–02:00).
     pub fn window_end_ms(&self, occurrence_start_ms: u64) -> Option<u64> {
         let end_minutes = self.time_end.as_deref().and_then(clock_minutes)?;
         let end_tod = u64::from(end_minutes) * 60_000;
-        let day_start = (occurrence_start_ms / DAY_MS).saturating_mul(DAY_MS);
-        let start_tod = occurrence_start_ms % DAY_MS;
-        let end = if end_tod > start_tod {
-            day_start.saturating_add(end_tod)
+        let local = self.local_ms(occurrence_start_ms);
+        let local_day = local.div_euclid(DAY_MS as i64);
+        let start_tod = local.rem_euclid(DAY_MS as i64) as u64;
+        if end_tod > start_tod {
+            self.local_to_utc(local_day, end_tod)
         } else {
-            day_start.saturating_add(DAY_MS).saturating_add(end_tod)
-        };
-        Some(end)
+            self.local_to_utc(local_day + 1, end_tod)
+        }
     }
 
-    /// Whether a UTC day number satisfies the recurrence rule and weekday
-    /// filter (`weekdays` applies to daily/weekly recurrences; empty means
-    /// every day for daily and the weekday of `start_ms` for weekly).
-    pub(crate) fn matches_day(&self, day: u64) -> bool {
-        let start_day = self.start_ms / DAY_MS;
-        let weekday = weekday_of_day(day);
+    /// Whether a local day number satisfies the recurrence rule and weekday
+    /// filter. `weekdays` applies to daily and weekly recurrence and acts as an
+    /// additional weekday filter on the anchor day for monthly recurrence
+    /// (empty means every day for daily, the local weekday of `start_ms` for
+    /// weekly, and every month for monthly).
+    pub(crate) fn matches_day(&self, local_day: i64) -> bool {
+        let start_day = self.local_day_of(self.start_ms);
+        let weekday = weekday_of_local_day(local_day);
         match self.recurrence.as_str() {
             "daily" => self.weekdays.is_empty() || self.weekdays.contains(&weekday),
             "weekly" => {
                 if self.weekdays.is_empty() {
-                    weekday == weekday_of_day(start_day)
+                    weekday == weekday_of_local_day(start_day)
                 } else {
                     self.weekdays.contains(&weekday)
                 }
             }
             "monthly" => {
-                let (year, month, dom) = civil_from_days(day as i64);
-                let (_, _, sdom) = civil_from_days(start_day as i64);
+                let (year, month, dom) = civil_from_days(local_day);
+                let (_, _, sdom) = civil_from_days(start_day);
                 let anchor = self
                     .month_day
                     .map(u32::from)
                     .unwrap_or(sdom.clamp(1, 31) as u32);
-                u32::try_from(dom).ok() == Some(anchor.min(days_in_month(year, month) as u32))
+                let on_anchor = u32::try_from(dom).ok()
+                    == Some(anchor.min(days_in_month(year, month) as u32));
+                on_anchor && (self.weekdays.is_empty() || self.weekdays.contains(&weekday))
             }
             _ => false,
         }
     }
 
     /// Find the first occurrence at or after (`inclusive`) / strictly after
-    /// `from_ms`, honoring recurrence, weekdays, time-of-day, and the
-    /// `range_start_ms` / `range_end_ms` / `end_ms` bounds.
+    /// `from_ms`, honoring recurrence, local weekdays/wall-clock time-of-day,
+    /// local month-end anchors and the `range_start_ms` / `range_end_ms` /
+    /// `end_ms` bounds.
     fn find_occurrence(&self, from_ms: u64, inclusive: bool) -> Option<u64> {
         if self.recurrence == "once" {
             let after_ok = if inclusive {
@@ -908,11 +975,17 @@ impl ScheduledChannel {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let mut day = from_ms / DAY_MS;
-        // Searching day by day is simple and exact for all three recurrences
-        // (including month-end clamping). 100 years is a generous upper bound.
-        for _ in 0..36_600 {
-            let candidate = day.checked_mul(DAY_MS)?.checked_add(tod)?;
+        let mut local_day = self.local_day_of(from_ms);
+        // Searching day by day is exact for all recurrences (including local
+        // month-end clamping and weekday filters). 100 years is a safe bound.
+        for _ in 0..=36_600 {
+            let candidate = match self.local_to_utc(local_day, tod) {
+                Some(candidate) => candidate,
+                None => {
+                    local_day = local_day.checked_add(1)?;
+                    continue;
+                }
+            };
             if let Some(limit) = hard_limit {
                 if candidate > limit {
                     return None;
@@ -923,7 +996,7 @@ impl ScheduledChannel {
             } else {
                 candidate > from_ms
             };
-            if after_ok && self.matches_day(day) {
+            if after_ok && self.matches_day(local_day) {
                 let range_ok = self
                     .range_start_ms
                     .map_or(true, |start| candidate >= start);
@@ -931,11 +1004,10 @@ impl ScheduledChannel {
                     return Some(candidate);
                 }
             }
-            day = day.checked_add(1)?;
+            local_day = local_day.checked_add(1)?;
         }
         None
     }
-
     /// Next occurrence strictly after `now_ms` for recurring schedules, or
     /// `None` when the schedule is one-off or its bounds are exhausted.
     pub fn next_occurrence_after(&self, now_ms: u64) -> Option<u64> {
@@ -952,19 +1024,30 @@ impl ScheduledChannel {
     }
 }
 
+/// Largest accepted local timezone offset magnitude east/west of UTC (minutes).
+pub const MAX_TZ_OFFSET_MINUTES: i32 = 840;
+
 /// UTC day-of-month (1..=31) of an epoch-millisecond timestamp.
 pub fn utc_day_of_month(ms: u64) -> u8 {
-    let (_, _, dom) = civil_from_days((ms / DAY_MS) as i64);
+    local_day_of_month(ms, 0)
+}
+
+/// Local wall-clock day-of-month (1..=31) of an epoch-millisecond timestamp
+/// with a timezone offset east of UTC in minutes.
+pub fn local_day_of_month(ms: u64, tz_offset_minutes: i32) -> u8 {
+    let local = i128::from(ms) + i128::from(tz_offset_minutes) * 60_000;
+    let day = local.div_euclid(i128::from(DAY_MS)) as i64;
+    let (_, _, dom) = civil_from_days(day);
     dom.clamp(1, 31) as u8
 }
 
 /// Milliseconds in one UTC day.
 const DAY_MS: u64 = 86_400_000;
 
-/// Weekday (0 = Sunday .. 6 = Saturday) of a UTC day number since 1970-01-01
-/// (which was a Thursday).
-fn weekday_of_day(day: u64) -> u8 {
-    ((day % 7 + 4) % 7) as u8
+/// Weekday (0 = Sunday .. 6 = Saturday) of a local day number since
+/// 1970-01-01 local (a Thursday).
+fn weekday_of_local_day(day: i64) -> u8 {
+    ((day.rem_euclid(7) + 4) % 7) as u8
 }
 
 /// Parse `HH:MM` (24h clock) into minutes since midnight.

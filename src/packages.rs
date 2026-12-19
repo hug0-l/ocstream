@@ -421,19 +421,15 @@ impl Package {
         let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n");
         for variant in &self.variants {
             let (width, height) = variant_resolution(variant);
-            let bandwidth = variant
-                .config
-                .get("bandwidth_bps")
-                .and_then(Value::as_u64)
-                .filter(|v| *v > 0)
-                .unwrap_or(3_000_000);
+            let bandwidth = variant_bandwidth_bps(variant);
+            let codecs = variant_codecs(variant);
             let name = variant
                 .name
-                .replace(['"', '\r', '\n'], " ")
+                .replace(['"', '\r', '\n', ','], " ")
                 .trim()
                 .to_string();
             out.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height},NAME=\"{name}\"\nvariants/{}/index.m3u8\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height},NAME=\"{name}\",CODECS=\"{codecs}\"\nvariants/{}/index.m3u8\n",
                 variant.id
             ));
         }
@@ -464,46 +460,123 @@ impl Package {
             .filter(|src| Path::new(src).is_file())
             .or_else(|| package_source.filter(|src| Path::new(src).is_file()))?;
         let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
-        let output = match self.package_type {
-            PackageType::Hls => {
-                let seg_pattern = dir.join("seg%06d.ts");
-                std::process::Command::new(&ffmpeg)
-                    .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_filename"])
-                    .arg(&seg_pattern)
-                    .arg(dir.join("index.m3u8"))
-                    .output()
+
+        // Variants specify their resolution / bitrate / codec in config (or
+        // rendition name); when a readable source exists the variant output is
+        // transcoded to that ladder rung instead of being remuxed.
+        let target: Option<(String, &'static str, u32)> = match variant {
+            Some(variant) if !variant_remux_only(variant) => {
+                let (width, height) = variant_resolution(variant);
+                Some((
+                    format!("scale={width}:{height}"),
+                    variant_video_codec(variant),
+                    variant_video_bitrate_kbps(variant),
+                ))
             }
-            PackageType::Dash => std::process::Command::new(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy", "-f", "dash", "-seg_duration", "2", "-use_template", "1", "-use_timeline", "1"])
-                .arg(dir.join("manifest.mpd"))
-                .output(),
+            _ => None,
+        };
+        let label = match variant {
+            Some(variant) => format!("variant '{}'", variant.name),
+            None => "package".to_string(),
+        };
+        let base_name = variant.map(|v| v.name.as_str()).unwrap_or(self.name.as_str());
+        let safe_stem = {
+            let safe: String = base_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if safe.is_empty() {
+                "output".to_string()
+            } else {
+                safe
+            }
+        };
+
+        let mut command = std::process::Command::new(&ffmpeg);
+        command.args(["-hide_banner", "-loglevel", "error", "-y", "-i", src]);
+        if let Some((scale, codec, kbps)) = &target {
+            let bitrate = format!("{kbps}k");
+            command.args([
+                "-vf",
+                scale.as_str(),
+                "-c:v",
+                variant_ffmpeg_video_encoder(codec),
+                "-b:v",
+                bitrate.as_str(),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+            ]);
+        }
+        match self.package_type {
+            PackageType::Hls => {
+                if target.is_none() {
+                    command.args(["-c", "copy"]);
+                }
+                let seg_pattern = dir.join("seg%06d.ts");
+                command
+                    .args([
+                        "-hls_time",
+                        "2",
+                        "-hls_playlist_type",
+                        "vod",
+                        "-hls_segment_filename",
+                    ])
+                    .arg(&seg_pattern)
+                    .arg(dir.join("index.m3u8"));
+            }
+            PackageType::Dash => {
+                if target.is_none() {
+                    command.args(["-c", "copy"]);
+                }
+                command
+                    .args([
+                        "-f",
+                        "dash",
+                        "-seg_duration",
+                        "2",
+                        "-use_template",
+                        "1",
+                        "-use_timeline",
+                        "1",
+                    ])
+                    .arg(dir.join("manifest.mpd"));
+            }
             PackageType::Mp4 => {
-                let base_name = match variant {
-                    Some(variant) => variant.name.as_str(),
-                    None => self.name.as_str(),
-                };
-                let safe: String = base_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-                let file_name = if safe.is_empty() { "output.mp4".to_string() } else { format!("{safe}.mp4") };
-                std::process::Command::new(&ffmpeg)
-                    .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy"])
-                    .arg(dir.join(file_name))
-                    .output()
+                if target.is_none() {
+                    command.args(["-c", "copy"]);
+                }
+                command.arg(dir.join(format!("{safe_stem}.mp4")));
+            }
+            PackageType::TransportStream if target.is_some() => {
+                command
+                    .args(["-f", "mpegts"])
+                    .arg(dir.join(format!("{safe_stem}.ts")));
             }
             _ => return None,
-        };
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => return Some(Err(format!("failed to run ffmpeg: {e}"))),
+        }
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(err) => return Some(Err(format!("failed to run ffmpeg: {err}"))),
         };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Some(Err(format!("ffmpeg package failed: {}", stderr.trim())));
+            return Some(Err(format!("ffmpeg {label} failed: {}", stderr.trim())));
         }
         let mut files = Vec::new();
         collect_files(dir, &mut files);
         files.sort();
         if files.is_empty() {
-            return Some(Err("ffmpeg produced no package files".into()));
+            return Some(Err(format!("ffmpeg {label} produced no output files")));
         }
         Some(Ok(files))
     }
@@ -595,6 +668,99 @@ pub fn dash_manifest_for_variant(variant: &PackageVariant) -> String {
         xml_escape(&variant.name),
         variant.id
     )
+}
+
+/// Target video codec name for a variant (`h264` default, `hevc`, `av1`).
+pub fn variant_video_codec(variant: &PackageVariant) -> &'static str {
+    match variant
+        .config
+        .get("video_codec")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("hevc") | Some("h265") | Some("h.265") => "hevc",
+        Some("av1") => "av1",
+        _ => "h264",
+    }
+}
+
+/// Target video bitrate in kbps for a variant (explicit `video_bitrate_kbps`,
+/// else `bandwidth_bps / 1000`, else 3000 kbps).
+pub fn variant_video_bitrate_kbps(variant: &PackageVariant) -> u32 {
+    if let Some(kbps) = variant
+        .config
+        .get("video_bitrate_kbps")
+        .and_then(Value::as_u64)
+        .filter(|v| *v >= 16)
+    {
+        return u32::try_from(kbps).unwrap_or(200_000).min(200_000);
+    }
+    if let Some(bps) = variant
+        .config
+        .get("bandwidth_bps")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+    {
+        return u32::try_from((bps / 1000).max(16)).unwrap_or(200_000).min(200_000);
+    }
+    3000
+}
+
+/// Advertised `BANDWIDTH` (bits per second) for the HLS master playlist.
+pub fn variant_bandwidth_bps(variant: &PackageVariant) -> u64 {
+    if let Some(bps) = variant
+        .config
+        .get("bandwidth_bps")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+    {
+        return bps;
+    }
+    if variant
+        .config
+        .get("video_bitrate_kbps")
+        .and_then(Value::as_u64)
+        .filter(|v| *v >= 16)
+        .is_some()
+    {
+        return u64::from(variant_video_bitrate_kbps(variant)) * 1000;
+    }
+    3_000_000
+}
+
+/// RFC 6381 codec string advertised in the master playlist for a variant.
+pub fn variant_codecs(variant: &PackageVariant) -> &'static str {
+    match variant_video_codec(variant) {
+        "hevc" => "hvc1.1.6.L93.B0",
+        "av1" => "av01.0.04M.08",
+        _ => "avc1.640028",
+    }
+}
+
+/// ffmpeg video encoder name for a variant codec.
+fn variant_ffmpeg_video_encoder(codec: &str) -> &'static str {
+    match codec {
+        "hevc" => "libx265",
+        "av1" => "libsvtav1",
+        _ => "libx264",
+    }
+}
+
+/// Whether a variant opts out of transcoding and is remuxed (`copy: true` or
+/// `transcode: false`).
+fn variant_remux_only(variant: &PackageVariant) -> bool {
+    variant
+        .config
+        .get("copy")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || variant
+            .config
+            .get("transcode")
+            .and_then(Value::as_bool)
+            .map(|flag| !flag)
+            .unwrap_or(false)
 }
 
 /// Best-effort resolution for a variant from explicit config `width`/`height`

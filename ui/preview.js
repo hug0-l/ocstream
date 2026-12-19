@@ -1,16 +1,19 @@
 /* OpenCapture Stream — standalone HLS / MPEG-DASH preview pages.
  * Same-origin only: the manifest comes from ?stream=<same-origin path>.
- * No external player libraries or external network resources. The manifest is
- * always fetched and parsed into a summary (HLS: master variants/media
- * segments/duration; DASH: MPD type/duration/representations/segment
- * templates). When the browser has native HLS/DASH playback the manifest is
- * also loaded into the video element; otherwise the parsed details, segment
- * list and manifest text are shown with a clear fallback message.
+ * No external player libraries or external network resources. Manifest parsing
+ * lives in /ui/preview-parse.js (OCPreviewParse), which covers HLS variants +
+ * EXT-X-MEDIA alternate renditions/media segments and DASH MPDs with BaseURL,
+ * SegmentTemplate/Timeline, SegmentList, SegmentBase, multi-Period timelines
+ * and ContentProtection (DRM) detection. When the browser has native HLS/DASH
+ * playback the manifest is also loaded into the video element; otherwise the
+ * page shows parsed details, variant/segment/period lists and raw manifest
+ * text with a clear fallback message.
  */
 (() => {
   'use strict';
 
   const kind = document.body.dataset.previewKind === 'dash' ? 'dash' : 'hls';
+  const parser = (typeof globalThis !== 'undefined' && globalThis.OCPreviewParse) || null;
   const video = document.getElementById(kind === 'dash' ? 'dash-player' : 'hls-player');
   const statusEl = document.getElementById('preview-status');
   const stateEl = document.getElementById('preview-state');
@@ -58,7 +61,6 @@
     fallbackEl.textContent = text || defaultFallback;
   }
 
-  /* Only same-origin absolute paths are accepted as a stream parameter. */
   function safeStreamPath(raw) {
     const value = (raw || '').trim();
     if (!value) return '';
@@ -70,7 +72,7 @@
 
   function nativePlaybackSupported() {
     if (!video || typeof video.canPlayType !== 'function') return false;
-    return video.canPlayType(config.mime) !== '' || video.canPlayType('application/x-mpegURL') !== '';
+    return video.canPlayType(config.mime) !== '' || video.canPlayType('video/mp4') !== '';
   }
 
   function formatDuration(seconds) {
@@ -88,195 +90,6 @@
       return `${minutes}m ${secs}s`;
     }
     return `${Math.round(total * 10) / 10}s`;
-  }
-
-  function parseAttributeList(text) {
-    const attrs = {};
-    const re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
-    let match;
-    while ((match = re.exec(text || ''))) {
-      let value = match[2] || '';
-      if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
-      attrs[match[1]] = value;
-    }
-    return attrs;
-  }
-
-  function parseHls(text) {
-    const result = {
-      manifestType: 'media',
-      variants: [],
-      segments: [],
-      targetDuration: '',
-      endList: false,
-      encrypted: false,
-      totalDuration: 0,
-    };
-    const lines = text.split(/\r?\n/).map((line) => line.trim());
-    if (lines.some((line) => line.startsWith('#EXT-X-STREAM-INF'))) {
-      result.manifestType = 'master';
-      let pending = null;
-      for (const line of lines) {
-        if (line.startsWith('#EXT-X-STREAM-INF')) {
-          const attrs = parseAttributeList(line.slice(line.indexOf(':') + 1));
-          pending = {
-            bandwidth: attrs.BANDWIDTH || '',
-            resolution: attrs.RESOLUTION || '',
-            codecs: attrs.CODECS || '',
-            name: attrs.NAME || '',
-            url: '',
-          };
-        } else if (pending && line && !line.startsWith('#')) {
-          pending.url = line;
-          result.variants.push(pending);
-          pending = null;
-        }
-      }
-      return result;
-    }
-    let duration = null;
-    for (const line of lines) {
-      if (line.startsWith('#EXT-X-TARGETDURATION')) {
-        result.targetDuration = line.slice(line.indexOf(':') + 1).trim();
-      } else if (line === '#EXT-X-ENDLIST') {
-        result.endList = true;
-      } else if (line.startsWith('#EXT-X-KEY')) {
-        if (/METHOD=(?!NONE)/.test(line)) result.encrypted = true;
-      } else if (line.startsWith('#EXTINF:')) {
-        const value = parseFloat(line.slice(8));
-        duration = Number.isFinite(value) ? value : null;
-      } else if (line && !line.startsWith('#')) {
-        const segmentDuration = duration || 0;
-        result.segments.push({ url: line, duration: segmentDuration });
-        result.totalDuration += segmentDuration;
-        duration = null;
-      }
-    }
-    return result;
-  }
-
-  function parseDash(text) {
-    const result = {
-      type: '',
-      duration: '',
-      minBufferTime: '',
-      profiles: '',
-      representations: [],
-      segments: [],
-      error: '',
-    };
-    if (typeof DOMParser === 'undefined') {
-      result.error = 'manifest parser unavailable';
-      return result;
-    }
-    let doc;
-    try {
-      doc = new DOMParser().parseFromString(text, 'application/xml');
-    } catch (err) {
-      result.error = err && err.message ? err.message : 'XML parse error';
-      return result;
-    }
-    if (!doc || doc.getElementsByTagName('parsererror').length > 0) {
-      result.error = 'manifest is not well-formed XML';
-      return result;
-    }
-    const mpd = doc.documentElement;
-    if (!mpd || mpd.localName !== 'MPD') {
-      result.error = 'root element is not MPD';
-      return result;
-    }
-    result.type = mpd.getAttribute('type') || '';
-    result.duration = mpd.getAttribute('mediaPresentationDuration') || '';
-    result.minBufferTime = mpd.getAttribute('minBufferTime') || '';
-    result.profiles = mpd.getAttribute('profiles') || '';
-    const representations = doc.getElementsByTagName('Representation');
-    Array.from(representations).slice(0, 24).forEach((rep, index) => {
-      const id = rep.getAttribute('id') || String(index + 1);
-      const bandwidth = rep.getAttribute('bandwidth') || '';
-      const mimeType = rep.getAttribute('mimeType') || (rep.parentElement && rep.parentElement.getAttribute('mimeType')) || '';
-      const codecs = rep.getAttribute('codecs') || (rep.parentElement && rep.parentElement.getAttribute('codecs')) || '';
-      const template = rep.getElementsByTagName('SegmentTemplate')[0]
-        || (rep.parentElement && rep.parentElement.getElementsByTagName('SegmentTemplate')[0])
-        || null;
-      const representation = {
-        id,
-        bandwidth,
-        codecs,
-        mimeType,
-        width: rep.getAttribute('width') || '',
-        height: rep.getAttribute('height') || '',
-        template: '',
-        segmentCount: 0,
-        urls: [],
-        kind: 'representation',
-      };
-      if (template) {
-        const media = template.getAttribute('media') || '';
-        const init = template.getAttribute('initialization') || '';
-        const startNumber = Number(template.getAttribute('startNumber') || '1');
-        const duration = template.getAttribute('duration') || '';
-        const timescale = template.getAttribute('timescale') || '1';
-        representation.template = `media ${media || '—'} · init ${init || '—'} · startNumber ${startNumber} · duration ${duration || '—'}/${timescale}`;
-        const fill = (pattern, number, time) => pattern
-          .replace(/\$RepresentationID\$/g, id)
-          .replace(/\$Bandwidth\$/g, bandwidth || '0')
-          .replace(/\$Number(?:%0(\d+)d)?\$/g, (_, width) => String(number).padStart(width ? Number(width) : 1, '0'))
-          .replace(/\$Time(?:%0(\d+)d)?\$/g, (_, width) => String(time).padStart(width ? Number(width) : 1, '0'));
-        if (init && media) representation.urls.push(fill(init, startNumber, 0));
-        const timeline = template.getElementsByTagName('S');
-        if (timeline.length > 0) {
-          let time = 0;
-          let count = 0;
-          for (let i = 0; i < timeline.length && count < 10; i += 1) {
-            const node = timeline[i];
-            const t = node.getAttribute('t');
-            if (t !== null) time = Number(t);
-            const d = Number(node.getAttribute('d') || '0');
-            const r = Number(node.getAttribute('r') || '0');
-            for (let k = 0; k <= r && count < 10; k += 1) {
-              if (media) representation.urls.push(fill(media, startNumber + count, time));
-              time += d;
-              count += 1;
-            }
-          }
-          representation.segmentCount = count;
-        } else if (media && duration) {
-          const sample = 6;
-          for (let i = 0; i < sample; i += 1) {
-            representation.urls.push(fill(media, startNumber + i, i * Number(duration)));
-          }
-          representation.segmentCount = sample;
-        }
-        if (representation.urls.length > 0 && representation.segmentCount === 0) {
-          representation.segmentCount = representation.urls.length;
-        }
-      }
-      result.representations.push(representation);
-      representation.urls.forEach((url) => {
-        if (result.segments.length < 24) result.segments.push({ url, representation: id });
-      });
-    });
-    // Minimal MPD documents without Representation elements (for example the
-    // placeholder manifest) still report their Period structure.
-    if (result.representations.length === 0) {
-      const periods = doc.getElementsByTagName('Period');
-      Array.from(periods).forEach((period, index) => {
-        const periodId = period.getAttribute('id') || String(index + 1);
-        result.representations.push({
-          id: `period-${periodId}`,
-          bandwidth: '',
-          codecs: '',
-          mimeType: '',
-          width: '',
-          height: '',
-          template: `Period ${periodId} · start ${period.getAttribute('start') || 'PT0S'} · no representations`,
-          segmentCount: 0,
-          urls: [],
-          kind: 'period',
-        });
-      });
-    }
-    return result;
   }
 
   function clearDetails() {
@@ -309,9 +122,9 @@
       main.textContent = item.label;
       li.append(main);
       if (item.meta) {
-        const meta = document.createElement('small');
-        meta.textContent = item.meta;
-        li.append(meta);
+        const small = document.createElement('small');
+        small.textContent = item.meta;
+        li.append(small);
       }
       segmentsEl.append(li);
     });
@@ -319,26 +132,53 @@
   }
 
   function summarizeHls(parsed) {
+    const media = Array.isArray(parsed.media) ? parsed.media : [];
     if (parsed.manifestType === 'master') {
       const rows = [
         ['Manifest type', 'Master playlist (#EXT-X-STREAM-INF)'],
         ['Variant streams', String(parsed.variants.length)],
+        ['Alternate renditions', String(media.length)],
       ];
+      if (media.length) {
+        rows.push(['Rendition types', Array.from(new Set(media.map((m) => m.type || 'unknown'))).join(', ')]);
+      }
       renderDetails(rows);
       const items = parsed.variants.slice(0, 24).map((variant) => ({
-        label: `${variant.name || 'variant'} → ${variant.url || '—'}`,
-        meta: [variant.resolution || 'resolution —', variant.bandwidth ? `${Math.round(Number(variant.bandwidth) / 1000)} kbps` : '', variant.codecs || ''].filter(Boolean).join(' · '),
+        label: `${variant.iFrameOnly ? '[I-frame] ' : ''}${variant.name || 'variant'} → ${variant.url || '—'}`,
+        meta: [
+          variant.resolution || 'resolution —',
+          variant.bandwidth ? `${Math.round(Number(variant.bandwidth) / 1000)} kbps` : '',
+          variant.codecs || '',
+          variant.frameRate ? `${variant.frameRate} fps` : '',
+        ].filter(Boolean).join(' · '),
       }));
-      renderSegments('Variant streams', items);
-      return `${parsed.variants.length} variant stream${parsed.variants.length === 1 ? '' : 's'}`;
+      media.slice(0, 24).forEach((entry) => {
+        const flags = [];
+        if (entry.isDefault) flags.push('default');
+        if (entry.autoSelect) flags.push('auto-select');
+        if (entry.forced) flags.push('forced');
+        if (entry.instreamId) flags.push(entry.instreamId);
+        items.push({
+          label: `[${entry.type || 'MEDIA'}] ${entry.name || entry.groupId || 'rendition'} → ${entry.uri || 'embedded (no URI)'}`,
+          meta: [
+            entry.groupId ? `group ${entry.groupId}` : '',
+            entry.language || '',
+            entry.characteristics || '',
+            flags.join(', '),
+          ].filter(Boolean).join(' · '),
+        });
+      });
+      renderSegments('Variant streams / alternate renditions', items);
+      return `${parsed.variants.length} variant${parsed.variants.length === 1 ? '' : 's'}${media.length ? `, ${media.length} alternate rendition${media.length === 1 ? '' : 's'}` : ''}`;
     }
     const rows = [
-      ['Manifest type', parsed.endList ? 'VOD media playlist (#EXT-X-ENDLIST)' : 'Live / event media playlist'],
+      ['Manifest type', parsed.endList ? 'VOD media playlist (#EXT-X-ENDLIST)' : (parsed.playlistType === 'EVENT' ? 'Event media playlist' : 'Live media playlist')],
       ['Segments', String(parsed.segments.length)],
       ['Total duration', formatDuration(parsed.totalDuration)],
       ['Target duration', parsed.targetDuration ? `${parsed.targetDuration}s` : '—'],
       ['Encryption', parsed.encrypted ? 'encrypted (#EXT-X-KEY)' : 'none / clear'],
     ];
+    if (parsed.playlistType) rows.splice(1, 0, ['Playlist type', parsed.playlistType]);
     renderDetails(rows);
     const items = parsed.segments.slice(0, 24).map((segment, index) => ({
       label: `#${index + 1} ${segment.url}`,
@@ -349,26 +189,55 @@
   }
 
   function summarizeDash(parsed) {
+    const drm = Array.isArray(parsed.drm) ? parsed.drm : [];
+    const drmSchemes = Array.from(new Set(drm.map((entry) => entry.schemeIdUri)));
+    const periods = Array.isArray(parsed.periods) ? parsed.periods : [];
     const rows = [
       ['Manifest type', parsed.type === 'dynamic' ? 'dynamic (live)' : (parsed.type || 'static')],
       ['Duration', parsed.duration || '—'],
       ['Min buffer time', parsed.minBufferTime || '—'],
+      ['Periods', String(periods.length)],
+      ['Representations', String(parsed.representations.length)],
       ['Profiles', parsed.profiles || '—'],
-      ['Representations / Periods', String(parsed.representations.length)],
+      ['DRM / ContentProtection', drm.length ? `detected: ${drm.length} element${drm.length === 1 ? '' : 's'} (${drmSchemes.join(', ')}${drm.some((d) => d.keyId) ? '; default_KID present' : ''})` : 'none detected'],
     ];
+    if (parsed.baseUrls && parsed.baseUrls.length) {
+      rows.push(['MPD BaseURL', parsed.baseUrls.slice(0, 2).join(' , ')]);
+    }
+    const periodList = periods.map((period) => `${period.id}${period.start ? '@' + period.start : ''}${period.representations ? ` (${period.representations} rep${period.representations === 1 ? '' : 's'})` : ''}`);
+    if (periodList.length) rows.push(['Period timeline', periodList.join(' → ').slice(0, 240)]);
+    if (parsed.segmentLists && parsed.segmentLists.length) {
+      rows.push(['SegmentList', `${parsed.segmentLists.length} list${parsed.segmentLists.length === 1 ? '' : 's'} (${parsed.segmentLists[0].count} SegmentURL, duration ${parsed.segmentLists[0].duration || '—'}/${parsed.segmentLists[0].timescale || '1'})`]);
+    }
+    if (parsed.segmentBases && parsed.segmentBases.length) {
+      rows.push(['SegmentBase', `${parsed.segmentBases.length} base${parsed.segmentBases.length === 1 ? '' : 's'} (indexRange ${parsed.segmentBases[0].indexRange || '—'}, init ${parsed.segmentBases[0].initialization || '—'})`]);
+    }
     renderDetails(rows);
-    let items = parsed.segments.slice(0, 24).map((segment, index) => ({
-      label: `#${index + 1} [rep ${segment.representation}] ${segment.url}`,
+    let items = parsed.segments.slice(0, 30).map((segment, index) => ({
+      label: `#${index + 1} [${segment.periodId} · ${segment.representationId}] ${segment.url}`,
+      meta: segment.kind === 'init' ? 'initialization' : (segment.kind === 'base' ? 'base resource' : 'media segment'),
     }));
     if (items.length === 0) {
       items = parsed.representations.slice(0, 24).map((rep) => ({
-        label: `${rep.kind === 'period' ? rep.id : `Representation ${rep.id}`}${rep.bandwidth ? ` · ${Math.round(Number(rep.bandwidth) / 1000)} kbps` : ''}`,
-        meta: [rep.codecs || '', rep.width && rep.height ? `${rep.width}x${rep.height}` : '', rep.template || 'no SegmentTemplate'].filter(Boolean).join(' · '),
+        label: `Representation ${rep.id}${rep.bandwidth ? ` · ${Math.round(Number(rep.bandwidth) / 1000)} kbps` : ''} [period ${rep.periodId}]`,
+        meta: [
+          rep.codecs || '',
+          rep.width && rep.height ? `${rep.width}x${rep.height}` : '',
+          rep.mimeType || rep.contentType || '',
+          rep.segmentKind === 'template' && !rep.segmentCount ? 'template without media timeline' : rep.template || (rep.segmentKind !== 'none' ? rep.segmentKind : ''),
+        ].filter(Boolean).join(' · '),
+      }));
+    }
+    if (items.length === 0 && periods.length) {
+      items = periods.map((period) => ({
+        label: `Period ${period.id} · start ${period.start || '—'}`,
+        meta: `duration ${period.duration || '—'} · ${period.representations} representation(s)`,
       }));
     }
     renderSegments('Representations / segments', items);
     const segmentText = parsed.segments.length > 0 ? `, ${parsed.segments.length} segment sample${parsed.segments.length === 1 ? '' : 's'}` : '';
-    return `${parsed.representations.length} representation${parsed.representations.length === 1 ? '' : 's'}${segmentText}`;
+    const drmText = drm.length > 0 ? `, DRM detected (${drmSchemes.length} scheme${drmSchemes.length === 1 ? '' : 's'})` : '';
+    return `${parsed.representations.length} representation${parsed.representations.length === 1 ? '' : 's'} across ${periods.length} period${periods.length === 1 ? '' : 's'}${segmentText}${drmText}`;
   }
 
   async function load() {
@@ -397,6 +266,12 @@
       setFallback('The preview page only loads same-origin manifests (for example /packages/1/index.m3u8). External URLs are not requested.');
       return;
     }
+    if (!parser) {
+      setStatus('Manifest parser script (/ui/preview-parse.js) is not loaded.', 'bad');
+      setState('parser missing', 'bad');
+      setFallback('The shared manifest parser /ui/preview-parse.js could not be loaded from this same-origin server.');
+      return;
+    }
     if (streamEl) streamEl.textContent = stream;
     if (openLink) {
       openLink.href = stream;
@@ -413,7 +288,7 @@
     } catch (err) {
       setStatus(`Manifest fetch failed: ${err.message || err}`, 'bad');
       setState('unavailable', 'bad');
-      setFallback(`Could not load ${stream}. Materialize the package first, or check the ?stream= path.`);
+      setFallback(`Could not load ${stream}. Materialize the package or start the channel first, or check the ?stream= path.`);
       return;
     }
 
@@ -428,7 +303,7 @@
       return;
     }
 
-    const parsed = kind === 'dash' ? parseDash(manifestText) : parseHls(manifestText);
+    const parsed = kind === 'dash' ? parser.parseDash(manifestText) : parser.parseHls(manifestText);
     let summary = '';
     let hasPlayableStructure = false;
     if (kind === 'dash') {
@@ -438,10 +313,12 @@
         setFallback('The DASH manifest was fetched but could not be parsed as XML MPD. The raw manifest text is shown below.');
         return;
       }
-      hasPlayableStructure = parsed.representations.length > 0;
+      hasPlayableStructure = parsed.representations.length > 0 || parsed.periods.length > 0;
       summary = summarizeDash(parsed);
     } else {
-      hasPlayableStructure = parsed.manifestType === 'master' ? parsed.variants.length > 0 : parsed.segments.length > 0;
+      hasPlayableStructure = parsed.manifestType === 'master'
+        ? (parsed.variants.length > 0 || (parsed.media || []).some((m) => m.uri))
+        : parsed.segments.length > 0;
       summary = summarizeHls(parsed);
     }
 
@@ -461,12 +338,12 @@
     if (!nativePlaybackSupported()) {
       setStatus(`Manifest fetched and parsed: ${summary}. Native ${config.label} playback is not available in this browser; details and the segment list are shown below.`, 'ok');
       setState('manifest parsed', 'ok');
-      setFallback(`This browser cannot play ${config.label} natively. The manifest was fetched and parsed (${summary}); the details, segment/variant list and raw manifest are shown below. Use a browser or player with native ${config.label} support for live playback — no external player library is loaded.`);
+      setFallback(`This browser cannot play ${config.label} natively. The manifest was fetched and parsed (${summary}); the details, segment/variant/period list and raw manifest are shown below. Use a browser or player with native ${config.label} support for live playback — no external player library is loaded.`);
       return;
     }
 
     video.addEventListener('error', () => {
-      setStatus(`Playback error while loading ${stream}. The manifest was fetched and parsed (${summary}); segments may be placeholders.`, 'bad');
+      setStatus(`Playback error while loading ${stream}. The manifest was fetched and parsed (${summary}); segments may be placeholders or use codecs this browser cannot decode.`, 'bad');
       setState('playback error', 'bad');
     }, { once: true });
     video.src = stream;
@@ -477,7 +354,7 @@
     }
     setStatus(`${config.label} manifest loaded into the native player (${summary}).`, 'ok');
     setState('playable', 'ok');
-    setFallback(`If playback does not start, confirm the segments listed below exist and press play on the video element.`);
+    setFallback('If playback does not start, confirm the segments listed below exist and press play on the video element.');
   }
 
   if (reloadBtn) reloadBtn.addEventListener('click', load);

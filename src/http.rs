@@ -494,7 +494,7 @@ impl AppState {
                 }
                 // A stored start that does not fall on a matching weekday/
                 // recurrence day is skipped forward without starting anything.
-                if !schedule.matches_day(schedule.start_ms / 86_400_000) {
+                if !schedule.matches_day(schedule.local_day_of_ms(schedule.start_ms)) {
                     match schedule.first_occurrence_at_or_after(schedule.start_ms) {
                         Some(next) => schedule.start_ms = next,
                         None => {
@@ -1418,6 +1418,50 @@ pub fn route_http_with_headers(
         } else if read_package_file(parts[1], &relative).is_some() {
             return HttpResponse::json(405, json!({ "error": "method not allowed" }));
         }
+    }
+    // Live channel HLS preview playlist/segments: `/channels/{id}/live/{file}`.
+    if parts.len() == 4
+        && parts[0] == "channels"
+        && parts[2] == "live"
+        && parts[1].parse::<u32>().ok().is_some_and(|id| id > 0)
+        && is_safe_package_file(parts[3])
+    {
+        if !method.eq_ignore_ascii_case("GET") {
+            return HttpResponse::json(405, json!({ "error": "method not allowed" }));
+        }
+        let id: u32 = parts[1].parse().unwrap_or(0);
+        if let Some(channel) = state.channels.get(id) {
+            let dir = if channel.output_dir.trim().is_empty() {
+                crate::media_pipeline::default_output_dir(id)
+            } else {
+                std::path::PathBuf::from(channel.output_dir.trim())
+            };
+            let path = dir.join(parts[3]);
+            if path.is_file() {
+                if let Ok(bytes) = fs::read(&path) {
+                    let name = parts[3];
+                    let content_type = if name.ends_with(".m3u8") {
+                        "application/vnd.apple.mpegurl"
+                    } else if name.ends_with(".ts") {
+                        "video/mp2t"
+                    } else if name.ends_with(".m4s") {
+                        "video/iso.segment"
+                    } else if name.ends_with(".mp4") {
+                        "video/mp4"
+                    } else {
+                        "application/octet-stream"
+                    };
+                    return HttpResponse {
+                        status: 200,
+                        body: ResponseBody::File {
+                            content_type: content_type.to_string(),
+                            bytes,
+                        },
+                    };
+                }
+            }
+        }
+        return HttpResponse::json(404, json!({ "error": "live preview file not found" }));
     }
     // In-app caption preview route `/live/captions/<machine>/<channel>` serves
     // the SPA shell; the client maps the path onto its `#/live/captions/...`
@@ -2671,7 +2715,7 @@ fn create_schedule(state: &mut AppState, body: &str) -> (u16, Value) {
 /// Apply the structured event fields present in `obj` to `schedule`.
 /// Missing keys leave the existing value untouched (so the same helper serves
 /// create defaults and partial `PUT` updates).
-fn apply_schedule_fields(
+pub(crate) fn apply_schedule_fields(
     schedule: &mut ScheduledChannel,
     obj: &Map<String, Value>,
 ) -> Result<(), String> {
@@ -2699,8 +2743,35 @@ fn apply_schedule_fields(
             ),
         };
     }
+    if let Some(raw) = obj.get("tz_offset_minutes") {
+        schedule.tz_offset_minutes = match raw {
+            Value::Null => 0,
+            other => {
+                let parsed = other
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|minutes| {
+                        (-store::MAX_TZ_OFFSET_MINUTES..=store::MAX_TZ_OFFSET_MINUTES)
+                            .contains(minutes)
+                    });
+                match parsed {
+                    Some(minutes) => minutes,
+                    None => {
+                        return Err(format!(
+                            "field 'tz_offset_minutes' must be an integer in -{}..={}",
+                            store::MAX_TZ_OFFSET_MINUTES,
+                            store::MAX_TZ_OFFSET_MINUTES
+                        ))
+                    }
+                }
+            }
+        };
+    }
     if schedule.recurrence == "monthly" && schedule.month_day.is_none() {
-        schedule.month_day = Some(store::utc_day_of_month(schedule.start_ms));
+        schedule.month_day = Some(store::local_day_of_month(
+            schedule.start_ms,
+            schedule.tz_offset_minutes,
+        ));
     }
     if let Some(raw) = obj.get("end_ms") {
         schedule.end_ms = store::parse_optional_epoch(Some(raw), "end_ms")?;
@@ -3368,7 +3439,7 @@ fn package_variant_status(
     })
 }
 
-fn package_status_json(package: &packages::Package) -> Value {
+pub(crate) fn package_status_json(package: &packages::Package) -> Value {
     let (directory, files) = package_files_on_disk(package.id);
     let manifest_name = package_manifest_name(package.package_type);
     let manifest = package_file_entry(&files, manifest_name).cloned();
@@ -4407,16 +4478,26 @@ fn qr_route(body: &str) -> (u16, Value) {
         Some(_) => return (400, json!({ "error": "field 'text' must be a string" })),
         None => return (400, json!({ "error": "field 'text' is required" })),
     };
-    match crate::qr::encode_text(&text) {
+    let ecc = match obj.get("ecc") {
+        None | Some(Value::Null) => crate::qr::Ecc::L,
+        Some(Value::String(text)) => match crate::qr::Ecc::parse(text) {
+            Some(ecc) => ecc,
+            None => return (400, json!({ "error": format!("field 'ecc' must be one of L, M, Q, H (got '{text}')") })),
+        },
+        Some(_) => return (400, json!({ "error": "field 'ecc' must be a string (L, M, Q or H)" })),
+    };
+    match crate::qr::encode_text_with_ecc(&text, ecc) {
         Ok(code) => (
             200,
             json!({
                 "ok": true,
                 "payload": text,
-                "ecc": crate::qr::ECC_LEVEL,
+                "ecc": code.ecc.as_str(),
                 "version": code.version,
                 "size": code.size,
                 "mask": code.mask,
+                "utf8_eci": code.utf8_eci,
+                "encoding": if code.utf8_eci { "utf-8" } else { "iso-8859-1" },
                 "modules": code.to_matrix_strings(),
                 "svg": code.to_svg(),
             }),
@@ -4472,6 +4553,22 @@ fn channel_preview(state: &AppState, id: u32) -> (u16, Value) {
         (json!([]), "none")
     };
     let cue_count = captions.as_array().map(|items| items.len()).unwrap_or(0);
+    let output_dir = if channel.output_dir.trim().is_empty() {
+        crate::media_pipeline::default_output_dir(id)
+    } else {
+        PathBuf::from(channel.output_dir.trim())
+    };
+    let preview_available = output_dir.join("index.m3u8").is_file();
+    let preview_url = if preview_available {
+        Some(format!("/channels/{id}/live/index.m3u8"))
+    } else {
+        None
+    };
+    let preview_message = if preview_available {
+        "Live HLS preview playlist is available from this channel's media pipeline."
+    } else {
+        "No live video preview available yet. Start the channel to produce its HLS preview playlist."
+    };
     let path = format!("/live/captions/local/{id}");
     (
         200,
@@ -4491,6 +4588,9 @@ fn channel_preview(state: &AppState, id: u32) -> (u16, Value) {
                 "cue_source": cue_source,
                 "cue_count": cue_count,
                 "captions": captions,
+                "preview_available": preview_available,
+                "preview_url": preview_url,
+                "preview_message": preview_message,
             },
         }),
     )
