@@ -7,6 +7,7 @@
 //! - the channel/worker state machine, real worker child-process management
 //!   and in-memory manager ([`channel`], [`worker`]);
 //! - the output package model, store and materialization ([`packages`]);
+//! - the encoder/stream model, presets and validation ([`encoders`]);
 //! - S3-compatible push/deploy output configuration validation ([`outputs`]),
 //!   SigV4 signing ([`sigv4`]) and the HTTP push state machine/client ([`s3push`]);
 //! - SNMP agent configuration, a configurable placeholder OID map ([`snmp`])
@@ -23,6 +24,7 @@
 
 pub mod channel;
 pub mod cred_store;
+pub mod encoders;
 pub mod etcd_v3;
 pub mod gzip;
 pub mod http;
@@ -54,6 +56,7 @@ pub mod ws_commands;
 pub use channel::{
     Channel, ChannelDetails, ChannelError, ChannelManager, ChannelState, WorkerKind, Workers,
 };
+pub use encoders::{Encoder, EncoderError, EncoderStore, EncoderStream};
 pub use http::{route, route_http, serve, AppState, HttpResponse, ResponseBody};
 pub use identity::{ProductInfo, PRODUCT_INFO};
 pub use outputs::{OutputConfigError, OutputMode, S3OutputConfig, DEFAULT_REGION};

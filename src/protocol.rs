@@ -746,13 +746,7 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
             }
             let id = state.next_schedule_id;
             state.next_schedule_id = id.saturating_add(1);
-            let schedule = ScheduledChannel {
-                id,
-                channel_id,
-                start_ms,
-                note,
-                fired: false,
-            };
+            let schedule = ScheduledChannel::new(id, channel_id, start_ms, note);
             let payload = schedule.to_json();
             state.schedules.push(schedule);
             vec![reply(

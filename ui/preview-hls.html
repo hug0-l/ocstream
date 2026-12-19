@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="OpenCapture Stream standalone HLS manifest preview page.">
+  <title>HLS Live Stream Preview</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/preview.css">
+  <script src="/ui/preview.js" defer></script>
+</head>
+<body data-preview-kind="hls">
+  <main class="preview-page">
+    <header class="preview-head">
+      <p class="preview-kicker">OpenCapture Stream · standalone preview</p>
+      <h1>HLS Live Stream Preview</h1>
+      <p class="preview-sub">HTTP Live Streaming manifest preview · own page, no control-room chrome, no external resources.</p>
+    </header>
+
+    <section class="preview-stage" aria-label="HLS player">
+      <video id="hls-player" width="640" height="480" controls playsinline muted preload="metadata"></video>
+      <p class="preview-status" id="preview-status" role="status" aria-live="polite">Reading ?stream= parameter…</p>
+    </section>
+
+    <section class="preview-info" aria-label="Manifest details">
+      <h2>Stream</h2>
+      <dl class="preview-kv">
+        <dt>Manifest</dt>
+        <dd><code id="preview-stream">—</code></dd>
+        <dt>State</dt>
+        <dd><span class="preview-pill" id="preview-state">waiting</span></dd>
+      </dl>
+      <div class="preview-actions">
+        <button type="button" id="preview-reload">Reload manifest</button>
+        <a id="preview-open" href="#" hidden>Open manifest</a>
+        <a href="/#/live/packages">Back to control room</a>
+      </div>
+      <p class="preview-fallback" id="preview-fallback">No stream given. Append <code>?stream=/packages/&lt;id&gt;/index.m3u8</code> (a same-origin manifest path) to preview it here.</p>
+      <pre id="preview-manifest" class="preview-manifest" hidden></pre>
+    </section>
+  </main>
+</body>
+</html>

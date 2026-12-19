@@ -114,6 +114,14 @@
           <span id="conn-label">Connecting…</span>
         </div>
 
+        <label class="lang-wrap" title="Language / 語言">
+          <span class="sr-only">Language</span>
+          <select id="language-select" class="lang-select" aria-label="Language">
+            <option value="en">English</option>
+            <option value="zh-Hant">繁體中文</option>
+          </select>
+        </label>
+
         <!-- Account menu -->
         <div class="menu-wrap">
           <button class="icon-btn account-btn" id="account-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Account">
@@ -385,61 +393,143 @@
                     <p class="detail-sub" id="program-detail-sub">—</p>
                   </div>
                   <div class="toolbar-actions">
-                    <button class="btn btn-sm" type="button" id="program-edit-button">Configure Program</button>
-                    <button class="btn btn-sm btn-danger" type="button" id="program-remove-button">Remove Program</button>
+                    <button class="btn btn-sm" type="button" id="program-edit-button" title="Edit Program">Configure Program</button>
+                    <button class="btn btn-sm" type="button" id="program-copy-button" title="Copy Program">Copy Program</button>
+                    <button class="btn btn-sm btn-danger" type="button" id="program-remove-button" title="Remove Program">Remove Program</button>
                   </div>
                 </div>
+                <p class="note" id="program-description-view">—</p>
 
-                <div class="placeholder-grid">
-                  <div class="panel placeholder-card">
-                    <h3>Program structure</h3>
-                    <div id="program-structure"></div>
-                    <p class="note" id="program-description-view">—</p>
-                  </div>
-                  <div class="panel placeholder-card">
-                    <h3>Materials</h3>
-                    <p class="note">Uploaded assets available as program materials. The resource browser reads GET /api/assets.</p>
-                    <ul class="plain-list" id="program-materials-list"></ul>
-                    <div class="toolbar-actions">
-                      <button class="btn btn-sm" type="button" id="program-browse-assets" title="Browse resources.">Browse</button>
+                <div class="depth-grid">
+                  <section class="panel depth-tree-panel" aria-labelledby="program-structure-title">
+                    <div class="card-head">
+                      <div>
+                        <p class="panel-kicker">Program → Rendition → Segment → Material</p>
+                        <h3 class="card-title" id="program-structure-title">Program structure</h3>
+                      </div>
+                      <div class="toolbar-actions">
+                        <button class="btn btn-sm btn-primary" type="button" id="rendition-add-button" title="Adds a new rendition.">Add Rendition</button>
+                      </div>
                     </div>
-                  </div>
+                    <div id="program-structure" class="depth-tree"></div>
+                  </section>
+
+                  <section class="panel depth-stage-panel" aria-labelledby="segment-detail-title">
+                    <div class="card-head">
+                      <div>
+                        <p class="panel-kicker">Segment detail</p>
+                        <h3 class="card-title" id="segment-detail-title">Segment</h3>
+                      </div>
+                      <div class="toolbar-actions">
+                        <button class="btn btn-sm" type="button" id="segment-active-button" title="Make this segment active.">Make this segment active.</button>
+                        <button class="btn btn-sm" type="button" id="segment-conditions-button" title="Manage the start and end conditions of this segment.">Trigger Conditions</button>
+                        <button class="btn btn-sm" type="button" id="segment-edit-button" title="Edit Segment">Edit Segment</button>
+                        <button class="btn btn-sm btn-danger" type="button" id="segment-remove-button" title="Remove Segment">Remove Segment</button>
+                      </div>
+                    </div>
+                    <p class="note" id="segment-detail-sub">—</p>
+                    <div class="stage-toolbar">
+                      <span class="pill" id="segment-active-pill">inactive</span>
+                      <span class="pill pill-quiet" id="segment-condition-pill">conditions: manual</span>
+                      <span class="stage-spacer"></span>
+                      <button class="btn btn-sm" type="button" id="preview-guides-toggle" aria-pressed="true" title="Toggle guides.">Guides</button>
+                      <button class="btn btn-sm" type="button" id="preview-labels-toggle" aria-pressed="true" title="Toggle labels.">Labels</button>
+                      <button class="btn btn-sm" type="button" id="segment-material-add" title="Add a new material.">+ Material</button>
+                      <button class="btn btn-sm" type="button" id="segment-material-browse" title="Browse resources.">Browse</button>
+                    </div>
+                    <div class="stage-wrap">
+                      <div class="stage" id="segment-preview-stage" aria-label="Segment preview canvas">
+                        <div class="stage-guides" id="segment-preview-guides" aria-hidden="true"><span class="guide-v"></span><span class="guide-h"></span></div>
+                        <div class="stage-layers" id="segment-preview-layers"></div>
+                        <div class="stage-empty" id="segment-preview-empty">No materials in this segment. Use + Material to add an image, video, audio, text or color layer.</div>
+                      </div>
+                    </div>
+                    <p class="note" id="segment-stage-note">Drag a layer to move it; drag its corner handle to resize. Changes persist through PUT /api/programs/{id}.</p>
+
+                    <div class="materials-panel">
+                      <div class="card-head">
+                        <div>
+                          <p class="panel-kicker">Segment layers</p>
+                          <h4 class="card-title">Materials</h4>
+                        </div>
+                        <div class="toolbar-actions">
+                          <button class="btn btn-sm" type="button" id="program-browse-assets" title="Browse resources.">Resource Browser</button>
+                        </div>
+                      </div>
+                      <ul class="plain-list material-list" id="program-materials-list"></ul>
+                    </div>
+                  </section>
                 </div>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- ===================== Encoders (live workers + streams/channels) ===================== -->
+        <!-- ===================== Encoders (encoders, streams, live workers) ===================== -->
         <section class="screen" data-screen="encoders" aria-labelledby="encoders-title" hidden>
           <header class="screen-head">
             <div>
               <p class="panel-kicker">Workspace · /live/encoders</p>
               <h1 class="screen-title" id="encoders-title">Encoders</h1>
             </div>
-            <span class="pill pill-ok" id="encoders-pill">Live · workers + streams</span>
+            <span class="pill pill-ok" id="encoders-pill">Live · /api/encoders</span>
           </header>
 
           <div class="split">
             <aside class="pane-list" aria-label="Encoders list">
               <div class="pane-head">
                 <h2>Encoders</h2>
-                <button class="icon-btn" id="encoder-add-button" type="button" title="Add a new stream." aria-label="Add a new stream.">+</button>
+                <button class="icon-btn" id="encoder-add-button" type="button" title="Add a new encoder." aria-label="Add a new encoder.">+</button>
               </div>
-              <p class="pane-group">Local machine · channel streams</p>
-              <ul class="entity-list" id="encoder-list" aria-label="Encoder streams"></ul>
+              <p class="pane-group">Encoders · output streams</p>
+              <ul class="entity-list" id="encoder-list" aria-label="Encoders"></ul>
               <div class="empty small" id="encoder-list-empty" hidden>
-                <strong>No streams yet</strong>
-                Every channel is listed here as an encoder stream.
+                <strong>No encoders yet</strong>
+                Use + to add a new encoder, then add streams from a preset or create a custom stream.
+              </div>
+              <div class="toolbar-actions encoder-actions">
+                <button class="btn btn-sm" type="button" id="encoder-edit-button" title="Edit this encoder.">Configure Encoder</button>
+                <button class="btn btn-sm" type="button" id="encoder-copy-button" title="Copy this encoder.">Copy Encoder</button>
+                <button class="btn btn-sm btn-danger" type="button" id="encoder-remove-button" title="Remove this encoder.">Remove Encoder</button>
               </div>
               <div class="pane-section">
                 <h3>Encoder detail</h3>
                 <dl class="kv compact" id="encoder-detail-kv"></dl>
-                <p class="note">Encoder streams mirror the live channel model from GET /api/channels and the worker slots from GET /api/workers.</p>
+                <p class="note">Encoders and their validated output streams are stored through GET/POST/PUT/DELETE /api/encoders; live worker slots come from GET /api/workers.</p>
               </div>
             </aside>
 
             <div class="pane-detail">
+              <section class="panel" aria-labelledby="encoders-streams-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Live backend · GET /api/encoders</p>
+                    <h2 class="card-title" id="encoders-streams-title">Streams</h2>
+                  </div>
+                  <span class="pill pill-ok" id="encoders-streams-pill">Live · /api/encoders</span>
+                </div>
+                <div class="toolbar-actions stream-toolbar">
+                  <button class="btn btn-sm btn-primary" type="button" id="encoder-add-stream" title="Add a new stream." aria-haspopup="menu" aria-expanded="false" aria-controls="encoder-stream-menu">Add a new stream.</button>
+                  <button class="btn btn-sm" type="button" id="encoder-custom-stream" title="Create a custom encoder stream.">Custom Stream</button>
+                  <div class="menu stream-menu" id="encoder-stream-menu" role="menu" aria-label="Stream presets" hidden></div>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th scope="col">Stream</th><th scope="col">Video</th><th scope="col">Audio</th><th scope="col">Target</th><th scope="col" class="col-actions">Actions</th></tr>
+                    </thead>
+                    <tbody id="encoder-streams-body">
+                      <tr class="empty-row">
+                        <td colspan="5">
+                          <strong>No streams yet</strong>
+                          Select an encoder and use Add a new stream. to add a preset, a custom stream or all presets.
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
               <section class="panel" aria-labelledby="encoders-workers-title">
                 <div class="card-head">
                   <div>
@@ -455,35 +545,6 @@
                 </div>
                 <ul class="worker-list" id="worker-list" aria-label="Worker rows per channel"></ul>
                 <div class="empty" id="worker-empty" hidden>Loading workers…</div>
-              </section>
-
-              <section class="panel" aria-labelledby="encoders-streams-title">
-                <div class="card-head">
-                  <div>
-                    <p class="panel-kicker">Live backend · GET /api/channels</p>
-                    <h2 class="card-title" id="encoders-streams-title">Streams</h2>
-                  </div>
-                  <span class="pill pill-ok" id="encoders-streams-pill">Live · /api/channels</span>
-                </div>
-                <div class="toolbar-actions">
-                  <button class="btn btn-sm btn-primary" type="button" id="encoder-add-stream" title="Add a new stream.">Add a new stream.</button>
-                  <button class="btn btn-sm" type="button" id="encoder-custom-stream" title="Create a custom stream channel.">Custom Stream</button>
-                </div>
-                <div class="table-wrap">
-                  <table class="data-table">
-                    <thead>
-                      <tr><th scope="col">Stream</th><th scope="col">Source</th><th scope="col">Program</th><th scope="col">State</th><th scope="col" class="col-actions">Actions</th></tr>
-                    </thead>
-                    <tbody id="encoder-streams-body">
-                      <tr class="empty-row">
-                        <td colspan="5">
-                          <strong>No streams yet</strong>
-                          Use Add a new stream. to create a channel; it appears here with its worker state.
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
               </section>
             </div>
           </div>
@@ -503,23 +564,83 @@
             <aside class="pane-list" aria-label="Packages list">
               <div class="pane-head">
                 <h2>Packages</h2>
+                <button class="icon-btn" id="package-add-button" type="button" title="Add a new package." aria-label="Add a new package.">+</button>
               </div>
-              <p class="pane-group">Configured output package</p>
-              <ul class="entity-list" id="package-list">
-                <li class="entity-item is-placeholder"><span class="entity-name">Loading package…</span></li>
+              <p class="pane-group">Configured output package · /api/packages</p>
+              <ul class="entity-list" id="package-list" aria-label="Packages">
+                <li class="entity-item is-placeholder"><span class="entity-name">Loading packages…</span></li>
               </ul>
+              <div class="empty small" id="package-list-empty" hidden>
+                <strong>No packages yet</strong>
+                Use + to add an output package (HLS, DASH, RTMP, …).
+              </div>
               <p class="pane-group">Variants</p>
-              <div class="entity-item">
-                <span class="entity-name">Primary output variant</span>
-                <span class="entity-meta">push / deploy from GET /api/outputs/config</span>
+              <div class="card-head compact-head">
+                <span class="panel-kicker" id="variant-panel-title">Selected package</span>
+                <button class="icon-btn" id="variant-add-button" type="button" title="Add a new variant." aria-label="Add a new variant.">+</button>
+              </div>
+              <ul class="entity-list" id="variant-list" aria-label="Package variants"></ul>
+              <div class="empty small" id="variant-list-empty" hidden>
+                <strong>No variants</strong>
+                Use + to add a variant with rendition, video/audio stream and config.
               </div>
               <div class="toolbar-actions">
-                <button class="btn btn-sm" type="button" id="outputs-preview-button" title="Preview the configured output target.">Preview Package</button>
+                <button class="btn btn-sm btn-primary" type="button" id="outputs-preview-button" title="Preview the output of this package.">Preview Package</button>
               </div>
-              <p class="note" id="outputs-preview-note">The configured S3-compatible output is live and editable. Preview Package shows the resolved target.</p>
+              <p class="note" id="outputs-preview-note">Preview Package shows the package URL, an offline scan code and the materialization status (GET /api/packages/{id}/preview).</p>
             </aside>
 
             <div class="pane-detail">
+              <section class="panel" aria-labelledby="package-detail-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Live backend · /api/packages/{id}</p>
+                    <h2 class="card-title" id="package-detail-title">Package detail</h2>
+                  </div>
+                  <span class="pill" id="package-detail-pill">—</span>
+                </div>
+                <dl class="kv compact" id="package-detail-kv"></dl>
+                <div class="toolbar-actions">
+                  <button class="btn btn-sm" type="button" id="package-edit-button" title="Edit this package.">Edit Package</button>
+                  <button class="btn btn-sm" type="button" id="package-copy-button" title="Copy this package.">Copy Package</button>
+                  <button class="btn btn-sm btn-danger" type="button" id="package-remove-button" title="Remove this package.">Remove Package</button>
+                  <button class="btn btn-sm btn-primary" type="button" id="package-preview-button" title="Preview the output of this package.">Preview Package</button>
+                </div>
+                <div class="config-editor">
+                  <div class="card-head">
+                    <div>
+                      <p class="panel-kicker">PUT /api/packages/{id}</p>
+                      <h3 class="card-title">Package configuration</h3>
+                    </div>
+                    <button class="btn btn-sm" type="button" id="package-config-reset">Reset</button>
+                  </div>
+                  <div class="field">
+                    <label for="package-config-json">Config (JSON object)</label>
+                    <textarea id="package-config-json" rows="5" spellcheck="false" placeholder='{"playlist": "index.m3u8", "segment_duration": 2}'></textarea>
+                  </div>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm btn-primary" type="button" id="package-config-save">Save Package Config</button>
+                    <span class="form-msg" id="package-config-msg" role="status"></span>
+                  </div>
+                </div>
+                <div class="materialize-box">
+                  <div class="card-head">
+                    <div>
+                      <p class="panel-kicker">POST /api/packages/{id}/materialize ? GET /api/packages/{id}/materialization</p>
+                      <h3 class="card-title">Materialization status</h3>
+                    </div>
+                    <span class="pill" id="package-materialize-pill">unknown</span>
+                  </div>
+                  <dl class="kv compact" id="package-materialize-kv"></dl>
+                  <ul class="plain-list" id="package-materialize-files"></ul>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm btn-primary" type="button" id="package-materialize-button">Materialize</button>
+                    <button class="btn btn-sm" type="button" id="package-materialize-refresh">Refresh status</button>
+                  </div>
+                  <p class="form-msg" id="package-materialize-msg" role="status"></p>
+                </div>
+              </section>
+
               <section class="panel" aria-labelledby="outputs-title">
                 <div class="card-head">
                   <div>
@@ -670,6 +791,7 @@
                   <span class="action-sep" aria-hidden="true"></span>
                   <button class="btn" id="detail-edit" type="button" title="Edit this channel.">Configure Channel</button>
                   <button class="btn" id="detail-schedule" type="button" title="Schedule channel activation.">Schedule Channel Activation</button>
+                  <button class="btn" id="channel-captioning-button" type="button" title="Show a preview for closed captioning.">Captioning Preview</button>
                 </div>
                 <p class="form-msg action-msg" id="channel-action-msg" role="status" aria-live="polite"></p>
 
@@ -702,9 +824,13 @@
                     <span class="pill pill-ok">live</span>
                   </div>
                   <dl class="kv compact" id="channel-package-kv"></dl>
-                  <p class="note" id="channel-package-note">New channels attach to the active output package configured under Packages. Variant editing happens on the Packages screen.</p>
+                  <p class="panel-kicker">Packages attached to this channel</p>
+                  <ul class="plain-list" id="channel-packages-list"></ul>
+                  <p class="note" id="channel-package-note">Packages assigned to this channel are listed above; Preview Package opens the URL, offline scan code and materialization status. Variant editing happens on the Packages screen.</p>
                   <div class="toolbar-actions">
                     <button class="btn btn-sm" type="button" id="channel-package-preview">Preview Package</button>
+                    <button class="btn btn-sm" type="button" id="channel-package-manage">Open Packages Screen</button>
+                    <button class="btn btn-sm" type="button" id="channel-package-schedule">Schedule Channel Activation</button>
                   </div>
                 </div>
               </div>
@@ -762,6 +888,37 @@
             <dl class="kv" id="snmp-kv"></dl>
             <p class="status-line" id="snmp-note">Loading SNMP configuration…</p>
             <p class="note">Read-only view of <code>SnmpAgentConfig</code> and the configurable <code>OidMap</code>. The default enterprise base uses the IANA documentation number as a replaceable placeholder; SNMP packet processing is not part of this build.</p>
+          </section>
+        </section>
+
+        <!-- ===================== Captions preview screen (in-app + /live/captions/... route) ===================== -->
+        <section class="screen" id="screen-captions" data-caption-screen="captions" aria-labelledby="captions-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Channels · <span id="captions-route-label">/live/captions/local/—</span></p>
+              <h1 class="screen-title" id="captions-title">Channel Captioning</h1>
+            </div>
+            <div class="panel-meta">
+              <span class="pill" id="captions-state">idle</span>
+              <span class="pill pill-quiet" id="captions-channel-pill">Channel —</span>
+            </div>
+          </header>
+          <section class="panel caption-screen-panel">
+            <div class="caption-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="captions-start" title="Request a captioning preview for this channel.">StartPreview</button>
+              <button class="btn btn-sm" type="button" id="captions-mute" aria-pressed="false" title="Mute preview audio.">Mute</button>
+              <button class="btn btn-sm" type="button" id="captions-back">Back to Channel</button>
+              <span class="stage-spacer"></span>
+              <span class="pill pill-quiet" id="captions-streams">video-0 · audio-0</span>
+            </div>
+            <div class="caption-progress" role="progressbar" aria-label="Caption preview progress" aria-valuemin="0" aria-valuemax="100"><span id="captions-progress-bar"></span></div>
+            <div class="caption-stage">
+              <video id="captions-video" width="640" height="360" playsinline muted></video>
+              <div class="caption-overlay" id="captions-overlay" aria-live="polite">No caption cue yet. Press StartPreview.</div>
+            </div>
+            <p class="note" id="captions-video-note">Caption cues and stream metadata come from POST /api/channels/{id}/preview. No separate video transport is attached to this in-app preview.</p>
+            <ul class="caption-cues" id="captions-cue-list" aria-label="Caption cues"></ul>
+            <p class="form-msg" id="captions-msg" role="status"></p>
           </section>
         </section>
       </main>
@@ -891,7 +1048,12 @@
           <div class="field-grid">
             <div class="field">
               <label for="channel-dialog-package">Package</label>
-              <input id="channel-dialog-package" type="text" placeholder="Active output package" maxlength="120">
+              <div class="input-row">
+                <input id="channel-dialog-package" type="text" placeholder="Active output package" maxlength="120" list="channel-package-options">
+                <button class="btn btn-sm" type="button" id="channel-dialog-package-add" title="Add a package.">Add a package.</button>
+              </div>
+              <datalist id="channel-package-options"></datalist>
+              <ul class="chip-list" id="channel-dialog-packages-list" aria-label="Packages attached to this channel"></ul>
             </div>
             <div class="field">
               <label for="channel-dialog-outputs">Outputs</label>
@@ -1350,6 +1512,579 @@
             <li><code>ARCHITECTURE.md</code> — module boundaries and verification map (in repository)</li>
           </ul>
         </section>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn btn-primary" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Configure Rendition (Audio Tracks editor) -->
+  <dialog class="modal modal-wide" id="dialog-rendition" aria-labelledby="dialog-rendition-title">
+    <form class="modal-card" id="rendition-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Programs</p>
+          <h2 id="dialog-rendition-title">Configure Rendition</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note" id="rendition-note">A rendition groups audio tracks and ordered segments inside a program.</p>
+        <div class="field">
+          <label for="rendition-name">Name <span class="req">*</span></label>
+          <input id="rendition-name" type="text" placeholder="1080p" maxlength="120" autocomplete="off" required>
+        </div>
+        <fieldset class="form-section">
+          <legend>Audio Tracks</legend>
+          <div id="rendition-audio-tracks" class="audio-track-rows"></div>
+          <div class="toolbar-actions">
+            <button class="btn btn-sm" type="button" id="rendition-audio-add" title="Add an audio track.">+ Add audio track</button>
+          </div>
+        </fieldset>
+        <p class="form-msg bad" id="rendition-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="rendition-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Configure Segment -->
+  <dialog class="modal" id="dialog-segment" aria-labelledby="dialog-segment-title">
+    <form class="modal-card" id="segment-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Programs</p>
+          <h2 id="dialog-segment-title">Configure Segment</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Segments are ordered inside a rendition. Their start and end conditions are edited in the Trigger Conditions dialog.</p>
+        <div class="field">
+          <label for="segment-name">Name <span class="req">*</span></label>
+          <input id="segment-name" type="text" placeholder="Opening segment" maxlength="120" autocomplete="off" required>
+        </div>
+        <p class="form-msg bad" id="segment-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="segment-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Configure Material -->
+  <dialog class="modal modal-wide" id="dialog-material" aria-labelledby="dialog-material-title">
+    <form class="modal-card" id="material-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Programs · Segment layers</p>
+          <h2 id="dialog-material-title">Configure Material</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">A material is a layer placed on the segment preview. X, Y, Width and Height are percentages of the 16:9 stage.</p>
+        <div class="field-grid">
+          <div class="field">
+            <label for="material-name">Name <span class="req">*</span></label>
+            <input id="material-name" type="text" placeholder="Camera 1" maxlength="120" autocomplete="off" required>
+          </div>
+          <div class="field">
+            <label for="material-kind">Kind</label>
+            <select id="material-kind">
+              <option value="image">Image</option>
+              <option value="video">Video</option>
+              <option value="audio">Audio</option>
+              <option value="text">Text</option>
+              <option value="color">Color</option>
+            </select>
+          </div>
+          <div class="field field-span">
+            <label for="material-resource">Resource</label>
+            <div class="input-row">
+              <input id="material-resource" type="text" placeholder="Asset name from the resource browser (image, video, audio, text or hex color)" maxlength="240" spellcheck="false">
+              <button class="btn btn-sm" type="button" id="material-browse" title="Browse resources.">Browse</button>
+            </div>
+          </div>
+          <div class="field field-span">
+            <label for="material-label">Label</label>
+            <input id="material-label" type="text" placeholder="Text drawn on the layer and next to it in Materials" maxlength="160">
+          </div>
+          <div class="field">
+            <label for="material-x">X (%)</label>
+            <input id="material-x" type="number" min="0" max="100" step="0.1" value="10">
+          </div>
+          <div class="field">
+            <label for="material-y">Y (%)</label>
+            <input id="material-y" type="number" min="0" max="100" step="0.1" value="10">
+          </div>
+          <div class="field">
+            <label for="material-width">Width (%)</label>
+            <input id="material-width" type="number" min="1" max="100" step="0.1" value="40">
+          </div>
+          <div class="field">
+            <label for="material-height">Height (%)</label>
+            <input id="material-height" type="number" min="1" max="100" step="0.1" value="30">
+          </div>
+          <div class="field">
+            <label for="material-opacity">Opacity (0–1)</label>
+            <input id="material-opacity" type="number" min="0" max="1" step="0.05" value="1">
+          </div>
+          <div class="field">
+            <label for="material-z">Z-order</label>
+            <input id="material-z" type="number" min="0" max="999" step="1" value="0">
+          </div>
+        </div>
+        <p class="form-msg bad" id="material-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="material-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Trigger Conditions -->
+  <dialog class="modal modal-wide" id="dialog-trigger-conditions" aria-labelledby="dialog-trigger-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Programs · Segment</p>
+          <h2 id="dialog-trigger-title">Trigger Conditions</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Manage the start and end conditions of this segment. Saved with PUT /api/programs/{id}/renditions/{ri}/segments/{si}/conditions.</p>
+        <fieldset class="form-section">
+          <legend>Start</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="trigger-start-type">Start type</label>
+              <select id="trigger-start-type">
+                <option value="manual">Manual</option>
+                <option value="time">Time offset</option>
+                <option value="gpio">GPIO</option>
+                <option value="audio_level">Audio level</option>
+                <option value="playlist_end">Playlist end</option>
+                <option value="webhook">Webhook</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="trigger-start-value">Start value</label>
+              <input id="trigger-start-value" type="text" placeholder="e.g. 0, gpio:1, -20dB" maxlength="160">
+            </div>
+            <div class="field">
+              <label for="trigger-start-offset">Start offset (ms)</label>
+              <input id="trigger-start-offset" type="number" step="1" value="0">
+            </div>
+          </div>
+        </fieldset>
+        <fieldset class="form-section">
+          <legend>End</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="trigger-end-type">End type</label>
+              <select id="trigger-end-type">
+                <option value="manual">Manual</option>
+                <option value="time">Time offset</option>
+                <option value="gpio">GPIO</option>
+                <option value="audio_level">Audio level</option>
+                <option value="playlist_end">Playlist end</option>
+                <option value="webhook">Webhook</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="trigger-end-value">End value</label>
+              <input id="trigger-end-value" type="text" placeholder="e.g. 5000, gpio:2" maxlength="160">
+            </div>
+            <div class="field">
+              <label for="trigger-end-offset">End offset (ms)</label>
+              <input id="trigger-end-offset" type="number" step="1" value="0">
+            </div>
+          </div>
+        </fieldset>
+        <p class="form-msg bad" id="trigger-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="button" id="trigger-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Resource Browser -->
+  <dialog class="modal modal-wide" id="dialog-resource-browser" aria-labelledby="dialog-resource-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Resources · GET /api/assets</p>
+          <h2 id="dialog-resource-title">Resource Browser</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <div class="resource-toolbar">
+          <nav class="resource-path" id="resource-browser-path" aria-label="Resource folder path">/</nav>
+          <div class="field">
+            <label for="resource-browser-filter">Filter</label>
+            <input id="resource-browser-filter" type="text" placeholder="Filter by name" maxlength="80" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="resource-browser-kind">Kind</label>
+            <select id="resource-browser-kind">
+              <option value="all">All resources</option>
+              <option value="image">Images</option>
+              <option value="video">Videos</option>
+              <option value="audio">Audio</option>
+              <option value="text">Text / other</option>
+            </select>
+          </div>
+          <button class="btn btn-sm" type="button" id="resource-browser-upload" title="Upload an asset.">Upload Asset</button>
+        </div>
+        <div class="resource-layout">
+          <ul class="resource-list" id="resource-browser-list" aria-label="Resource files"></ul>
+          <aside class="resource-preview" id="resource-browser-preview" aria-label="Resource preview">
+            <strong>No resource selected</strong>
+            <p class="note">Select a file to preview its metadata. Selecting a resource fills the material Resource field.</p>
+          </aside>
+        </div>
+        <p class="form-msg" id="resource-browser-msg" role="status"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="button" id="resource-browser-select">Select Resource</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Configure Encoder -->
+  <dialog class="modal" id="dialog-encoder" aria-labelledby="dialog-encoder-title">
+    <form class="modal-card" id="encoder-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Encoders</p>
+          <h2 id="dialog-encoder-title">Configure Encoder</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">An encoder owns a list of validated output streams. Name is required; the encoder type selects the execution profile.</p>
+        <div class="field">
+          <label for="encoder-dialog-name">Name <span class="req">*</span></label>
+          <input id="encoder-dialog-name" type="text" placeholder="Main encoder" maxlength="120" autocomplete="off" required>
+        </div>
+        <div class="field">
+          <label for="encoder-dialog-type">Encoder type</label>
+          <select id="encoder-dialog-type">
+            <option value="software">Software</option>
+            <option value="hardware">Hardware</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        <p class="form-msg bad" id="encoder-dialog-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="encoder-dialog-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Configure Stream (real codec fields + validation) -->
+  <dialog class="modal modal-wide" id="dialog-stream" aria-labelledby="dialog-stream-title">
+    <form class="modal-card" id="stream-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Encoders · Streams</p>
+          <h2 id="dialog-stream-title">Configure Stream</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note" id="stream-preset-note">Custom stream: H.264, HEVC or AV1 video with AAC, Opus, MP3 or AC-3 audio. Every value is validated on the server.</p>
+        <div class="field">
+          <label for="stream-name">Name <span class="req">*</span></label>
+          <input id="stream-name" type="text" placeholder="Program 1080p" maxlength="120" autocomplete="off" required>
+        </div>
+        <fieldset class="form-section" id="stream-video-fields">
+          <legend>Video</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="stream-video-codec">Video codec</label>
+              <select id="stream-video-codec">
+                <option value="h264">H.264</option>
+                <option value="hevc">HEVC (H.265)</option>
+                <option value="av1">AV1</option>
+                <option value="none">None (audio only)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stream-video-profile">Profile</label>
+              <select id="stream-video-profile"></select>
+            </div>
+            <div class="field">
+              <label for="stream-width">Width</label>
+              <input id="stream-width" type="number" min="16" max="7680" step="2" value="1920">
+            </div>
+            <div class="field">
+              <label for="stream-height">Height</label>
+              <input id="stream-height" type="number" min="16" max="4320" step="2" value="1080">
+            </div>
+            <div class="field">
+              <label for="stream-framerate">Framerate (fps)</label>
+              <input id="stream-framerate" type="number" min="1" max="120" step="0.001" value="30">
+            </div>
+            <div class="field">
+              <label for="stream-video-bitrate">Video bitrate (kbps)</label>
+              <input id="stream-video-bitrate" type="number" min="16" max="200000" step="1" value="6000">
+            </div>
+            <div class="field">
+              <label for="stream-rate-control">Rate control</label>
+              <select id="stream-rate-control">
+                <option value="cbr">CBR</option>
+                <option value="vbr">VBR</option>
+                <option value="crf">CRF</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stream-keyframe">Keyframe interval (frames)</label>
+              <input id="stream-keyframe" type="number" min="1" max="600" step="1" value="60">
+            </div>
+          </div>
+        </fieldset>
+        <fieldset class="form-section" id="stream-audio-fields">
+          <legend>Audio</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="stream-audio-codec">Audio codec</label>
+              <select id="stream-audio-codec">
+                <option value="aac">AAC</option>
+                <option value="opus">Opus</option>
+                <option value="mp3">MP3</option>
+                <option value="ac3">AC-3</option>
+                <option value="none">None (video only)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stream-audio-bitrate">Audio bitrate (kbps)</label>
+              <input id="stream-audio-bitrate" type="number" min="32" max="1024" step="1" value="128">
+            </div>
+            <div class="field">
+              <label for="stream-audio-sample-rate">Sample rate (Hz)</label>
+              <select id="stream-audio-sample-rate">
+                <option value="32000">32000</option>
+                <option value="44100">44100</option>
+                <option value="48000" selected>48000</option>
+                <option value="96000">96000</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stream-audio-channels">Audio channels</label>
+              <select id="stream-audio-channels">
+                <option value="1">1 · Mono</option>
+                <option value="2" selected>2 · Stereo</option>
+                <option value="6">6 · 5.1</option>
+                <option value="8">8 · 7.1</option>
+              </select>
+            </div>
+          </div>
+        </fieldset>
+        <p class="form-msg bad" id="stream-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="stream-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Configure Variant -->
+  <dialog class="modal" id="dialog-variant" aria-labelledby="dialog-variant-title">
+    <form class="modal-card" id="variant-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Packages · Variants</p>
+          <h2 id="dialog-variant-title">Configure Variant</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">A variant selects a rendition and its video/audio streams inside a package. Config is an optional JSON object.</p>
+        <div class="field">
+          <label for="variant-name">Name <span class="req">*</span></label>
+          <input id="variant-name" type="text" placeholder="1080p H.264" maxlength="120" autocomplete="off" required>
+        </div>
+        <div class="field">
+          <label for="variant-rendition">Rendition</label>
+          <input id="variant-rendition" type="text" list="variant-rendition-options" placeholder="1080p" maxlength="120">
+          <datalist id="variant-rendition-options"></datalist>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="variant-video-stream">Video Stream</label>
+            <input id="variant-video-stream" type="text" placeholder="video-0" maxlength="120">
+          </div>
+          <div class="field">
+            <label for="variant-audio-stream">Audio Stream</label>
+            <input id="variant-audio-stream" type="text" placeholder="audio-0" maxlength="120">
+          </div>
+        </div>
+        <div class="field">
+          <label for="variant-config">Variant config (JSON object)</label>
+          <textarea id="variant-config" rows="4" spellcheck="false" placeholder='{"playlist": "index.m3u8"}'></textarea>
+        </div>
+        <p class="form-msg bad" id="variant-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="variant-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Configure Package -->
+  <dialog class="modal" id="dialog-package" aria-labelledby="dialog-package-title">
+    <form class="modal-card" id="package-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Packages</p>
+          <h2 id="dialog-package-title">Configure Package</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Output packages are stored through POST/PUT /api/packages. Config is a JSON object; HLS and DASH packages materialize to real placeholder manifests under data/packages/&lt;id&gt;/.</p>
+        <div class="field">
+          <label for="package-name">Name <span class="req">*</span></label>
+          <input id="package-name" type="text" placeholder="Primary HLS" maxlength="120" autocomplete="off" required>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="package-type">Package type</label>
+            <select id="package-type">
+              <option value="hls">HLS</option>
+              <option value="dash">DASH</option>
+              <option value="rtmp">RTMP</option>
+              <option value="mp4">MP4</option>
+              <option value="transportstream">Transport Stream</option>
+              <option value="cmaf">CMAF</option>
+              <option value="mp3">MP3</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="package-channel">Channel</label>
+            <select id="package-channel">
+              <option value="">None</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="package-edit-config">Config (JSON object)</label>
+          <textarea id="package-edit-config" rows="5" spellcheck="false" placeholder='{"segment_duration": 2}'></textarea>
+        </div>
+        <p class="form-msg bad" id="package-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="package-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Preview Package (URL + offline scan code + materialization status) -->
+  <dialog class="modal modal-wide" id="dialog-package-preview" aria-labelledby="dialog-package-preview-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Packages</p>
+          <h2 id="dialog-package-preview-title">Preview Package</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note" id="package-preview-meta">Select a package to preview its URL and materialization status.</p>
+        <div class="package-preview-grid">
+          <div class="package-preview-main">
+            <div class="field">
+              <label for="package-preview-variant">Variant</label>
+              <select id="package-preview-variant"></select>
+            </div>
+            <div class="field">
+              <label for="package-preview-url">Preview URL</label>
+              <div class="input-row">
+                <input id="package-preview-url" type="text" readonly spellcheck="false" placeholder="No materialized URL yet">
+                <button class="btn btn-sm" type="button" id="package-preview-copy" title="Copy URL to clipboard.">Copy URL</button>
+                <a class="btn btn-sm" id="package-preview-open" href="#" target="_blank" rel="noopener" hidden>Open Preview Page</a>
+              </div>
+            </div>
+            <p class="note" id="package-preview-help">URLs are same-origin only. HLS opens /preview/hls.html?stream=… and DASH opens /preview/dash.html?stream=… once the package is materialized.</p>
+            <div class="toolbar-actions">
+              <button class="btn btn-sm btn-primary" type="button" id="package-preview-materialize">Materialize Package</button>
+              <button class="btn btn-sm" type="button" id="package-preview-reload">Refresh Status</button>
+              <span class="pill" id="package-preview-materialized">unknown</span>
+            </div>
+            <video id="package-preview-video" controls playsinline muted hidden></video>
+            <ul class="plain-list" id="package-preview-files"></ul>
+            <p class="form-msg" id="package-preview-msg" role="status"></p>
+          </div>
+          <aside class="package-preview-code" aria-label="Offline scan code">
+            <canvas id="package-preview-code" width="168" height="168" role="img" aria-label="Offline scan code generated from the preview URL"></canvas>
+            <p class="note" id="package-preview-code-note">Offline scan code drawn locally from the URL text (no external service). Use Copy URL to share the exact link.</p>
+          </aside>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn btn-primary" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Channel Captioning Preview -->
+  <dialog class="modal modal-wide" id="dialog-caption-preview" aria-labelledby="dialog-caption-preview-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Channels · Captioning</p>
+          <h2 id="dialog-caption-preview-title">Channel Captioning Preview</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Captioning preview route: <code>/live/captions/&lt;machine_id&gt;/&lt;channel_id&gt;</code>. It is also available in-app at the hash route below.</p>
+        <div class="field">
+          <label for="caption-preview-url">Preview URL</label>
+          <div class="input-row">
+            <input id="caption-preview-url" type="text" readonly spellcheck="false">
+            <button class="btn btn-sm" type="button" id="caption-preview-copy" title="Copy to clipboard.">Copy to clipboard.</button>
+            <button class="btn btn-sm" type="button" id="caption-preview-open" title="Open in new window.">Open in new window.</button>
+          </div>
+        </div>
+        <div class="toolbar-actions">
+          <button class="btn btn-sm btn-primary" type="button" id="caption-preview-start" title="Request a captioning preview.">StartPreview</button>
+          <span class="pill pill-quiet" id="caption-preview-state">idle</span>
+        </div>
+        <div class="caption-stage">
+          <video id="caption-preview-video" width="640" height="360" playsinline muted></video>
+          <div class="caption-overlay" id="caption-preview-caption" aria-live="polite">Press StartPreview to request the captioning preview.</div>
+        </div>
+        <ul class="caption-cues" id="caption-preview-cue-list"></ul>
+        <p class="form-msg" id="caption-preview-msg" role="status"></p>
       </div>
       <footer class="modal-foot">
         <button class="btn btn-primary" type="button" data-close-dialog>Close</button>

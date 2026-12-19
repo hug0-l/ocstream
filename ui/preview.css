@@ -1,0 +1,157 @@
+/* OpenCapture Stream — standalone preview pages (handwritten styles, system fonts). */
+:root {
+  color-scheme: dark;
+  --bg: #0b111a;
+  --panel: #111a27;
+  --panel-2: #162233;
+  --line: #243349;
+  --text: #e8eef7;
+  --muted: #93a4bb;
+  --warm: #ffbe63;
+  --warm-2: #ff4b3e;
+  --ok: #46d39a;
+  --bad: #ff6b6b;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: radial-gradient(1100px 560px at 12% -10%, #1a2940 0%, var(--bg) 62%);
+  color: var(--text);
+  font: 15px/1.5 "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+}
+
+.preview-page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 28px 20px 48px;
+  display: grid;
+  gap: 18px;
+}
+
+.preview-head h1 {
+  margin: 4px 0 6px;
+  font-size: 26px;
+  letter-spacing: -0.01em;
+}
+
+.preview-kicker {
+  margin: 0;
+  color: var(--warm);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.preview-sub { margin: 0; color: var(--muted); }
+
+.preview-stage,
+.preview-info {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.28);
+}
+
+.preview-stage { display: grid; gap: 10px; justify-items: center; }
+
+#hls-player,
+#dash-player {
+  width: 100%;
+  max-width: 640px;
+  height: auto;
+  aspect-ratio: 4 / 3;
+  background: #05090f;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.preview-status { margin: 0; color: var(--muted); text-align: center; }
+.preview-status.is-ok { color: var(--ok); }
+.preview-status.is-bad { color: var(--bad); }
+
+.preview-info h2 { margin: 0 0 10px; font-size: 15px; }
+
+.preview-kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 14px;
+  margin: 0 0 12px;
+}
+
+.preview-kv dt { color: var(--muted); }
+.preview-kv dd { margin: 0; word-break: break-all; }
+
+.preview-pill {
+  display: inline-block;
+  padding: 1px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.preview-pill.is-ok { border-color: rgba(70, 211, 154, 0.55); color: var(--ok); }
+.preview-pill.is-bad { border-color: rgba(255, 107, 107, 0.55); color: var(--bad); }
+
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.preview-actions button,
+.preview-actions a {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--text);
+  padding: 7px 12px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.preview-actions button:hover,
+.preview-actions a:hover { border-color: var(--warm); }
+
+.preview-fallback {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 190, 99, 0.08);
+  border: 1px solid rgba(255, 190, 99, 0.28);
+  color: #f4dfc0;
+  font-size: 13px;
+}
+
+.preview-fallback[hidden] { display: none; }
+
+.preview-manifest {
+  margin: 12px 0 0;
+  padding: 12px;
+  max-height: 260px;
+  overflow: auto;
+  background: #070c14;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: #c7d6ea;
+  font: 12px/1.55 Consolas, "Cascadia Mono", "Courier New", monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+code {
+  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+  color: var(--warm);
+}

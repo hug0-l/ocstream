@@ -13,10 +13,16 @@
 //! | POST   | `/api/channels/{id}/stop` | `Recording -> Pending`, exit program/preview, encode drains |
 //! | POST   | `/api/channels/{id}/complete` | `Pending -> Complete`, exit encode |
 //! | GET    | `/api/workers` | per-channel worker snapshot |
-//! | GET    | `/api/sources`, POST `/api/sources`, PUT/DELETE `/api/sources/{id}` | capture source store |
-//! | GET    | `/api/programs`, POST `/api/programs`, PUT/DELETE `/api/programs/{id}` | program store |
-//! | GET    | `/api/assets`, POST `/api/assets`, DELETE `/api/assets/{name}` | uploaded asset library (`data/assets/`) |
-//! | GET    | `/api/schedules`, POST `/api/schedules`, DELETE `/api/schedules/{id}` | scheduled channel activations |
+//! | GET/POST/PUT/DELETE | `/api/sources[/{id}]` | capture source store |
+//! | GET/POST/PUT/DELETE | `/api/programs[/{id}]` | program store (renditions may be strings or structured trees) |
+//! | GET/POST | `/api/programs/{id}/copy`, `/api/programs/{id}/renditions/{ri}/…` | program copy, segment trigger conditions, rendition audio tracks |
+//! | GET/POST/PUT/DELETE | `/api/encoders[/{id}]`, `/api/encoders/presets`, `/api/encoders/{id}/copy` | encoders, guards, built-in stream presets |
+//! | GET/POST/PUT/DELETE | `/api/encoders/{id}/streams[/{sid}[/copy]]` | validated encoder streams (preset, all presets, custom) |
+//! | GET/POST/PUT/DELETE | `/api/packages[/{id}]`, `/api/packages/{id}/copy`, `/api/packages/{id}/variants[/{vid}[/copy]]` | output packages and variants |
+//! | POST/GET | `/api/packages/{id}/materialize`, `/api/packages/{id}/materialization`, `/api/packages/{id}/preview` | materialized files, status and URL preview |
+//! | GET/POST/PUT/DELETE | `/api/schedules[/{id}]`, `/api/schedules/tick` | scheduled channel activations with recurrence events |
+//! | GET/POST/PUT/DELETE | `/api/assets[/{name}]` | uploaded asset library (`data/assets/`) |
+//! | GET | `/packages/{id}/{file}`, `/live/captions/{machine}/{channel}` | materialized artifacts, SPA captions route |
 //! | GET    | `/api/settings`, POST `/api/settings` | seven-section runtime settings |
 //! | GET/POST | `/api/packages` | list / create output packages |
 //! | GET/PUT/DELETE | `/api/packages/{id}` | read / update / remove one package |
@@ -52,6 +58,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelState, ChannelUpdate};
+use crate::encoders::{self, EncoderError, EncoderStore, StreamPatch};
 use crate::identity;
 use crate::outputs::S3OutputConfig;
 use crate::packages::{
@@ -108,6 +115,8 @@ pub struct AppState {
     pub programs: ProgramStore,
     /// Output packages (`hls`, `dash`, `rtmp`, ...), persisted in the state file.
     pub packages: PackageStore,
+    /// Encoders and their validated output streams, persisted in the state file.
+    pub encoders: EncoderStore,
     /// Result of the most recent `POST /api/outputs/push` attempt (runtime only,
     /// not written to the state file).
     pub last_push: Option<S3PushState>,
@@ -139,6 +148,7 @@ impl Default for AppState {
             sources: SourceStore::new(),
             programs: ProgramStore::new(),
             packages: PackageStore::new(),
+            encoders: EncoderStore::new(),
             last_push: None,
             preview_subscribers: BTreeMap::new(),
             next_preview_id: 1,
@@ -273,6 +283,7 @@ impl AppState {
             "sources": self.sources.snapshot_json(),
             "programs": self.programs.snapshot_json(),
             "packages": self.packages.snapshot_json(),
+            "encoders": self.encoders.snapshot_json(),
             "schedules": schedules,
             "next_schedule_id": self.next_schedule_id,
             "settings": self.settings,
@@ -316,6 +327,12 @@ impl AppState {
             None | Some(Value::Null) => PackageStore::new(),
             Some(value) => PackageStore::from_snapshot_json(value)
                 .map_err(|err| format!("packages: {err}"))?,
+        };
+        // `encoders` is likewise optional so pre-encoder state files still load.
+        let encoders = match obj.get("encoders") {
+            None | Some(Value::Null) => EncoderStore::new(),
+            Some(value) => EncoderStore::from_snapshot_json(value)
+                .map_err(|err| format!("encoders: {err}"))?,
         };
 
         let schedule_items = match obj.get("schedules") {
@@ -394,6 +411,7 @@ impl AppState {
             sources,
             programs,
             packages,
+            encoders,
             last_push: None,
             preview_subscribers: BTreeMap::new(),
             next_preview_id: 1,
@@ -460,7 +478,17 @@ impl AppState {
                 continue;
             }
             if self.channels.start(channel_id).is_ok() {
-                self.schedules[index].fired = true;
+                let schedule = &mut self.schedules[index];
+                if schedule.recurrence == "once" {
+                    schedule.fired = true;
+                } else if let Some(next_ms) = schedule.next_occurrence_after(now_ms) {
+                    // Recurring schedule re-arms on its next occurrence.
+                    schedule.start_ms = next_ms;
+                    schedule.fired = false;
+                } else {
+                    // Recurrence exhausted (end/range bound reached).
+                    schedule.fired = true;
+                }
                 started.push(channel_id);
             }
         }
@@ -637,14 +665,64 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("DELETE", ["api", "sources", id]) => remove_source(state, id),
         ("GET", ["api", "programs"]) => (200, programs_json(state)),
         ("POST", ["api", "programs"]) => create_program(state, body),
+        ("GET", ["api", "programs", id]) => get_program(state, id),
         ("PUT", ["api", "programs", id]) => update_program(state, id, body),
         ("DELETE", ["api", "programs", id]) => remove_program(state, id),
+        ("POST", ["api", "programs", id, "copy"]) => copy_program(state, id),
+        (
+            "PUT",
+            ["api", "programs", id, "renditions", ri, "segments", si, "conditions"],
+        ) => set_segment_conditions(state, id, ri, si, body),
+        ("PUT", ["api", "programs", id, "renditions", ri, "audio-tracks"]) => {
+            set_rendition_audio_tracks(state, id, ri, body)
+        },
+        ("GET", ["api", "encoders"]) => (200, encoders_json(state)),
+        ("GET", ["api", "encoders", "presets"]) => (
+            200,
+            json!({
+                "presets": encoders::presets()
+                    .iter()
+                    .map(encoders::EncoderStream::to_json)
+                    .collect::<Vec<_>>(),
+            }),
+        ),
+        ("POST", ["api", "encoders"]) => create_encoder(state, body),
+        ("GET", ["api", "encoders", id]) => get_encoder(state, id),
+        ("PUT", ["api", "encoders", id]) => update_encoder(state, id, body),
+        ("DELETE", ["api", "encoders", id]) => remove_encoder(state, id),
+        ("POST", ["api", "encoders", id, "copy"]) => copy_encoder(state, id),
+        ("POST", ["api", "encoders", id, "streams"]) => add_encoder_stream(state, id, body),
+        ("PUT", ["api", "encoders", id, "streams", sid]) => {
+            update_encoder_stream(state, id, sid, body)
+        }
+        ("DELETE", ["api", "encoders", id, "streams", sid]) => {
+            remove_encoder_stream(state, id, sid)
+        }
+        ("POST", ["api", "encoders", id, "streams", sid, "copy"]) => {
+            copy_encoder_stream(state, id, sid)
+        }
         ("GET", ["api", "packages"]) => (200, packages_json(state)),
         ("POST", ["api", "packages"]) => create_package(state, body),
         ("GET", ["api", "packages", id]) => get_package(state, id),
         ("PUT", ["api", "packages", id]) => update_package(state, id, body),
         ("DELETE", ["api", "packages", id]) => remove_package(state, id),
         ("POST", ["api", "packages", id, "materialize"]) => materialize_package(state, id),
+        ("GET", ["api", "packages", id, "materialization"]) => {
+            package_materialize_status(state, id)
+        }
+        ("GET", ["api", "packages", id, "preview"]) => package_preview(state, id),
+        ("POST", ["api", "packages", id, "copy"]) => copy_package(state, id),
+        ("GET", ["api", "packages", id, "variants"]) => list_package_variants(state, id),
+        ("POST", ["api", "packages", id, "variants"]) => add_package_variant(state, id, body),
+        ("PUT", ["api", "packages", id, "variants", vid]) => {
+            update_package_variant(state, id, vid, body)
+        }
+        ("DELETE", ["api", "packages", id, "variants", vid]) => {
+            remove_package_variant(state, id, vid)
+        }
+        ("POST", ["api", "packages", id, "variants", vid, "copy"]) => {
+            copy_package_variant(state, id, vid)
+        }
         ("GET", ["api", "assets"]) => list_assets_route(),
         ("POST", ["api", "assets"]) => upload_asset(body),
         ("DELETE", ["api", "assets", name]) => delete_asset_route(name),
@@ -659,6 +737,7 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         }
         ("DELETE", ["api", "preview", "subscribers", id]) => preview_subscriber_delete(state, id),
         ("POST", ["api", "schedules", "tick"]) => tick_schedules_route(state, body),
+        ("POST", ["api", "schedules", id]) => update_schedule(state, id, body),
         ("DELETE", ["api", "schedules", id]) => remove_schedule(state, id),
         ("GET", ["api", "settings"]) => (200, json!({ "settings": state.settings })),
         ("POST", ["api", "settings"]) => update_settings(state, body),
@@ -722,6 +801,8 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "preview", "subscribers"]
             | ["api", "sources"]
             | ["api", "programs"]
+            | ["api", "encoders"]
+            | ["api", "encoders", "presets"]
             | ["api", "packages"]
             | ["api", "assets"]
             | ["api", "schedules"]
@@ -746,7 +827,7 @@ fn known_path(parts: &[&str]) -> bool {
         parts,
         ["api", "channels", id, action]
             if id.parse::<u32>().is_ok()
-                && matches!(*action, "start" | "stop" | "complete")
+                && matches!(*action, "start" | "stop" | "complete" | "preview")
     ) || matches!(
         parts,
         ["api", "channels", id] if id.parse::<u32>().is_ok()
@@ -756,10 +837,40 @@ fn known_path(parts: &[&str]) -> bool {
             if id.parse::<u32>().is_ok()
     ) || matches!(
         parts,
-        ["api", "packages", id] if id.parse::<u32>().is_ok()
+        ["api", "programs", id, "copy"] if id.parse::<u32>().is_ok()
     ) || matches!(
         parts,
-        ["api", "packages", id, "materialize"] if id.parse::<u32>().is_ok()
+        ["api", "programs", id, "renditions", ri, "audio-tracks"]
+            if id.parse::<u32>().is_ok() && !ri.is_empty()
+    ) || matches!(
+        parts,
+        ["api", "programs", id, "renditions", ri, "segments", si, "conditions"]
+            if id.parse::<u32>().is_ok() && !ri.is_empty() && !si.is_empty()
+    ) || matches!(
+        parts,
+        ["api", "encoders", id]
+            | ["api", "encoders", id, "copy"]
+            | ["api", "encoders", id, "streams"]
+            if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "encoders", id, "streams", sid]
+            | ["api", "encoders", id, "streams", sid, "copy"]
+            if id.parse::<u32>().is_ok() && sid.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "packages", id]
+            | ["api", "packages", id, "materialize"]
+            | ["api", "packages", id, "materialization"]
+            | ["api", "packages", id, "preview"]
+            | ["api", "packages", id, "copy"]
+            | ["api", "packages", id, "variants"]
+            if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "packages", id, "variants", vid]
+            | ["api", "packages", id, "variants", vid, "copy"]
+            if id.parse::<u32>().is_ok() && vid.parse::<u32>().is_ok()
     ) || matches!(
         parts,
         ["api", "assets", name] if !name.is_empty()
@@ -1116,6 +1227,8 @@ pub enum ResponseBody {
     Asset(UiAsset),
     /// Plain-text body sent verbatim (used by the 401 token failure).
     Text(String),
+    /// Raw bytes with an explicit content type (materialized package artifacts).
+    File { content_type: String, bytes: Vec<u8> },
 }
 
 /// Complete logical response for one request, before wire formatting.
@@ -1202,6 +1315,40 @@ pub fn route_http_with_headers(
             return HttpResponse {
                 status: 200,
                 body: ResponseBody::Asset(asset),
+            };
+        }
+        return HttpResponse::json(405, json!({ "error": "method not allowed" }));
+    }
+    // Materialized package artifacts (`/packages/<id>/<file>`) are served
+    // read-only from `<packages dir>/<id>/` with an allow-listed file name.
+    if parts.len() == 3 && parts[0] == "packages" {
+        if method.eq_ignore_ascii_case("GET") {
+            if let Some((content_type, bytes)) = read_package_file(parts[1], parts[2]) {
+                return HttpResponse {
+                    status: 200,
+                    body: ResponseBody::File {
+                        content_type,
+                        bytes,
+                    },
+                };
+            }
+        } else if read_package_file(parts[1], parts[2]).is_some() {
+            return HttpResponse::json(405, json!({ "error": "method not allowed" }));
+        }
+    }
+    // In-app caption preview route `/live/captions/<machine>/<channel>` serves
+    // the SPA shell; the client maps the path onto its `#/live/captions/...`
+    // hash screen.
+    if parts.len() == 4
+        && parts[0] == "live"
+        && parts[1] == "captions"
+        && !parts[2].is_empty()
+        && parts[3].parse::<u32>().is_ok()
+    {
+        if method.eq_ignore_ascii_case("GET") {
+            return HttpResponse {
+                status: 200,
+                body: ResponseBody::Asset(ui::INDEX),
             };
         }
         return HttpResponse::json(405, json!({ "error": "method not allowed" }));
@@ -1641,6 +1788,672 @@ fn remove_program(state: &mut AppState, id_text: &str) -> (u16, Value) {
     }
 }
 
+fn parse_program_id(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| (400, json!({ "error": "invalid program id" })))
+}
+
+fn get_program(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_program_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.programs.get(id) {
+        Some(program) => (200, json!({ "program": program.to_json() })),
+        None => (404, json!({ "error": format!("program {id} not found") })),
+    }
+}
+
+fn copy_program(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_program_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.programs.copy(id) {
+        Ok(new_id) => {
+            let program = state
+                .programs
+                .get(new_id)
+                .map(|program| program.to_json())
+                .unwrap_or(Value::Null);
+            (201, json!({ "ok": true, "id": new_id, "program": program }))
+        }
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+/// Validate one segment trigger condition (`{type, value?, offset_ms?, ...}`).
+fn normalize_condition(value: &Value, field: &str) -> Result<Value, String> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Object(obj) => {
+            let kind = match obj.get("type") {
+                None | Some(Value::Null) => "manual".to_string(),
+                Some(Value::String(text)) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() || trimmed.chars().count() > 60 {
+                        return Err(format!(
+                            "field '{field}.type' must be 1..=60 characters"
+                        ));
+                    }
+                    trimmed.to_string()
+                }
+                Some(_) => return Err(format!("field '{field}.type' must be a string")),
+            };
+            if let Some(raw) = obj.get("value") {
+                if !(raw.is_null() || raw.is_string() || raw.is_number() || raw.is_boolean()) {
+                    return Err(format!(
+                        "field '{field}.value' must be a string, number, boolean or null"
+                    ));
+                }
+            }
+            if let Some(raw) = obj.get("offset_ms") {
+                if raw.as_i64().is_none() && raw.as_u64().is_none() {
+                    return Err(format!("field '{field}.offset_ms' must be an integer"));
+                }
+            }
+            let mut out = obj.clone();
+            out.insert("type".into(), Value::String(kind));
+            Ok(Value::Object(out))
+        }
+        _ => Err(format!("field '{field}' must be a JSON object or null")),
+    }
+}
+
+fn set_segment_conditions(
+    state: &mut AppState,
+    id_text: &str,
+    rendition_text: &str,
+    segment_text: &str,
+    body: &str,
+) -> (u16, Value) {
+    let id = match parse_program_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let ri: usize = match rendition_text.parse() {
+        Ok(value) => value,
+        Err(_) => return (400, json!({ "error": "invalid rendition index" })),
+    };
+    let si: usize = match segment_text.parse() {
+        Ok(value) => value,
+        Err(_) => return (400, json!({ "error": "invalid segment index" })),
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let start_present = obj.contains_key("start") || obj.contains_key("start_condition");
+    let end_present = obj.contains_key("end") || obj.contains_key("end_condition");
+    if !start_present && !end_present {
+        return (
+            400,
+            json!({ "error": "provide 'start' and/or 'end' condition objects" }),
+        );
+    }
+    let start = if start_present {
+        let raw = obj
+            .get("start")
+            .or_else(|| obj.get("start_condition"))
+            .unwrap_or(&Value::Null);
+        match normalize_condition(raw, "start") {
+            Ok(value) => Some(value),
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    } else {
+        None
+    };
+    let end = if end_present {
+        let raw = obj
+            .get("end")
+            .or_else(|| obj.get("end_condition"))
+            .unwrap_or(&Value::Null);
+        match normalize_condition(raw, "end") {
+            Ok(value) => Some(value),
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    } else {
+        None
+    };
+    let Some(program) = state.programs.get(id).cloned() else {
+        return (404, json!({ "error": format!("program {id} not found") }));
+    };
+    let mut renditions = program.renditions.clone();
+    let Some(rendition) = renditions.get_mut(ri) else {
+        return (
+            400,
+            json!({ "error": format!("rendition index {ri} is out of range") }),
+        );
+    };
+    let Some(rendition_obj) = rendition.as_object_mut() else {
+        return (
+            400,
+            json!({ "error": format!("rendition {ri} is not a structured rendition object") }),
+        );
+    };
+    let Some(segments) = rendition_obj
+        .get_mut("segments")
+        .and_then(Value::as_array_mut)
+    else {
+        return (
+            400,
+            json!({ "error": format!("rendition {ri} has no segments array") }),
+        );
+    };
+    let segment_count = segments.len();
+    let Some(segment) = segments.get_mut(si).and_then(Value::as_object_mut) else {
+        return (
+            400,
+            json!({ "error": format!("segment index {si} is out of range for rendition {ri}") }),
+        );
+    };
+    if let Some(value) = start {
+        segment.insert("start_condition".into(), value);
+    }
+    if let Some(value) = end {
+        segment.insert("end_condition".into(), value);
+    }
+    // Partial edits still leave both condition slots present with a manual
+    // default for the side that was never configured (an explicit null stays null).
+    segment
+        .entry("start_condition".to_string())
+        .or_insert_with(|| json!({"type": "manual", "value": "", "offset_ms": 0}));
+    segment
+        .entry("end_condition".to_string())
+        .or_insert_with(|| json!({"type": "manual", "value": "", "offset_ms": 0}));
+    let segment_value = segment.clone();
+    let _ = segment_count;
+    let patch = ProgramPatch {
+        renditions: Some(renditions),
+        ..Default::default()
+    };
+    match state.programs.update(id, patch) {
+        Ok(program) => (
+            200,
+            json!({
+                "ok": true,
+                "program": program.to_json(),
+                "rendition_index": ri,
+                "segment_index": si,
+                "segment": Value::Object(segment_value),
+            }),
+        ),
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+/// Validate and normalize a rendition audio-track list.
+fn normalize_audio_tracks(value: &Value) -> Result<Vec<Value>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| "field 'audio_tracks' must be an array".to_string())?;
+    if items.len() > 32 {
+        return Err("at most 32 audio tracks are allowed".into());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("audio_tracks[{index}] must be a JSON object"))?;
+        let name = match obj.get("name") {
+            Some(Value::String(text)) => text.trim(),
+            Some(_) => return Err(format!("audio_tracks[{index}].name must be a string")),
+            None => return Err(format!("audio_tracks[{index}].name is required")),
+        };
+        if name.is_empty() {
+            return Err(format!("audio_tracks[{index}].name must not be empty"));
+        }
+        if name.chars().count() > 120 {
+            return Err(format!(
+                "audio_tracks[{index}].name must be at most 120 characters"
+            ));
+        }
+        let language = match obj.get("language") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.trim().to_ascii_lowercase(),
+            Some(_) => return Err(format!("audio_tracks[{index}].language must be a string")),
+        };
+        if language.chars().count() > 35 {
+            return Err(format!(
+                "audio_tracks[{index}].language must be at most 35 characters"
+            ));
+        }
+        let channels = match obj.get("channels") {
+            None | Some(Value::Null) => 2,
+            Some(raw) => raw
+                .as_u64()
+                .filter(|n| (1..=16).contains(n))
+                .ok_or_else(|| {
+                    format!("audio_tracks[{index}].channels must be an integer in 1..=16")
+                })?,
+        };
+        let description = match obj.get("description") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.trim().to_string(),
+            Some(_) => {
+                return Err(format!(
+                    "audio_tracks[{index}].description must be a string"
+                ))
+            }
+        };
+        if description.chars().count() > 200 {
+            return Err(format!(
+                "audio_tracks[{index}].description must be at most 200 characters"
+            ));
+        }
+        let mut normalized = obj.clone();
+        normalized.insert("name".into(), Value::String(name.to_string()));
+        normalized.insert("language".into(), Value::String(language));
+        normalized.insert("channels".into(), Value::from(channels));
+        normalized.insert("description".into(), Value::String(description));
+        out.push(Value::Object(normalized));
+    }
+    Ok(out)
+}
+
+fn set_rendition_audio_tracks(
+    state: &mut AppState,
+    id_text: &str,
+    rendition_text: &str,
+    body: &str,
+) -> (u16, Value) {
+    let id = match parse_program_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let ri: usize = match rendition_text.parse() {
+        Ok(value) => value,
+        Err(_) => return (400, json!({ "error": "invalid rendition index" })),
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let Some(raw_tracks) = obj.get("audio_tracks").or_else(|| obj.get("tracks")) else {
+        return (400, json!({ "error": "field 'audio_tracks' is required" }));
+    };
+    let tracks = match normalize_audio_tracks(raw_tracks) {
+        Ok(tracks) => tracks,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    let Some(program) = state.programs.get(id).cloned() else {
+        return (404, json!({ "error": format!("program {id} not found") }));
+    };
+    let mut renditions = program.renditions.clone();
+    let Some(rendition) = renditions.get_mut(ri) else {
+        return (
+            400,
+            json!({ "error": format!("rendition index {ri} is out of range") }),
+        );
+    };
+    let Some(rendition_obj) = rendition.as_object_mut() else {
+        return (
+            400,
+            json!({ "error": format!("rendition {ri} is not a structured rendition object") }),
+        );
+    };
+    rendition_obj.insert("audio_tracks".into(), Value::Array(tracks));
+    let rendition_value = rendition.clone();
+    let patch = ProgramPatch {
+        renditions: Some(renditions),
+        ..Default::default()
+    };
+    match state.programs.update(id, patch) {
+        Ok(program) => (
+            200,
+            json!({
+                "ok": true,
+                "program": program.to_json(),
+                "rendition_index": ri,
+                "rendition": rendition_value,
+            }),
+        ),
+        Err(StoreError::NotFound(message)) => (404, json!({ "error": message })),
+        Err(StoreError::Invalid(message)) => (400, json!({ "error": message })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Encoders                                                                  */
+/* ------------------------------------------------------------------------- */
+
+fn parse_encoder_id(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| (400, json!({ "error": "invalid encoder id" })))
+}
+
+fn parse_stream_id(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| (400, json!({ "error": "invalid stream id" })))
+}
+
+fn encoder_error(err: EncoderError) -> (u16, Value) {
+    match err {
+        EncoderError::NotFound(message) => (404, json!({ "error": message })),
+        EncoderError::Invalid(message) => (400, json!({ "error": message })),
+    }
+}
+
+fn presets_json() -> Value {
+    Value::Array(
+        encoders::presets()
+            .iter()
+            .map(encoders::EncoderStream::to_json)
+            .collect(),
+    )
+}
+
+fn encoders_json(state: &AppState) -> Value {
+    let items: Vec<Value> = state
+        .encoders
+        .list()
+        .iter()
+        .map(encoders::Encoder::to_json)
+        .collect();
+    json!({ "encoders": items, "presets": presets_json() })
+}
+
+fn create_encoder(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let kind = match optional_string_field(&obj, "encoder_type") {
+        Ok(Some(value)) if !value.trim().is_empty() => value,
+        Ok(_) => match obj.get("type").and_then(Value::as_str) {
+            Some(text) if !text.trim().is_empty() => text.trim().to_string(),
+            _ => "software".to_string(),
+        },
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match state.encoders.create(name, &kind) {
+        Ok(id) => {
+            let encoder = state.encoders.get(id).map(encoders::Encoder::to_json);
+            (
+                201,
+                json!({ "ok": true, "id": id, "encoder": encoder.unwrap_or(Value::Null) }),
+            )
+        }
+        Err(err) => encoder_error(err),
+    }
+}
+
+fn get_encoder(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.encoders.get(id) {
+        Some(encoder) => (200, json!({ "encoder": encoder.to_json() })),
+        None => (404, json!({ "error": format!("encoder {id} not found") })),
+    }
+}
+
+fn update_encoder(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match optional_string_field(&obj, "name") {
+        Ok(value) => value,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    let kind = match optional_string_field(&obj, "encoder_type") {
+        Ok(value) => value,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match state
+        .encoders
+        .update(id, name.as_deref(), kind.as_deref())
+    {
+        Ok(encoder) => (200, json!({ "ok": true, "encoder": encoder.to_json() })),
+        Err(err) => encoder_error(err),
+    }
+}
+
+fn remove_encoder(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.encoders.remove(id) {
+        Ok(removed) => (
+            200,
+            json!({ "ok": true, "id": id, "removed": removed.to_json() }),
+        ),
+        Err(err) => encoder_error(err),
+    }
+}
+
+fn copy_encoder(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.encoders.copy(id) {
+        Ok(new_id) => {
+            let encoder = state.encoders.get(new_id).map(encoders::Encoder::to_json);
+            (
+                201,
+                json!({ "ok": true, "id": new_id, "encoder": encoder.unwrap_or(Value::Null) }),
+            )
+        }
+        Err(err) => encoder_error(err),
+    }
+}
+
+fn encoder_stream_reply(state: &AppState, encoder_id: u32, stream: Value) -> Value {
+    let encoder = state
+        .encoders
+        .get(encoder_id)
+        .map(encoders::Encoder::to_json)
+        .unwrap_or(Value::Null);
+    let streams = state
+        .encoders
+        .get(encoder_id)
+        .map(|encoder| {
+            encoder
+                .streams
+                .iter()
+                .map(encoders::EncoderStream::to_json)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({ "ok": true, "stream": stream, "streams": streams, "encoder": encoder })
+}
+
+fn add_encoder_stream(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    if state.encoders.get(id).is_none() {
+        return (404, json!({ "error": format!("encoder {id} not found") }));
+    }
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    if let Some(raw_preset) = obj.get("preset").filter(|value| !value.is_null()) {
+        let preset_name = match raw_preset {
+            Value::String(text) => text.trim().to_string(),
+            _ => return (400, json!({ "error": "field 'preset' must be a string" })),
+        };
+        let lower = preset_name.to_ascii_lowercase();
+        if preset_name == "*" || lower == "all" || lower == "all-presets" || lower == "all_presets" {
+            let all = encoders::presets();
+            let encoder = match state.encoders.get(id) {
+                Some(encoder) => encoder,
+                None => return (404, json!({ "error": format!("encoder {id} not found") })),
+            };
+            for preset in &all {
+                if encoder.streams.iter().any(|stream| stream.name == preset.name) {
+                    return (
+                        400,
+                        json!({
+                            "error": format!(
+                                "stream name '{}' is already used on this encoder",
+                                preset.name
+                            )
+                        }),
+                    );
+                }
+            }
+            let mut added = Vec::new();
+            let mut failure = None;
+            for preset in all {
+                match state.encoders.add_stream(id, preset) {
+                    Ok(stream) => added.push(stream),
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = failure {
+                return encoder_error(err);
+            }
+            let added_json: Vec<Value> = added
+                .iter()
+                .map(encoders::EncoderStream::to_json)
+                .collect();
+            let encoder = state
+                .encoders
+                .get(id)
+                .map(encoders::Encoder::to_json)
+                .unwrap_or(Value::Null);
+            return (
+                201,
+                json!({
+                    "ok": true,
+                    "added": added_json.len(),
+                    "streams_added": added_json,
+                    "encoder": encoder,
+                }),
+            );
+        }
+        let Some(mut preset) = encoders::preset_by_name(&preset_name) else {
+            return (
+                400,
+                json!({ "error": format!("preset '{preset_name}' not found") }),
+            );
+        };
+        preset.id = 0;
+        match state.encoders.add_stream(id, preset) {
+            Ok(stream) => {
+                let stream_json = stream.to_json();
+                (201, encoder_stream_reply(state, id, stream_json))
+            }
+            Err(err) => encoder_error(err),
+        }
+    } else {
+        let stream = match encoders::EncoderStream::from_json(&Value::Object(obj)) {
+            Ok(stream) => stream,
+            Err(message) => return (400, json!({ "error": message })),
+        };
+        match state.encoders.add_stream(id, stream) {
+            Ok(stream) => {
+                let stream_json = stream.to_json();
+                (201, encoder_stream_reply(state, id, stream_json))
+            }
+            Err(err) => encoder_error(err),
+        }
+    }
+}
+
+fn update_encoder_stream(
+    state: &mut AppState,
+    id_text: &str,
+    stream_text: &str,
+    body: &str,
+) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let sid = match parse_stream_id(stream_text) {
+        Ok(sid) => sid,
+        Err(err) => return err,
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let patch = match StreamPatch::from_obj(&obj) {
+        Ok(patch) => patch,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match state.encoders.update_stream(id, sid, &patch) {
+        Ok(stream) => {
+            let stream_json = stream.to_json();
+            (200, encoder_stream_reply(state, id, stream_json))
+        }
+        Err(err) => encoder_error(err),
+    }
+}
+
+fn remove_encoder_stream(state: &mut AppState, id_text: &str, stream_text: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let sid = match parse_stream_id(stream_text) {
+        Ok(sid) => sid,
+        Err(err) => return err,
+    };
+    match state.encoders.remove_stream(id, sid) {
+        Ok(removed) => {
+            let encoder = state
+                .encoders
+                .get(id)
+                .map(encoders::Encoder::to_json)
+                .unwrap_or(Value::Null);
+            (
+                200,
+                json!({ "ok": true, "id": sid, "removed": removed.to_json(), "encoder": encoder }),
+            )
+        }
+        Err(err) => encoder_error(err),
+    }
+}
+
+fn copy_encoder_stream(state: &mut AppState, id_text: &str, stream_text: &str) -> (u16, Value) {
+    let id = match parse_encoder_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let sid = match parse_stream_id(stream_text) {
+        Ok(sid) => sid,
+        Err(err) => return err,
+    };
+    match state.encoders.copy_stream(id, sid) {
+        Ok(stream) => {
+            let stream_json = stream.to_json();
+            (201, encoder_stream_reply(state, id, stream_json))
+        }
+        Err(err) => encoder_error(err),
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Assets                                                                    */
 /* ------------------------------------------------------------------------- */
@@ -1746,6 +2559,13 @@ fn create_schedule(state: &mut AppState, body: &str) -> (u16, Value) {
         Ok(note) => note,
         Err(message) => return (400, json!({ "error": message })),
     };
+    let mut schedule = ScheduledChannel::new(0, channel_id, start_ms, note);
+    if let Err(message) = apply_schedule_fields(&mut schedule, &obj) {
+        return (400, json!({ "error": message }));
+    }
+    if let Err(message) = schedule.validate_event() {
+        return (400, json!({ "error": message }));
+    }
     if state.channels.get(channel_id).is_none() {
         return (
             404,
@@ -1758,16 +2578,106 @@ fn create_schedule(state: &mut AppState, body: &str) -> (u16, Value) {
         None => return (400, json!({ "error": "schedule id space is exhausted" })),
     };
     state.next_schedule_id = next;
-    let schedule = ScheduledChannel {
-        id,
-        channel_id,
-        start_ms,
-        note,
-        fired: false,
-    };
+    schedule.id = id;
     let value = schedule.to_json();
     state.schedules.push(schedule);
     (201, json!({ "ok": true, "id": id, "schedule": value }))
+}
+
+/// Apply the structured event fields present in `obj` to `schedule`.
+/// Missing keys leave the existing value untouched (so the same helper serves
+/// create defaults and partial `PUT` updates).
+fn apply_schedule_fields(
+    schedule: &mut ScheduledChannel,
+    obj: &Map<String, Value>,
+) -> Result<(), String> {
+    if let Some(raw) = obj.get("recurrence") {
+        schedule.recurrence = match raw {
+            Value::Null => "once".to_string(),
+            value => store::parse_recurrence_value(value)?,
+        };
+    }
+    if let Some(raw) = obj.get("weekdays") {
+        schedule.weekdays = match raw {
+            Value::Null => Vec::new(),
+            value => store::parse_weekdays_value(value)?,
+        };
+    }
+    if let Some(raw) = obj.get("end_ms") {
+        schedule.end_ms = store::parse_optional_epoch(Some(raw), "end_ms")?;
+    }
+    if let Some(raw) = obj.get("range_start_ms") {
+        schedule.range_start_ms = store::parse_optional_epoch(Some(raw), "range_start_ms")?;
+    }
+    if let Some(raw) = obj.get("range_end_ms") {
+        schedule.range_end_ms = store::parse_optional_epoch(Some(raw), "range_end_ms")?;
+    }
+    if let Some(raw) = obj.get("time_start") {
+        schedule.time_start = store::parse_optional_clock(Some(raw), "time_start")?;
+    }
+    if let Some(raw) = obj.get("time_end") {
+        schedule.time_end = store::parse_optional_clock(Some(raw), "time_end")?;
+    }
+    if let Some(raw) = obj.get("title") {
+        schedule.title = store::parse_optional_title(Some(raw))?;
+    }
+    Ok(())
+}
+
+/// `PUT /api/schedules/{id}`: partial update of a scheduled channel event.
+fn update_schedule(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id: u32 = match id_text.parse() {
+        Ok(id) if id > 0 => id,
+        _ => return (400, json!({ "error": "invalid schedule id" })),
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let Some(pos) = state.schedules.iter().position(|item| item.id == id) else {
+        return (404, json!({ "error": format!("schedule {id} not found") }));
+    };
+    let mut candidate = state.schedules[pos].clone();
+    let previous_start = candidate.start_ms;
+    if let Some(raw) = obj.get("channel_id") {
+        match store::parse_channel_id(raw) {
+            Ok(channel_id) => {
+                if state.channels.get(channel_id).is_none() {
+                    return (404, json!({ "error": format!("channel {channel_id} not found") }));
+                }
+                candidate.channel_id = channel_id;
+            }
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+    if let Some(raw) = obj.get("start_ms") {
+        match store::parse_start_ms(raw) {
+            Ok(start_ms) => candidate.start_ms = start_ms,
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+    if obj.contains_key("note") {
+        match store::parse_note(&obj) {
+            Ok(note) => candidate.note = note,
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+    if let Err(message) = apply_schedule_fields(&mut candidate, &obj) {
+        return (400, json!({ "error": message }));
+    }
+    if let Err(message) = candidate.validate_event() {
+        return (400, json!({ "error": message }));
+    }
+    if obj.contains_key("fired") {
+        match obj.get("fired") {
+            Some(Value::Bool(flag)) => candidate.fired = *flag,
+            _ => return (400, json!({ "error": "field 'fired' must be a boolean" })),
+        }
+    } else if candidate.start_ms != previous_start {
+        candidate.fired = false;
+    }
+    state.schedules[pos] = candidate.clone();
+    (200, json!({ "ok": true, "id": id, "schedule": candidate.to_json() }))
 }
 
 /// `POST /api/schedules/tick`: run the schedule executor at `now_ms` (defaults
@@ -2021,6 +2931,356 @@ fn remove_package(state: &mut AppState, id_text: &str) -> (u16, Value) {
         ),
         Err(PackageError::InvalidInput(message)) => (400, json!({ "error": message })),
     }
+}
+
+fn parse_variant_id(variant_text: &str) -> Result<u32, (u16, Value)> {
+    variant_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| (400, json!({ "error": "invalid variant id" })))
+}
+
+fn variant_error(err: PackageError) -> (u16, Value) {
+    match err {
+        PackageError::NotFound(missing) => (
+            404,
+            json!({ "error": format!("package {missing} not found") }),
+        ),
+        PackageError::InvalidInput(message) => (400, json!({ "error": message })),
+    }
+}
+
+fn list_package_variants(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.packages.get(id) {
+        Some(package) => (
+            200,
+            json!({
+                "package_id": id,
+                "variants": package.variants.iter().map(packages::PackageVariant::to_json).collect::<Vec<_>>(),
+            }),
+        ),
+        None => (404, json!({ "error": format!("package {id} not found") })),
+    }
+}
+
+fn add_package_variant(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let field = |key: &str| -> Result<String, (u16, Value)> {
+        optional_string_field(&obj, key)
+            .map(|value| value.unwrap_or_default())
+            .map_err(|message| (400, json!({ "error": message })))
+    };
+    let rendition = match field("rendition") { Ok(v) => v, Err(e) => return e };
+    let video_stream = match field("video_stream") { Ok(v) => v, Err(e) => return e };
+    let audio_stream = match field("audio_stream") { Ok(v) => v, Err(e) => return e };
+    let config = match packages::parse_config_value(obj.get("config")) {
+        Ok(value) => value,
+        Err(message) => return (400, json!({ "error": message })),
+    };
+    match state
+        .packages
+        .add_variant(id, name, &rendition, &video_stream, &audio_stream, config)
+    {
+        Ok(variant) => {
+            let package = state.packages.get(id).map(packages::Package::to_json);
+            (
+                201,
+                json!({ "ok": true, "variant": variant.to_json(), "package": package.unwrap_or(Value::Null) }),
+            )
+        }
+        Err(err) => variant_error(err),
+    }
+}
+
+fn update_package_variant(
+    state: &mut AppState,
+    id_text: &str,
+    variant_text: &str,
+    body: &str,
+) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let vid = match parse_variant_id(variant_text) {
+        Ok(vid) => vid,
+        Err(err) => return err,
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let mut update = packages::VariantUpdate::default();
+    match optional_string_field(&obj, "name") {
+        Ok(value) => update.name = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "rendition") {
+        Ok(value) => update.rendition = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "video_stream") {
+        Ok(value) => update.video_stream = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match optional_string_field(&obj, "audio_stream") {
+        Ok(value) => update.audio_stream = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    if obj.contains_key("config") {
+        match packages::parse_config_value(obj.get("config")) {
+            Ok(value) => update.config = Some(value),
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+    match state.packages.update_variant(id, vid, update) {
+        Ok(variant) => {
+            let package = state.packages.get(id).map(packages::Package::to_json);
+            (
+                200,
+                json!({ "ok": true, "variant": variant.to_json(), "package": package.unwrap_or(Value::Null) }),
+            )
+        }
+        Err(err) => variant_error(err),
+    }
+}
+
+fn remove_package_variant(state: &mut AppState, id_text: &str, variant_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let vid = match parse_variant_id(variant_text) {
+        Ok(vid) => vid,
+        Err(err) => return err,
+    };
+    match state.packages.remove_variant(id, vid) {
+        Ok(removed) => {
+            let package = state.packages.get(id).map(packages::Package::to_json);
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "id": vid,
+                    "removed": removed.to_json(),
+                    "package": package.unwrap_or(Value::Null),
+                }),
+            )
+        }
+        Err(err) => variant_error(err),
+    }
+}
+
+fn copy_package_variant(state: &mut AppState, id_text: &str, variant_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let vid = match parse_variant_id(variant_text) {
+        Ok(vid) => vid,
+        Err(err) => return err,
+    };
+    match state.packages.copy_variant(id, vid) {
+        Ok(variant) => {
+            let package = state.packages.get(id).map(packages::Package::to_json);
+            (
+                201,
+                json!({ "ok": true, "variant": variant.to_json(), "package": package.unwrap_or(Value::Null) }),
+            )
+        }
+        Err(err) => variant_error(err),
+    }
+}
+
+fn copy_package(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.packages.copy_package(id) {
+        Ok(new_id) => {
+            let package = state.packages.get(new_id).map(packages::Package::to_json);
+            (
+                201,
+                json!({ "ok": true, "id": new_id, "package": package.unwrap_or(Value::Null) }),
+            )
+        }
+        Err(err) => variant_error(err),
+    }
+}
+
+/// A safe single-segment file name inside a materialized package directory.
+pub fn is_safe_package_file(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+}
+
+/// Scan `<packages dir>/<id>/` for materialized files: `(directory, [{name,size}])`.
+fn package_files_on_disk(id: u32) -> (String, Vec<Value>) {
+    let dir = packages::packages_dir().join(id.to_string());
+    let mut names: Vec<(String, u64)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_safe_package_file(&name) {
+                continue;
+            }
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            names.push((name, size));
+        }
+    }
+    names.sort();
+    let files: Vec<Value> = names
+        .iter()
+        .map(|(name, size)| json!({ "name": name, "size": size }))
+        .collect();
+    (dir.to_string_lossy().replace('\\', "/"), files)
+}
+
+fn package_file_entry<'a>(files: &'a [Value], name: &str) -> Option<&'a Value> {
+    files
+        .iter()
+        .find(|file| file.get("name").and_then(Value::as_str) == Some(name))
+}
+
+fn package_status_json(package: &packages::Package) -> Value {
+    let (directory, files) = package_files_on_disk(package.id);
+    let manifest_name = match package.package_type {
+        packages::PackageType::Hls => "index.m3u8",
+        packages::PackageType::Dash => "manifest.mpd",
+        _ => "descriptor.json",
+    };
+    let manifest = package_file_entry(&files, manifest_name).cloned();
+    let materialized = manifest
+        .as_ref()
+        .and_then(|entry| entry.get("size"))
+        .and_then(Value::as_u64)
+        .is_some_and(|size| size > 0);
+    // Stream/file URL candidates in preference order.
+    let mut candidates: Vec<String> = Vec::new();
+    match package.package_type {
+        packages::PackageType::Hls => candidates.push("index.m3u8".into()),
+        packages::PackageType::Dash => candidates.push("manifest.mpd".into()),
+        _ => {}
+    }
+    if let Some(mp4) = files.iter().find_map(|file| {
+        let name = file.get("name").and_then(Value::as_str)?;
+        if name.ends_with(".mp4") {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    }) {
+        candidates.push(mp4);
+    }
+    candidates.push("descriptor.json".into());
+    let stream_url = candidates.into_iter().find_map(|name| {
+        package_file_entry(&files, &name)
+            .map(|_| format!("/packages/{}/{}", package.id, name))
+    });
+    let preview_page = match package.package_type {
+        packages::PackageType::Hls => Some(format!(
+            "/preview/hls.html?stream=/packages/{}/index.m3u8",
+            package.id
+        )),
+        packages::PackageType::Dash => Some(format!(
+            "/preview/dash.html?stream=/packages/{}/manifest.mpd",
+            package.id
+        )),
+        _ => None,
+    };
+    json!({
+        "id": package.id,
+        "package_type": package.package_type.as_str(),
+        "directory": directory,
+        "materialized": materialized,
+        "manifest": manifest_name,
+        "manifest_file": manifest,
+        "files": files,
+        "stream_url": stream_url,
+        "preview_page": preview_page,
+        "hls_preview": format!("/preview/hls.html?stream=/packages/{}/index.m3u8", package.id),
+        "dash_preview": format!("/preview/dash.html?stream=/packages/{}/manifest.mpd", package.id),
+    })
+}
+
+fn package_materialize_status(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.packages.get(id) {
+        Some(package) => (200, package_status_json(package)),
+        None => (404, json!({ "error": format!("package {id} not found") })),
+    }
+}
+
+fn package_preview(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let Some(package) = state.packages.get(id) else {
+        return (404, json!({ "error": format!("package {id} not found") }));
+    };
+    let mut status = package_status_json(package);
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("package".into(), package.to_json());
+    }
+    (200, status)
+}
+
+/// Resolve `GET /packages/{id}/{name}` to bytes + content type for a
+/// materialized file. Returns `None` when the path is not a package file.
+fn read_package_file(id_text: &str, name: &str) -> Option<(String, Vec<u8>)> {
+    let id: u32 = id_text.parse().ok().filter(|id| *id > 0)?;
+    if !is_safe_package_file(name) {
+        return None;
+    }
+    let path = packages::packages_dir().join(id.to_string()).join(name);
+    let bytes = fs::read(&path).ok()?;
+    let content_type = if name.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if name.ends_with(".mpd") {
+        "application/dash+xml"
+    } else if name.ends_with(".ts") {
+        "video/mp2t"
+    } else if name.ends_with(".mp4") {
+        "video/mp4"
+    } else if name.ends_with(".m4s") {
+        "video/iso.segment"
+    } else if name.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    Some((content_type.to_string(), bytes))
 }
 
 fn segment_hls_route(body: &str) -> (u16, Value) {
@@ -2662,13 +3922,26 @@ fn import_config(state: &mut AppState, body: &str) -> (u16, Value) {
                     )
                 }
             };
-            schedules.push(ScheduledChannel {
-                id: (index as u32).saturating_add(1),
+            let mut schedule = ScheduledChannel::new(
+                (index as u32).saturating_add(1),
                 channel_id,
                 start_ms,
                 note,
-                fired,
-            });
+            );
+            schedule.fired = fired;
+            if let Err(message) = apply_schedule_fields(&mut schedule, entry) {
+                return (
+                    400,
+                    json!({ "error": format!("schedules[{index}]: {message}") }),
+                );
+            }
+            if let Err(message) = schedule.validate_event() {
+                return (
+                    400,
+                    json!({ "error": format!("schedules[{index}]: {message}") }),
+                );
+            }
+            schedules.push(schedule);
         }
         next.next_schedule_id = (schedules.len() as u32).saturating_add(1);
         next.schedules = schedules;
@@ -2704,6 +3977,9 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
         Ok(id) => id,
         Err(_) => return (400, json!({ "error": "invalid channel id" })),
     };
+    if action == "preview" {
+        return channel_preview(state, id);
+    }
 
     let result = match action {
         "start" => state.channels.start(id),
@@ -2752,6 +4028,66 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
             )
         }
     }
+}
+
+/// `POST /api/channels/{id}/preview` (captioning preview descriptor).
+///
+/// Read-only: reports the channel's captioning state, configured streams and
+/// the in-app caption preview route. When captioning is enabled it also returns
+/// a few representative caption cues derived from the channel metadata so the
+/// preview dialog and `/live/captions/local/<id>` screen have real content
+/// without any external caption service.
+fn channel_preview(state: &AppState, id: u32) -> (u16, Value) {
+    let Some(channel) = state.channels.get(id) else {
+        return (404, json!({ "error": format!("channel {id} not found") }));
+    };
+    let mut captions = Vec::new();
+    if channel.captioning {
+        let title = if channel.name.trim().is_empty() {
+            format!("Channel {id}")
+        } else {
+            channel.name.clone()
+        };
+        captions.push(json!({
+            "start_ms": 0,
+            "end_ms": 4000,
+            "text": format!("[Captioning preview] {title}"),
+        }));
+        if !channel.description.trim().is_empty() {
+            captions.push(json!({
+                "start_ms": 4000,
+                "end_ms": 8000,
+                "text": channel.description.clone(),
+            }));
+        }
+        if !channel.program.trim().is_empty() {
+            captions.push(json!({
+                "start_ms": 8000,
+                "end_ms": 12000,
+                "text": format!("Program: {}", channel.program),
+            }));
+        }
+    }
+    let path = format!("/live/captions/local/{id}");
+    (
+        200,
+        json!({
+            "ok": true,
+            "channel_id": id,
+            "preview": {
+                "channel_id": id,
+                "machine_id": "local",
+                "captioning": channel.captioning,
+                "video_stream": channel.video_stream,
+                "audio_stream": channel.audio_stream,
+                "program": channel.program,
+                "source": channel.source,
+                "path": path,
+                "hash": format!("#{path}"),
+                "captions": captions,
+            },
+        }),
+    )
 }
 
 #[derive(Debug)]
@@ -3067,7 +4403,26 @@ fn write_http_response(stream: &mut TcpStream, response: &HttpResponse) -> io::R
         ResponseBody::Json(value) => write_json_response(stream, response.status, value),
         ResponseBody::Asset(asset) => write_asset_response(stream, response.status, asset),
         ResponseBody::Text(text) => write_text_response(stream, response.status, text),
+        ResponseBody::File { content_type, bytes } => {
+            write_file_response(stream, response.status, content_type, bytes)
+        }
     }
+}
+
+fn write_file_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        reason_phrase(status),
+        bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
 }
 
 fn write_text_response(stream: &mut TcpStream, status: u16, text: &str) -> io::Result<()> {
@@ -3083,7 +4438,7 @@ fn write_text_response(stream: &mut TcpStream, status: u16, text: &str) -> io::R
 
 /// Content-Security-Policy for the embedded GUI: same-origin assets and API
 /// calls only, no inline script/style and no framing.
-const UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn write_asset_response(stream: &mut TcpStream, status: u16, asset: &UiAsset) -> io::Result<()> {
     let head = format!(

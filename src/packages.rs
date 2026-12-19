@@ -156,6 +156,83 @@ impl fmt::Display for PackageError {
 
 impl std::error::Error for PackageError {}
 
+/// One variant of an output package (for example a rendition/stream pairing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageVariant {
+    pub id: u32,
+    pub name: String,
+    pub rendition: String,
+    pub video_stream: String,
+    pub audio_stream: String,
+    pub config: Value,
+}
+
+impl PackageVariant {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "rendition": self.rendition,
+            "video_stream": self.video_stream,
+            "audio_stream": self.audio_stream,
+            "config": self.config,
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "variant must be a JSON object".to_string())?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "variant.id must be a positive integer".to_string())?;
+        let name = match obj.get("name") {
+            Some(Value::String(text)) => text.trim().to_string(),
+            Some(_) => return Err("variant.name must be a string".into()),
+            None => return Err("variant.name is required".into()),
+        };
+        if name.is_empty() {
+            return Err("variant.name must not be empty".into());
+        }
+        let text_field = |key: &str| -> Result<String, String> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(Value::String(text)) => Ok(text.trim().to_string()),
+                Some(_) => Err(format!("variant.{key} must be a string")),
+            }
+        };
+        let rendition = text_field("rendition")?;
+        let video_stream = text_field("video_stream")?;
+        let audio_stream = text_field("audio_stream")?;
+        let config = match obj.get("config") {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::Object(_)) => obj.get("config").cloned().unwrap_or_else(|| json!({})),
+            Some(_) => return Err("variant.config must be a JSON object".into()),
+        };
+        Ok(Self {
+            id,
+            name,
+            rendition,
+            video_stream,
+            audio_stream,
+            config,
+        })
+    }
+}
+
+/// Partial update of a package variant; `None` leaves a field unchanged.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VariantUpdate {
+    pub name: Option<String>,
+    pub rendition: Option<String>,
+    pub video_stream: Option<String>,
+    pub audio_stream: Option<String>,
+    pub config: Option<Value>,
+}
+
 /// One configured output package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Package {
@@ -164,10 +241,11 @@ pub struct Package {
     pub package_type: PackageType,
     pub channel_id: Option<u32>,
     pub config: Value,
+    pub variants: Vec<PackageVariant>,
 }
 
 impl Package {
-    /// JSON view: `{id, name, package_type, channel_id, config}`.
+    /// JSON view: `{id, name, package_type, channel_id, config, variants}`.
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -175,6 +253,7 @@ impl Package {
             "package_type": self.package_type.as_str(),
             "channel_id": self.channel_id,
             "config": self.config,
+            "variants": self.variants.iter().map(PackageVariant::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -220,12 +299,34 @@ impl Package {
             Some(Value::Object(_)) => obj.get("config").cloned().unwrap_or_else(|| json!({})),
             Some(_) => return Err("package.config must be a JSON object".into()),
         };
+        let mut variants = Vec::new();
+        match obj.get("variants") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    let variant = PackageVariant::from_json(item)
+                        .map_err(|err| format!("package.variants[{index}]: {err}"))?;
+                    if variants
+                        .iter()
+                        .any(|existing: &PackageVariant| existing.id == variant.id)
+                    {
+                        return Err(format!(
+                            "package.variants[{index}]: duplicate variant id {}",
+                            variant.id
+                        ));
+                    }
+                    variants.push(variant);
+                }
+            }
+            Some(_) => return Err("package.variants must be an array".into()),
+        }
         Ok(Self {
             id,
             name,
             package_type,
             channel_id,
             config,
+            variants,
         })
     }
 
@@ -388,6 +489,7 @@ pub struct PackageUpdate {
 pub struct PackageStore {
     items: Vec<Package>,
     next_id: u32,
+    next_variant_id: u32,
 }
 
 impl PackageStore {
@@ -469,8 +571,194 @@ impl PackageStore {
             package_type,
             channel_id,
             config,
+            variants: Vec::new(),
         });
         Ok(id)
+    }
+
+    fn take_variant_id(&mut self) -> Result<u32, PackageError> {
+        let id = self
+            .next_variant_id
+            .checked_add(1)
+            .ok_or_else(|| PackageError::InvalidInput("variant id space is exhausted".into()))?;
+        self.next_variant_id = id;
+        Ok(id)
+    }
+
+    /// Add a variant to a package; returns the stored variant.
+    pub fn add_variant(
+        &mut self,
+        package_id: u32,
+        name: &str,
+        rendition: &str,
+        video_stream: &str,
+        audio_stream: &str,
+        config: Value,
+    ) -> Result<PackageVariant, PackageError> {
+        let name = Self::validate_variant_name(name)?;
+        let config = Self::validate_config(config)?;
+        {
+            let package = self
+                .get(package_id)
+                .ok_or(PackageError::NotFound(package_id))?;
+            if package.variants.iter().any(|v| v.name == name) {
+                return Err(PackageError::InvalidInput(format!(
+                    "variant name '{name}' is already used on this package"
+                )));
+            }
+        }
+        let variant_id = self.take_variant_id()?;
+        let package = self.get_mut(package_id)?;
+        let variant = PackageVariant {
+            id: variant_id,
+            name,
+            rendition: rendition.trim().to_string(),
+            video_stream: video_stream.trim().to_string(),
+            audio_stream: audio_stream.trim().to_string(),
+            config,
+        };
+        package.variants.push(variant.clone());
+        Ok(variant)
+    }
+
+    fn validate_variant_name(name: &str) -> Result<String, PackageError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(PackageError::InvalidInput(
+                "variant name must not be empty".into(),
+            ));
+        }
+        if trimmed.chars().count() > 120 {
+            return Err(PackageError::InvalidInput(
+                "variant name must be at most 120 characters".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn variant_position(package: &Package, variant_id: u32) -> Result<usize, PackageError> {
+        package
+            .variants
+            .iter()
+            .position(|variant| variant.id == variant_id)
+            .ok_or_else(|| {
+                PackageError::InvalidInput(format!(
+                    "variant {variant_id} not found on package {}",
+                    package.id
+                ))
+            })
+    }
+
+    /// Patch a variant; validation happens before mutation.
+    pub fn update_variant(
+        &mut self,
+        package_id: u32,
+        variant_id: u32,
+        update: VariantUpdate,
+    ) -> Result<PackageVariant, PackageError> {
+        let name = match update.name {
+            Some(name) => Some(Self::validate_variant_name(&name)?),
+            None => None,
+        };
+        let config = match update.config {
+            Some(value) => Some(Self::validate_config(value)?),
+            None => None,
+        };
+        let package = self.get_mut(package_id)?;
+        let pos = Self::variant_position(package, variant_id)?;
+        if let Some(name) = &name {
+            if package
+                .variants
+                .iter()
+                .any(|variant| variant.id != variant_id && variant.name == *name)
+            {
+                return Err(PackageError::InvalidInput(format!(
+                    "variant name '{name}' is already used on this package"
+                )));
+            }
+        }
+        let variant = &mut package.variants[pos];
+        if let Some(name) = name {
+            variant.name = name;
+        }
+        if let Some(rendition) = update.rendition {
+            variant.rendition = rendition.trim().to_string();
+        }
+        if let Some(video_stream) = update.video_stream {
+            variant.video_stream = video_stream.trim().to_string();
+        }
+        if let Some(audio_stream) = update.audio_stream {
+            variant.audio_stream = audio_stream.trim().to_string();
+        }
+        if let Some(config) = config {
+            variant.config = config;
+        }
+        Ok(variant.clone())
+    }
+
+    /// Remove a variant from a package.
+    pub fn remove_variant(
+        &mut self,
+        package_id: u32,
+        variant_id: u32,
+    ) -> Result<PackageVariant, PackageError> {
+        let package = self.get_mut(package_id)?;
+        let pos = Self::variant_position(package, variant_id)?;
+        Ok(package.variants.remove(pos))
+    }
+
+    /// Duplicate a variant on the same package.
+    pub fn copy_variant(
+        &mut self,
+        package_id: u32,
+        variant_id: u32,
+    ) -> Result<PackageVariant, PackageError> {
+        let source = {
+            let package = self
+                .get(package_id)
+                .ok_or(PackageError::NotFound(package_id))?;
+            package.variants[Self::variant_position(package, variant_id)?].clone()
+        };
+        let base = format!("{} copy", source.name);
+        let name: String = if base.chars().count() > 120 {
+            base.chars().take(120).collect()
+        } else {
+            base
+        };
+        self.add_variant(
+            package_id,
+            &name,
+            &source.rendition,
+            &source.video_stream,
+            &source.audio_stream,
+            source.config,
+        )
+    }
+
+    /// Duplicate a package with its configuration and variants.
+    pub fn copy_package(&mut self, package_id: u32) -> Result<u32, PackageError> {
+        let source = self
+            .get(package_id)
+            .cloned()
+            .ok_or(PackageError::NotFound(package_id))?;
+        let base = format!("{} copy", source.name);
+        let name: String = if base.chars().count() > 120 {
+            base.chars().take(120).collect()
+        } else {
+            base
+        };
+        let new_id = self.create(&name, source.package_type, source.channel_id, source.config)?;
+        for variant in source.variants {
+            self.add_variant(
+                new_id,
+                &variant.name,
+                &variant.rendition,
+                &variant.video_stream,
+                &variant.audio_stream,
+                variant.config,
+            )?;
+        }
+        Ok(new_id)
     }
 
     /// Apply a partial update; validates before mutating so failures leave the
@@ -520,6 +808,7 @@ impl PackageStore {
         let items: Vec<Value> = self.items.iter().map(Package::to_json).collect();
         json!({
             "next_id": self.next_id,
+            "next_variant_id": self.next_variant_id,
             "items": items,
         })
     }
@@ -555,9 +844,24 @@ impl PackageStore {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| "packages.next_id must be a non-negative integer".to_string())?,
         };
+        let max_variant = packages
+            .iter()
+            .flat_map(|package| package.variants.iter().map(|variant| variant.id))
+            .max()
+            .unwrap_or(0);
+        let declared_variant = match obj.get("next_variant_id") {
+            None | Some(Value::Null) => max_variant,
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    "packages.next_variant_id must be a non-negative integer".to_string()
+                })?,
+        };
         Ok(Self {
             items: packages,
             next_id: declared.max(max_id),
+            next_variant_id: declared_variant.max(max_variant),
         })
     }
 }
@@ -674,6 +978,7 @@ mod tests {
             package_type: PackageType::Hls,
             channel_id: Some(1),
             config: json!({}),
+            variants: Vec::new(),
         };
         let written = package.materialize_in(&base).unwrap();
         assert_eq!(
@@ -710,6 +1015,7 @@ mod tests {
             package_type: PackageType::Dash,
             channel_id: None,
             config: json!({"segment_duration": 2}),
+            variants: Vec::new(),
         };
         let written = package.materialize_in(&base).unwrap();
         assert_eq!(written, vec![base.join("4").join("manifest.mpd")]);
@@ -742,6 +1048,7 @@ mod tests {
                 package_type: kind,
                 channel_id: Some(2),
                 config: json!({"destination": "example"}),
+                variants: Vec::new(),
             };
             let written = package.materialize_in(&base).unwrap();
             assert_eq!(written, vec![base.join("9").join("descriptor.json")]);

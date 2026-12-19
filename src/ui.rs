@@ -22,6 +22,42 @@ pub const INDEX_HTML: &str = include_str!("../ui/index.html");
 pub const APP_JS: &str = include_str!("../ui/app.js");
 /// `GET /ui/style.css` — dashboard styling (handwritten CSS, system fonts).
 pub const STYLE_CSS: &str = include_str!("../ui/style.css");
+/// `GET /preview/hls.html` — standalone HLS manifest preview page.
+pub const PREVIEW_HLS_HTML: &str = include_str!("../ui/preview-hls.html");
+/// `GET /preview/dash.html` — standalone MPEG-DASH manifest preview page.
+pub const PREVIEW_DASH_HTML: &str = include_str!("../ui/preview-dash.html");
+/// `GET /ui/preview.js` — shared standalone-preview behaviour.
+pub const PREVIEW_JS: &str = include_str!("../ui/preview.js");
+/// `GET /ui/preview.css` — standalone-preview styling.
+pub const PREVIEW_CSS: &str = include_str!("../ui/preview.css");
+
+/// Embedded standalone HLS preview page.
+pub const PREVIEW_HLS: UiAsset = UiAsset {
+    path: "/preview/hls.html",
+    content_type: "text/html; charset=utf-8",
+    body: PREVIEW_HLS_HTML,
+};
+
+/// Embedded standalone MPEG-DASH preview page.
+pub const PREVIEW_DASH: UiAsset = UiAsset {
+    path: "/preview/dash.html",
+    content_type: "text/html; charset=utf-8",
+    body: PREVIEW_DASH_HTML,
+};
+
+/// Embedded standalone-preview script.
+pub const PREVIEW_SCRIPT: UiAsset = UiAsset {
+    path: "/ui/preview.js",
+    content_type: "text/javascript; charset=utf-8",
+    body: PREVIEW_JS,
+};
+
+/// Embedded standalone-preview stylesheet.
+pub const PREVIEW_STYLE: UiAsset = UiAsset {
+    path: "/ui/preview.css",
+    content_type: "text/css; charset=utf-8",
+    body: PREVIEW_CSS,
+};
 
 /// Embedded dashboard document.
 pub const INDEX: UiAsset = UiAsset {
@@ -53,6 +89,10 @@ pub fn asset_for(parts: &[&str]) -> Option<UiAsset> {
         [] | ["index.html"] => Some(INDEX),
         ["ui", "app.js"] => Some(APP),
         ["ui", "style.css"] => Some(STYLE),
+        ["ui", "preview.js"] => Some(PREVIEW_SCRIPT),
+        ["ui", "preview.css"] => Some(PREVIEW_STYLE),
+        ["preview", "hls.html"] => Some(PREVIEW_HLS),
+        ["preview", "dash.html"] => Some(PREVIEW_DASH),
         _ => None,
     }
 }
@@ -142,6 +182,163 @@ mod tests {
                 !body.contains("Save (demo)"),
                 "{name} must not contain Save (demo)"
             );
+        }
+    }
+
+    #[test]
+    fn preview_pages_depth_dialogs_and_i18n_are_self_contained() {
+        // Static preview pages + shared assets are embedded and addressable.
+        assert_eq!(asset_for(&["preview", "hls.html"]), Some(PREVIEW_HLS));
+        assert_eq!(asset_for(&["preview", "dash.html"]), Some(PREVIEW_DASH));
+        assert_eq!(asset_for(&["ui", "preview.js"]), Some(PREVIEW_SCRIPT));
+        assert_eq!(asset_for(&["ui", "preview.css"]), Some(PREVIEW_STYLE));
+        assert_eq!(asset_for(&["preview", "missing.html"]), None);
+        assert_eq!(asset_for(&["preview"]), None);
+        assert!(PREVIEW_HLS.content_type.starts_with("text/html"));
+        assert!(PREVIEW_DASH.content_type.starts_with("text/html"));
+        assert!(PREVIEW_SCRIPT.content_type.starts_with("text/javascript"));
+        assert!(PREVIEW_STYLE.content_type.starts_with("text/css"));
+
+        // The standalone pages accept ?stream=, use their own video elements
+        // and shared same-origin preview assets only.
+        assert!(PREVIEW_HLS_HTML.contains("HLS Live Stream Preview"));
+        assert!(PREVIEW_HLS_HTML.contains("<video id=\"hls-player\""));
+        assert!(PREVIEW_HLS_HTML.contains("?stream="));
+        assert!(PREVIEW_HLS_HTML.contains("/ui/preview.js"));
+        assert!(PREVIEW_DASH_HTML.contains("MPEG-DASH Live Stream Preview"));
+        assert!(PREVIEW_DASH_HTML.contains("<video id=\"dash-player\""));
+        assert!(PREVIEW_DASH_HTML.contains("?stream="));
+        assert!(PREVIEW_DASH_HTML.contains("/ui/preview.js"));
+        for (name, body) in [
+            ("preview-hls.html", PREVIEW_HLS_HTML),
+            ("preview-dash.html", PREVIEW_DASH_HTML),
+            ("preview.js", PREVIEW_JS),
+            ("preview.css", PREVIEW_CSS),
+        ] {
+            let lower = body.to_ascii_lowercase();
+            for needle in [
+                "http://",
+                "https://",
+                "//cdn",
+                "@import",
+                "googleapis",
+                "src=\"http",
+                "href=\"http",
+                "fetch(\"http",
+                "new websocket",
+                "xmlhttprequest",
+                "sendbeacon",
+            ] {
+                assert!(!lower.contains(needle), "{name} must not reference external resources ({needle})");
+            }
+        }
+        assert!(PREVIEW_JS.contains("URLSearchParams"));
+        assert!(PREVIEW_JS.contains("get('stream')"));
+        assert!(PREVIEW_JS.contains("same-origin"));
+
+        // i18n selector + localStorage-backed English / zh-Hant dictionary.
+        assert!(INDEX_HTML.contains("id=\"language-select\""));
+        assert!(INDEX_HTML.contains("value=\"zh-Hant\""));
+        assert!(INDEX_HTML.contains("繁體中文"));
+        assert!(APP_JS.contains("const LANG_KEY = 'ocstream.lang'"));
+        assert!(APP_JS.contains("localStorage.setItem(LANG_KEY"));
+        assert!(APP_JS.contains("localStorage.getItem(LANG_KEY)"));
+        assert!(APP_JS.contains("'zh-Hant'"));
+        assert!(APP_JS.contains("function applyLanguage("));
+        assert!(APP_JS.contains("function translateTree("));
+        for translated in ["訊號來源", "節目", "編碼器", "封裝", "頻道", "觸發條件", "資源瀏覽器", "預覽封裝", "字幕預覽", "排程"] {
+            assert!(APP_JS.contains(translated), "zh-Hant dictionary is missing {translated}");
+        }
+
+        // New depth dialogs / controls are present in the shell.
+        for id in [
+            "dialog-rendition",
+            "rendition-audio-tracks",
+            "rendition-audio-add",
+            "dialog-segment",
+            "dialog-material",
+            "material-browse",
+            "dialog-trigger-conditions",
+            "trigger-start-type",
+            "trigger-end-type",
+            "trigger-save",
+            "dialog-resource-browser",
+            "resource-browser-list",
+            "resource-browser-preview",
+            "segment-preview-stage",
+            "segment-preview-layers",
+            "segment-conditions-button",
+            "preview-guides-toggle",
+            "preview-labels-toggle",
+            "dialog-encoder",
+            "dialog-stream",
+            "stream-video-codec",
+            "stream-video-profile",
+            "stream-audio-codec",
+            "encoder-stream-menu",
+            "encoder-copy-button",
+            "encoder-remove-button",
+            "dialog-variant",
+            "dialog-package",
+            "package-config-json",
+            "package-materialize-button",
+            "dialog-package-preview",
+            "package-preview-url",
+            "package-preview-code",
+            "package-preview-variant",
+            "dialog-caption-preview",
+            "caption-preview-url",
+            "caption-preview-copy",
+            "caption-preview-open",
+            "screen-captions",
+            "captions-start",
+            "captions-mute",
+            "captions-progress-bar",
+            "channel-captioning-button",
+            "channel-packages-list",
+            "program-copy-button",
+            "rendition-add-button",
+            "segment-material-add",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "index.html is missing id={id}");
+        }
+        for label in [
+            "Trigger Conditions",
+            "Resource Browser",
+            "Audio Tracks",
+            "Configure Encoder",
+            "Configure Stream",
+            "Configure Variant",
+            "Preview Package",
+            "Package configuration",
+            "Materialization status",
+            "Channel Captioning Preview",
+            "Offline scan code",
+            "StartPreview",
+            "Make this segment active.",
+            "Edit Segment",
+            "Configure Material",
+            "Add a new encoder.",
+            "Add a new variant.",
+            "Add a new package.",
+        ] {
+            assert!(INDEX_HTML.contains(label), "index.html is missing label {label:?}");
+        }
+
+        // No original vendor/product names in the shipped UI assets.
+        for (name, body) in [
+            ("index.html", INDEX_HTML),
+            ("app.js", APP_JS),
+            ("style.css", STYLE_CSS),
+            ("preview-hls.html", PREVIEW_HLS_HTML),
+            ("preview-dash.html", PREVIEW_DASH_HTML),
+            ("preview.js", PREVIEW_JS),
+            ("preview.css", PREVIEW_CSS),
+        ] {
+            let lower = body.to_ascii_lowercase();
+            for banned in ["telestream", "lightspeed", "openstage"] {
+                assert!(!lower.contains(banned), "{name} must not contain vendor name {banned}");
+            }
         }
     }
 

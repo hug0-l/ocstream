@@ -54,21 +54,29 @@ package materialization and built-in SigV4 HTTP push; no media capture/encode pi
       (`http.rs`), including capture sources, programs, schedules, seven-section settings,
       validated output updates, atomic configuration import and the asset library
       (`store.rs`, files under `data/assets/`)
-- [x] Embedded Web GUI control room (`ui.rs` + `ui/index.html`, `ui/app.js`, `ui/style.css`):
+- [x] Embedded Web GUI control room (`ui.rs` + `ui/index.html`, `ui/app.js`, `ui/style.css`,
+      `ui/preview-*.html`, `ui/preview.js`, `ui/preview.css`):
       local Sign In gate, SPA shell with Sources / Programs / Encoders / Packages / Channels
       navigation plus Workers / SNMP diagnostics, functional CRUD screens for sources,
-      programs, assets, schedules and channels, editable Packages/outputs configuration,
-      seven-tab editable Settings, real configuration import/export, real asset upload and
-      real `POST /api/command` Protocol Console
+      programs, assets, schedules and channels, nested program editing (renditions, segments,
+      materials, trigger conditions, audio tracks, drag/resize preview stage), encoder stream
+      presets and validated codec editors, package variants / configuration / materialization /
+      URL+offline-scan-code preview, captioning preview dialog and `/live/captions/...` screen,
+      structured recurring schedule events, standalone HLS and MPEG-DASH preview pages, editable
+      Packages/outputs configuration, seven-tab editable Settings with an English / Traditional
+      Chinese (`zh-Hant`) language selector (`localStorage`), real configuration import/export,
+      real asset upload and real `POST /api/command` Protocol Console
 - [x] Restart persistence: full `AppState` (channels incl. state/workers, sources, programs,
-      packages, schedules incl. `fired` + `next_schedule_id`, settings, outputs incl. `region`,
-      SNMP, OIDs; not asset bytes, materialized package files or transient push state)
-      serialized to `./data/ocstream-state.json` (override: `OCSTREAM_STATE_PATH`), loaded on
-      startup via `AppState::load_or_new`, saved atomically after every successful mutating HTTP
-      route and protocol command with in-memory rollback + `500` on save failure
-- [x] Schedule executor: `AppState::tick_schedules(now_ms)` starts due `Waiting` channels once
-      (`fired`), runs inside the non-blocking 200 ms `serve` loop, and is exposed deterministically
-      as `POST /api/schedules/tick`
+      packages incl. variants, encoders incl. streams, schedules incl. recurrence fields + `fired`
+      + `next_schedule_id`, settings, outputs incl. `region`, SNMP, OIDs; not asset bytes,
+      materialized package files or transient push state) serialized to `./data/ocstream-state.json`
+      (override: `OCSTREAM_STATE_PATH`), loaded on startup via `AppState::load_or_new`, saved
+      atomically after every successful mutating HTTP route and protocol command with in-memory
+      rollback + `500` on save failure
+- [x] Schedule executor: `AppState::tick_schedules(now_ms)` starts due `Waiting` channels
+      (`fired` for one-off schedules; recurring `daily`/`weekly`/`monthly` schedules re-arm on
+      their next occurrence until their `end_ms` / range bound is exhausted), runs inside the
+      non-blocking 200 ms `serve` loop, and is exposed deterministically as `POST /api/schedules/tick`
 - [x] CLI: `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, plus the hidden
       internal `worker --kind program|encode|preview --channel <id> [--id <guid>]` child loop
       (`main.rs`, `worker.rs`)
@@ -148,20 +156,45 @@ and return HTML, JavaScript and CSS instead.
 | DELETE | `/api/sources/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | GET | `/api/programs` | – | 200 | `{"programs":[...]}` |
 | POST | `/api/programs` | `{"name":"News","description":"...","renditions":["1080p"]}` | 201 | `{"ok":true,"id":1,"program":{...}}` |
-| PUT | `/api/programs/{id}` | partial program fields | 200 | `{"ok":true,"program":{...}}` |
-| GET | `/api/packages` | - | 200 | `{"packages":[{"id","name","package_type","channel_id","config"}]}` |
+| GET | `/api/programs/{id}` | – | 200 | `{"program":{...}}` |
+| PUT | `/api/programs/{id}` | partial program fields (`name`, `description`, `renditions`; renditions may be strings or structured `{name,audio_tracks,segments,materials}` objects) | 200 | `{"ok":true,"program":{...}}` |
+| POST | `/api/programs/{id}/copy` | – | 201 | `{"ok":true,"id":2,"program":{...}}` (full rendition tree copied, name `<name> copy`) |
+| PUT | `/api/programs/{id}/renditions/{ri}/segments/{si}/conditions` | `{"start"?:{"type","value"?,"offset_ms"?},"end"?:...}` (null clears a side) | 200 | `{"ok":true,"program":{...},"rendition_index":0,"segment_index":0,"segment":{...}}` |
+| PUT | `/api/programs/{id}/renditions/{ri}/audio-tracks` | `{"audio_tracks":[{"name":"Main","language"?:"en","channels"?:2,"description"?:"..."}]}` | 200 | `{"ok":true,"program":{...},"rendition_index":0,"rendition":{...}}` |
+| GET | `/api/encoders` | – | 200 | `{"encoders":[{"id","name","encoder_type","streams":[...]}],"presets":[...]}` |
+| GET | `/api/encoders/presets` | – | 200 | `{"presets":[...]}` |
+| POST | `/api/encoders` | `{"name":"Main","encoder_type"?:"software\|hardware\|custom"}` | 201 | `{"ok":true,"id":1,"encoder":{...}}` |
+| GET | `/api/encoders/{id}` | – | 200 | `{"encoder":{...}}` |
+| PUT | `/api/encoders/{id}` | `{"name"?, "encoder_type"?}` | 200 | `{"ok":true,"encoder":{...}}` |
+| DELETE | `/api/encoders/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
+| POST | `/api/encoders/{id}/copy` | – | 201 | `{"ok":true,"id":2,"encoder":{...}}` (streams copied with fresh ids) |
+| POST | `/api/encoders/{id}/streams` | `{"preset":"H.264 1080p30"}` or `{"preset":"*"}` (all presets) or custom `{name,video_codec,video_profile,width,height,framerate,video_bitrate_kbps,rate_control,keyframe_interval,audio_codec,audio_bitrate_kbps,audio_sample_rate,audio_channels}` | 201 | `{"ok":true,"stream":{...},"streams":[...],"encoder":{...}}`; all-presets returns `{"ok":true,"added":N,"streams_added":[...],"encoder":{...}}` |
+| PUT | `/api/encoders/{id}/streams/{sid}` | partial stream fields | 200 | `{"ok":true,"stream":{...},"streams":[...],"encoder":{...}}` |
+| DELETE | `/api/encoders/{id}/streams/{sid}` | – | 200 | `{"ok":true,"id":sid,"removed":{...},"encoder":{...}}` |
+| POST | `/api/encoders/{id}/streams/{sid}/copy` | – | 201 | `{"ok":true,"stream":{...},"streams":[...],"encoder":{...}}` |
+| GET | `/api/packages` | - | 200 | `{"packages":[{"id","name","package_type","channel_id","config","variants":[...]}]}` |
 | POST | `/api/packages` | `{"name":"HLS","package_type":"hls","channel_id"?:1,"config"?:{}}` | 201 | `{"ok":true,"id":1,"package":{...}}` |
 | GET | `/api/packages/{id}` | - | 200 | `{"package":{...}}` |
 | PUT | `/api/packages/{id}` | partial package fields (`name`, `package_type`, `channel_id` incl. `null` to clear, `config`) | 200 | `{"ok":true,"package":{...}}` |
 | DELETE | `/api/packages/{id}` | - | 200 | `{"ok":true,"id":1,"removed":{...}}` |
+| POST | `/api/packages/{id}/copy` | - | 201 | `{"ok":true,"id":2,"package":{...}}` (config + variants copied) |
 | POST | `/api/packages/{id}/materialize` | ignored | 200 | `{"ok":true,"id":1,"package_type":"hls","directory":"data/packages/1","files":[...],"written":[...],"package":{...}}` |
+| GET | `/api/packages/{id}/materialization` | – | 200 | `{"id","package_type","directory","materialized":bool,"manifest","manifest_file":{...}|null,"files":[{"name","size"}],"stream_url","preview_page","hls_preview","dash_preview"}` |
+| GET | `/api/packages/{id}/preview` | – | 200 | materialization fields plus `"package":{...}` (URLs point at `/preview/hls.html?stream=…` / `/preview/dash.html?stream=…` and `/packages/{id}/<file>`) |
+| GET | `/api/packages/{id}/variants` | – | 200 | `{"package_id":1,"variants":[{"id","name","rendition","video_stream","audio_stream","config"}]}` |
+| POST | `/api/packages/{id}/variants` | `{"name":"1080p","rendition"?:"1080p","video_stream"?:"video-0","audio_stream"?:"audio-0","config"?:{}}` | 201 | `{"ok":true,"variant":{...},"package":{...}}` |
+| PUT | `/api/packages/{id}/variants/{vid}` | partial variant fields | 200 | `{"ok":true,"variant":{...},"package":{...}}` |
+| DELETE | `/api/packages/{id}/variants/{vid}` | – | 200 | `{"ok":true,"id":vid,"removed":{...},"package":{...}}` |
+| POST | `/api/packages/{id}/variants/{vid}/copy` | – | 201 | `{"ok":true,"variant":{...},"package":{...}}` |
+| POST | `/api/channels/{id}/preview` | ignored | 200 | `{"ok":true,"channel_id":1,"preview":{"channel_id","machine_id":"local","captioning":bool,"video_stream","audio_stream","program","source","path":"/live/captions/local/1","hash":"#/live/captions/local/1","captions":[{"start_ms","end_ms","text"}]}}` (read-only captioning preview descriptor) |
 | DELETE | `/api/programs/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | GET | `/api/assets` | – | 200 | `{"assets":[{"name":"...","size":N}]}` |
 | POST | `/api/assets` | `{"name":"logo.png","content_base64":"..."}` | 201 | `{"ok":true,"asset":{"name":"logo.png","size":N}}` |
 | DELETE | `/api/assets/{name}` | – | 200 | `{"ok":true,"name":"logo.png"}` |
-| GET | `/api/schedules` | – | 200 | `{"schedules":[{"id","channel_id","start_ms","note","fired"}]}` |
-| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"..."}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` (new schedule has `"fired":false`) |
-| POST | `/api/schedules/tick` | optional `{"now_ms":1700000000000}` (empty body/`null`/omitted = current epoch ms) | 200 | `{"ok":true,"now_ms":N,"started":[channel ids]}` |
+| GET | `/api/schedules` | – | 200 | `{"schedules":[{"id","channel_id","start_ms","end_ms","note","fired","recurrence","weekdays","range_start_ms","range_end_ms","time_start","time_end","title"}]}` |
+| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"...", "recurrence"?:"once\|daily\|weekly\|monthly", "weekdays"?:[1,3,5], "end_ms"?:…, "range_start_ms"?:…, "range_end_ms"?:…, "time_start"?:"09:00", "time_end"?:"10:00", "title"?:"…"}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` (new schedule has `"fired":false`, `"recurrence":"once"` by default; `end_ms <= start_ms` or `range_end_ms < range_start_ms` is `400` `"invalid range…"`) |
+| POST | `/api/schedules/{id}` | partial event fields (same keys as create plus `fired`) | 200 | `{"ok":true,"id":1,"schedule":{...}}` (existing `PUT /api/schedules/{id}` remains `405`) |
+| POST | `/api/schedules/tick` | optional `{"now_ms":1700000000000}` (empty body/`null`/omitted = current epoch ms) | 200 | `{"ok":true,"now_ms":N,"started":[channel ids]}` (one-off schedules set `fired`; recurring schedules advance `start_ms` to the next occurrence and stay unfired until their end/range bound) |
 | DELETE | `/api/schedules/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | GET | `/api/settings` | – | 200 | `{"settings":{...seven tab objects...}}` |
 | POST | `/api/settings` | partial (or `{"settings":{...}}`) settings patch | 200 | `{"ok":true,"settings":{...}}` |
@@ -174,6 +207,11 @@ and return HTML, JavaScript and CSS instead.
 | GET | `/` | – | 200 | Web GUI document (`text/html; charset=utf-8`), `index.html` |
 | GET | `/ui/app.js` | – | 200 | Web GUI script (`text/javascript; charset=utf-8`), `app.js` |
 | GET | `/ui/style.css` | – | 200 | Web GUI stylesheet (`text/css; charset=utf-8`), `style.css` |
+| GET | `/preview/hls.html` | optional `?stream=/packages/<id>/index.m3u8` | 200 | Standalone HLS preview page (`text/html`), same-origin `preview.js`/`preview.css` only |
+| GET | `/preview/dash.html` | optional `?stream=/packages/<id>/manifest.mpd` | 200 | Standalone MPEG-DASH preview page (`text/html`) |
+| GET | `/ui/preview.js`, `/ui/preview.css` | – | 200 | Shared standalone-preview script / stylesheet |
+| GET | `/live/captions/{machine_id}/{channel_id}` | – | 200 | Serves the embedded SPA document for the in-app `#/live/captions/{machine_id}/{channel_id}` captioning preview screen (other methods `405`) |
+| GET | `/packages/{id}/{file}` | – | 200 | Materialized package artifact (`index.m3u8` `application/vnd.apple.mpegurl`, `manifest.mpd` `application/dash+xml`, `.ts` `video/mp2t`, `.mp4`, `.m4s`, `descriptor.json`); allow-listed file names only, traversal/unknown files `404`, non-GET `405` |
 
 `GET /api/snmp` returns the current SNMP agent configuration (`snmp`), the placeholder/configurable
 OID map (`snmp_oids`, same shape as the `gen-config` `snmp_oids` section), a combined `valid`
@@ -279,11 +317,16 @@ Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/complete"
 
 - **State file:** one JSON document with `format_version: 1` and sections `channels`
   (`{"next_id","items"}`, each item the channel JSON including `state` and `workers`), `sources`,
-  `programs` and `packages` (same `next_id`/`items` shape; each package item is
-  `{"id","name","package_type","channel_id","config"}`), `schedules` (with `fired`),
+  `programs`, `packages` and `encoders` (same `next_id`/`items` shape; each package item is
+  `{"id","name","package_type","channel_id","config","variants":[...]}` and `packages.next_variant_id`
+  keeps variant ids monotonic; each encoder item is `{"id","name","encoder_type","streams":[...]}`
+  with `encoders.next_stream_id`), `schedules` (with `fired`, `recurrence`, `weekdays`, `end_ms`,
+  `range_start_ms`, `range_end_ms`, `time_start`, `time_end`, `title`),
   `next_schedule_id`, `settings`, `outputs` (including `region`), `snmp` and `oids`. Asset bytes,
   materialized package files and the last push state are not included. A state document written
-  before `packages`/`region` existed still loads: missing `packages` is an empty store and
+  before `packages`/`encoders`/`region`/variant/schedule-event fields existed still loads: missing
+  `packages` or `encoders` is an empty store, missing `variants` is `[]`, missing event fields
+  default to a one-off activation (`recurrence: "once"`, `weekdays: []`, null bounds/title) and
   missing `outputs.region` defaults to `us-east-1`.
 - **Load:** `AppState::load_or_new(path)` returns fresh defaults bound to `path` if the file is
   missing. An unreadable file, malformed JSON, unsupported `format_version`, wrong field types,
@@ -347,7 +390,8 @@ are copied.
   (`ocstream.demo.session`) and `Remember Me` keeps only the username for the tab. Signed-out visits
   to any `#/live/*` route redirect to `#/signin`.
 - **Top bar**: own SVG logo, product/service/version, ON AIR tally, live worker badge
-  (`active / total`), connection pill, account menu (`Change Password`, `Log Out`) and overflow menu
+  (`active / total`), connection pill, language selector (`English` / `繁體中文`, stored in
+  `localStorage`), account menu (`Change Password`, `Log Out`) and overflow menu
   (`Export Configuration`, `Import Configuration`, `Upload Assets`, `Settings`,
   `Download System Logs`, `About`).
 - **Left navigation**: the five workspace destinations in workflow order — `Sources`, `Programs`,
@@ -361,10 +405,11 @@ are copied.
 | Screen | Backend | Behaviour |
 |---|---|---|
 | Sources | `/api/sources` (GET/POST/PUT/DELETE) | Real CRUD: source list, `Configure Source` form (Name, Source type SDI/TS/RTMP/SRT/NDI/ST2110, URL, JSON config) for create and edit, `Source Statistics`, `Remove Source`, descriptor preview, and `Audio Tracks` / `Text Tracks` lists stored in the source config (`audio_tracks` / `text_tracks`) with add and remove actions |
-| Programs | `/api/programs` (GET/POST/PUT/DELETE) + `/api/assets` | Real CRUD: program list, `Configure Program` form (Name, Description, Renditions), program structure tree, `Remove Program`, and a `Materials` panel listing uploaded assets with `Browse` opening the asset dialog |
-| Encoders | `/api/workers`, `/api/channels` | Live worker counts and grouped rows plus the `Streams` section: the encoder list and streams table mirror live channels/streams (source, program, state) with `Add a new stream.`, `Custom Stream`, `Open` and `Configure` actions and an encoder detail pane |
-| Packages | `/api/outputs/config` (GET/PUT) | Live Mode/Bucket/Endpoint/Access key/Secret key (hidden), validation status, editable form with `Validate`, `Save` and `Reset`, and `Preview Package` showing the resolved target; Save sends `PUT /api/outputs/config` and reports server validation errors |
-| Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete}` | Machine/channel list, detail pane with state badge, worker chips, lifecycle actions enabled only for the legal next action, `Configure Channel` (create and edit all metadata fields), `Schedule Channel Activation`, live `Program` tab (description, program, video/audio streams, captioning, package, outputs) and `Packages` tab with configured output and `Preview Package` |
+| Programs | `/api/programs` (GET/POST/PUT/DELETE), `/api/programs/{id}/copy`, segment conditions + audio-track routes, `/api/assets` | Real CRUD plus nested depth editor: program list and `Configure Program` form on the left, `Copy Program` / `Remove Program`, and a `Program → Rendition → Segment → Material` tree with add/edit/copy/remove and up/down reorder for every level. `Rendition` dialog edits audio tracks (name, language, channels, description); `Trigger Conditions` dialog edits start/end condition type, value and offset (`PUT …/conditions`); segment detail shows an own 16:9 preview stage with draggable/resizable material layers (guides + labels toggles, geometry persisted through `PUT /api/programs/{id}`), a `Materials` layer list, and the `Resource Browser` modal backed by `GET /api/assets` (filter by kind/name, metadata preview, upload shortcut, select) |
+| Encoders | `/api/encoders` (GET/POST/PUT/DELETE, copy, streams CRUD, presets) + `/api/workers` | Encoder list and detail (`Configure Encoder`, `Copy Encoder`, `Remove Encoder`) plus a `Streams` panel with the `Add a new stream.` preset menu (each built-in preset, `Custom Stream`, `All Presets`), a streams table (codec/profile/resolution, bitrate + rate control + GOP, audio summary) and `Edit` / `Duplicate` / `Remove` actions. `Configure Stream` exposes real H.264 / HEVC / AV1 + AAC / Opus / MP3 / AC-3 fields with client + server validation; live worker counts and per-channel slots stay in the `Workers` panel |
+| Packages | `/api/packages` (+ variants, copy, materialize, materialization, preview) and `/api/outputs/config` | Package list and detail with `Edit Package` / `Copy Package` / `Remove Package` / `Preview Package`, a `Variants` panel (add, edit, duplicate, remove variants with rendition, video/audio streams and JSON config), a `Package configuration` JSON editor saved through `PUT /api/packages/{id}`, and a `Materialization status` card (`Materialize`, `Refresh status`, files on disk). `Preview Package` shows the selected variant, URL, copy/open actions, own offline scan code drawn on canvas, materialized badge and output files. The existing Outputs Mode/Bucket/Endpoint/Access key/Secret key editor with `Validate` / `Save` / `Reset` remains below |
+| Channels | `/api/channels`, `POST /api/channels`, `PUT /api/channels/{id}`, `POST /api/channels/{id}/{start\|stop\|complete\|preview}`, `/api/packages` | Machine/channel list, detail pane with state badge, worker chips, lifecycle actions enabled only for the legal next action, `Configure Channel` (create and edit all metadata fields; Packages bundle list with add/remove chips backed by the package list), `Schedule Channel Activation`, `Captioning Preview` dialog (`StartPreview`, URL copy/open, caption cues), live `Program` tab and `Packages` tab listing packages attached to the channel with `Preview Package`, `Open Packages Screen` and schedule shortcut |
+| Captions screen | `POST /api/channels/{id}/preview`, route `/live/captions/{machine}/{channel}` (and hash `#/live/captions/local/{id}`) | In-app captioning preview: `StartPreview`, mute toggle, progress bar, 16:9 stage with live caption overlays cycled from the preview cues, cue list and `Back to Channel`; the path route is served by the embedded SPA shell |
 | Workers | `/api/workers` | Diagnostics copy of the worker counts and grouped per-channel rows |
 | SNMP | `/api/snmp` | Agent, community, trap destination, enterprise base, OID count and validation status; if a server answers 404 the panel shows "route absent" |
 | Protocol Console | `POST /api/command` | Slide-in diagnostics drawer that sends the request envelope to the server's protocol handler over same-origin HTTP and shows the real reply frame and error envelopes; the standalone WebSocket listener is available via `ocstream serve-ws <port>` |
@@ -372,15 +417,34 @@ are copied.
 ### Dialogs and header actions
 
 - **Configure Channel**: `Channel Start` (Name, Source, Description, Program, Video Stream,
-  Audio Stream), `Captioning` (enable checkbox) and `Packages / Outputs` (Package, Outputs) are all
-  enabled and functional. Create posts `POST /api/channels`; editing loads the selected channel and
-  saves with `PUT /api/channels/{id}`; Program options are populated from `/api/programs`.
+  Audio Stream), `Captioning` (enable checkbox) and `Packages / Outputs` (Package with Add a
+  package. chip list, Outputs) are all enabled and functional. Create posts `POST /api/channels`;
+  editing loads the selected channel and saves with `PUT /api/channels/{id}`; Program options are
+  populated from `/api/programs` and package suggestions from `/api/packages`.
 - **Schedule Channel Activation**: month calendar with clickable day buttons, selected-day note and
   schedule markers, quick add form (channel, date, time, note) and a live `Scheduled Streams` list
-  loaded from `GET /api/schedules` with per-item `Delete`. `+` opens **Configure Channel Event**,
-  where channel, Start/End, Title, Schedule (Once/Daily/Weekly/Monthly), Weekdays, Event Time and
-  Range fields are enabled; Save validates ranges (`Invalid range.` on bad ranges) and stores the
-  event as a schedule via `POST /api/schedules` with the event type/repeat/title encoded in `note`.
+  loaded from `GET /api/schedules` with per-item `Copy`, `Edit` and `Delete`. `+` opens
+  **Configure Channel Event** (also used for editing/copying), where channel, Start/End datetime,
+  Title, Schedule (Once/Daily/Weekly/Monthly), Weekdays (S M T W T F S), Event Time and Range fields
+  are sent as structured fields to `POST /api/schedules` / `POST /api/schedules/{id}`; invalid
+  ranges and end-before-start show `Invalid range.` and nothing is saved. Each row shows the
+  recurrence, weekday list, event-time window, range and end bound.
+- **Program depth dialogs**: `Configure Rendition` (name + audio-track rows), `Configure Segment`
+  (name), `Configure Material` (name, kind, resource with `Browse`, label, X/Y/Width/Height %,
+  opacity, z-order), `Trigger Conditions` (start/end type, value, offset ms) and `Resource Browser`
+  (kind filter, name filter, resource list from `GET /api/assets`, metadata preview, select/upload).
+- **Encoder dialogs**: `Configure Encoder` / `Edit Encoder` (Name, Encoder type) and `Configure
+  Stream` / `Edit Stream` (Name, video codec H.264/HEVC/AV1/None, profile per codec, width, height,
+  framerate, video bitrate, rate control, keyframe interval, audio codec AAC/Opus/MP3/AC-3/None,
+  audio bitrate, sample rate, channels) with inline validation mirroring the server ranges.
+- **Package dialogs**: `Configure Package` / `Edit Package` (Name, type, channel, config JSON),
+  `Configure Variant` / `Edit Variant` (Name, Rendition with datalist from program renditions,
+  Video Stream, Audio Stream, config JSON) and `Preview Package` (variant selector, URL,
+  `Copy URL`, `Open Preview Page`/`Open Artifact`, `Materialize Package`, `Refresh Status`,
+  materialized pill, files, canvas offline scan code).
+- **Channel Captioning Preview**: preview URL (absolute `/live/captions/local/<channel>`), `Copy to
+  clipboard.`, `Open in new window.`, `StartPreview` (calls `POST /api/channels/{id}/preview`) and
+  caption cue preview; the same content is available on the in-app captions screen.
 - **Settings**: seven editable tabs in order — `Network Configuration`, `External Resources`,
   `Notifications`, `Thumbnails`, `Social Media Accounts`, `Audio Descriptions`, `Advanced`.
   Network exposes interface/ws_port/rest_port plus the informational reference port map;
@@ -409,6 +473,29 @@ other panels usable with panel-level errors, and actions report success or the s
 `{"error": ...}` message as a toast. Layout is responsive: two panes above 980 px, a wrapping nav
 bar and single-column panes below, stacked forms below 760 px, and no page-level horizontal overflow
 on phone widths.
+
+### Standalone preview pages
+
+- `GET /preview/hls.html?stream=/packages/<id>/index.m3u8` renders **HLS Live Stream Preview**:
+  own 640×480-ish `<video id="hls-player">` with controls, a manifest panel, reload, open-manifest
+  link and a status line. `GET /preview/dash.html?stream=/packages/<id>/manifest.mpd` renders the
+  equivalent **MPEG-DASH Live Stream Preview** (`<video id="dash-player">`).
+- Both pages share only `/ui/preview.js` and `/ui/preview.css` (same origin, no external player
+  libraries, fonts or network calls). The `?stream=` value must be a same-origin absolute path
+  (no scheme/host, no `..`); anything else is rejected without a request. When the browser has
+  native HLS/DASH playback the manifest is loaded into the video element; otherwise the script
+  fetches the manifest, validates the `#EXTM3U` / `<MPD` marker and shows its text with a clear
+  fallback message.
+- Materialized package files are served read-only at `GET /packages/{id}/{file}` with proper
+  content types so the preview pages and `Preview Package` URLs work without any upload.
+
+### Languages (i18n)
+
+- The top bar language selector switches between `English` and `繁體中文` (`zh-Hant`), stores the
+  choice in `localStorage` under `ocstream.lang`, updates `<html lang>` and document titles, and
+  re-translates the shell, workspace screens, and all new dialogs from an English-keyed dictionary
+  in `ui/app.js` (no vendor names or external translation services). English stays the default and
+  the static HTML source remains English for tests and no-JS readability.
 
 ## Channel lifecycle and workers
 
@@ -542,6 +629,13 @@ OIDs strictly beneath the configured base.
   `TcpListener` round trip asserting content types, `Content-Length`, CSP/security headers and the
   exact embedded bodies;
 - `GET /api/snmp` route tests for the default valid configuration and for an invalid state;
+- UI depth feature tests (`tests/ui_features_test.rs`): program tree persistence with conditions
+  and audio-track routes (`ProgramStore::copy`, nested rendition/segment/material payloads),
+  encoder CRUD / presets / custom + all-presets streams / validation / snapshot reload, package
+  variants CRUD + copy + materialization status + preview + `/packages/…` artifact serving +
+  standalone preview pages + `/live/captions/...` route, structured schedule events (weekdays,
+  ranges, titles, edit route, daily/weekly/monthly recurrence tick re-arming and exhaustion,
+  legacy state load) and the read-only channel captioning preview route;
 - Web GUI alignment tests in `src/ui.rs`: the left navigation keeps the five workspace
   destinations in order (`Sources`, `Programs`, `Encoders`, `Packages`, `Channels`) followed by
   `Workers` / `SNMP` / `Protocol Console`; all seven screen sections exist; the Sign In gate,

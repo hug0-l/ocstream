@@ -26,8 +26,9 @@ Design boundaries for this slice:
   stores their `Child` handles, PIDs and stdin pipes, kills them on `stop`/`complete`/`fail`/
   `remove`/drop, and the children self-exit on stdin EOF if the parent disappears. The worker loop
   performs the ready-line / 500 ms heartbeat / exit lifecycle; it does not capture or encode media.
-- **JSON state file + on-disk assets/packages.** Channels, sources, programs, packages, schedules,
-  settings, outputs (incl. `region`) and SNMP/OID configuration live in `AppState` and are
+- **JSON state file + on-disk assets/packages.** Channels, sources, programs, packages (incl.
+  variants), encoders (incl. streams), schedules (incl. recurrence event fields), settings,
+  outputs (incl. `region`) and SNMP/OID configuration live in `AppState` and are
   persisted as one JSON document (`./data/ocstream-state.json` by default, overridable with
   `OCSTREAM_STATE_PATH`) with atomic temp-file + rename saves after successful mutations.
   Uploaded assets are stored separately as files under `data/assets/`; materialized package files
@@ -43,18 +44,20 @@ Design boundaries for this slice:
 | `src/identity.rs` | Product/service/install/spec identity and shared persistence role | `PRODUCT_INFO`, `info()`, `version_string()`, `version_json()`, `PERSISTENCE_SERVICE` |
 | `src/channel.rs` | State machine, worker flags, channel operations/metadata, manager with real worker child-process table (`Command::new(current_exe)`), PID-aware worker snapshot, JSON restore/snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelDetails`, `ChannelUpdate`, `ChannelManager` (`with_worker_exe`, `worker_pid`, `reconcile_processes`, `workers_for_channel_json`), `ChannelError` (incl. `WorkerSpawn`), `Channel::from_json`, `ChannelManager::snapshot_json`, `ChannelManager::from_snapshot_json` |
 | `src/worker.rs` | Hidden `ocstream worker` child loop: JSON ready line, 500 ms heartbeats, stdin-EOF/broken-pipe/kill exit | `parse_kind()`, `run_worker()`, `HEARTBEAT_INTERVAL` |
-| `src/packages.rs` | `PackageType` vocabulary, `Package`, in-memory `PackageStore`, JSON snapshot, minimal HLS/DASH/descriptor materialization under `data/packages/<id>/` | `PackageType`, `Package`, `PackageError`, `PackageStore`, `PackageUpdate`, `PACKAGE_DIR`, `packages_dir()`, `hls_playlist()`, `dash_manifest()`, `Package::materialize()`, `Package::materialize_in()` |
+| `src/packages.rs` | `PackageType` vocabulary, `Package` + `PackageVariant`, in-memory `PackageStore` (package/variant CRUD, copy, monotonic ids), JSON snapshot, minimal HLS/DASH/descriptor materialization under `data/packages/<id>/` | `PackageType`, `Package`, `PackageVariant`, `VariantUpdate`, `PackageError`, `PackageStore` (`add_variant`, `update_variant`, `remove_variant`, `copy_variant`, `copy_package`), `PackageUpdate`, `PACKAGE_DIR`, `packages_dir()`, `hls_playlist()`, `dash_manifest()`, `Package::materialize()`, `Package::materialize_in()` |
+| `src/encoders.rs` | Encoder model (`Encoder`, `EncoderStream`), built-in stream presets, real codec/bitrate/audio validation (H.264/HEVC/AV1 + AAC/Opus/MP3/AC-3/audio-only), `EncoderStore` CRUD/copy/streams/snapshot | `Encoder`, `EncoderStream`, `EncoderStore`, `EncoderError`, `StreamPatch`, `presets()`, `preset_by_name()`, `VIDEO_CODECS`, `AUDIO_CODECS` |
 | `src/outputs.rs` | S3-compatible push/deploy output config shape (incl. configurable `region`, default `us-east-1`) and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError`, `DEFAULT_REGION` |
 | `src/sigv4.rs` | Pure-std SHA-256, HMAC-SHA256, AWS URI encoding, AMZ timestamps and AWS Signature Version 4 request signing | `sha256()`, `hmac_sha256()`, `hex_encode()`, `uri_encode()`, `format_amz_date()`, `SigningInput`, `SignedRequest`, `sign_request()`, `signing_key()` |
 | `src/s3push.rs` | `S3PushState` push model + built-in path-style SigV4 HTTP `PUT` client over `TcpStream` (http only) and retry/failure recording | `S3PushState`, `PushError`, `HttpPushResult`, `put_object()`, `push_file()`, `validate_object_key()`, `build_canonical_uri()`, `MAX_PUSH_FILE_BYTES` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
-| `src/store.rs` | Source/program stores, schedule model, seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
-| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels, sources, programs, packages + materialize, assets, schedules + tick, settings, outputs config + push, import, command), schedule executor, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState` (incl. `packages`, `last_push`), `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `default_state_path()`, `now_epoch_ms()` |
+| `src/store.rs` | Source/program stores (incl. program copy and structured rendition editing through `ProgramStore::update`), schedule model with structured recurrence event fields + occurrence advance, seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel` (event fields, `validate_event`, `next_occurrence_after`), `advance_occurrence()`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
+| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels incl. preview, sources, programs incl. copy/conditions/audio-tracks, encoders + streams/presets, packages + variants/preview/materialization + materialize, assets, schedules + edit/tick, settings, outputs config + push, import, command), materialized artifact serving (`/packages/<id>/<file>`), caption route SPA fallback, schedule executor with recurrence, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState` (incl. `packages`, `encoders`, `last_push`), `route()`, `route_http()`, `HttpResponse`, `ResponseBody` (incl. `File`), `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `default_state_path()`, `now_epoch_ms()` |
 | `src/protocol.rs` | Command protocol handlers for channels, sources, programs, packages, schedules, settings/version/auth; save + rollback after mutating commands | `handle_command()`, `MUTATING_COMMANDS` (14 commands incl. `AddPackage`/`UpdatePackage`/`RemovePackage`) |
 | `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
-| `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
+| `src/ui.rs` | Embedded Web GUI + standalone preview assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `PREVIEW_HLS_HTML`, `PREVIEW_DASH_HTML`, `PREVIEW_JS`, `PREVIEW_CSS`, `INDEX`, `APP`, `STYLE`, `PREVIEW_HLS`, `PREVIEW_DASH`, `PREVIEW_SCRIPT`, `PREVIEW_STYLE`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, hidden `worker --kind program\|encode\|preview --channel <id> [--id <guid>]` |
-| `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room SPA markup, vanilla JS and CSS aligned with the reference streaming service screen structure (no external assets) | – |
+| `ui/index.html`, `ui/app.js`, `ui/style.css`, `ui/preview-hls.html`, `ui/preview-dash.html`, `ui/preview.js`, `ui/preview.css` | Handwritten control-room SPA markup (nested Programs editor, Encoder streams/presets, Package variants/preview, captioning screen, structured schedule event editor, English/zh-Hant dictionary), vanilla JS and CSS, plus the two standalone manifest preview pages (no external assets) | – |
+| `tests/ui_features_test.rs` | Integration coverage for program depth routes, encoders/streams, package variants/preview/materialization/artifact serving, preview pages, caption route and structured recurring schedules | – |
 | `tests/cli.rs` | Binary-level CLI integration tests | – |
 | `tests/workers_test.rs` | Real worker child-process, `serve` and `serve-ws` CLI integration tests | - |
 | `tests/packages_test.rs` | Package routes/CRUD/materialization/persistence/protocol integration tests | - |
@@ -266,11 +269,14 @@ is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
 
 `AppState::tick_schedules(now_ms)` scans schedules in order. For each schedule with `fired == false`
 and `start_ms <= now_ms` whose channel exists and is in `Waiting`, it calls `ChannelManager::start`
-(`Waiting -> Queued -> Recording`, spawning all three workers), sets `fired = true` and records the
-channel id. Channels in any other state (for example `Recording`) are skipped and their schedules
-stay unfired; a fired schedule never fires again; two due schedules for the same `Waiting` channel
-start it once (the second then sees `Recording` and is skipped). Returns started channel ids in
-schedule order.
+(`Waiting -> Queued -> Recording`, spawning all three workers) and records the channel id. A
+one-off schedule (`recurrence == "once"`) sets `fired = true` and never fires again; a recurring
+schedule (`daily` / `weekly` / `monthly`) advances `start_ms` to the next occurrence via
+`ScheduledChannel::next_occurrence_after(now_ms)` (UTC day/week/calendar-month arithmetic) and
+stays unfired, or sets `fired = true` without moving `start_ms` once the `end_ms` / range bound
+would be exceeded. Channels in any other state (for example `Recording`) are skipped and their
+schedules stay unfired; two due schedules for the same `Waiting` channel start it once (the second
+then sees `Recording` and is skipped). Returns started channel ids in schedule order.
 
 `http::serve(state, listener)` sets the listener non-blocking. Each loop iteration calls
 `tick_schedules(now_epoch_ms())` (saving the state and logging to stderr if a started channel could

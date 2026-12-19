@@ -32,6 +32,319 @@
     workers: 'Workers',
     snmp: 'SNMP',
   };
+  const LANG_KEY = 'ocstream.lang';
+  const LANG_DEFAULT = 'en';
+  const SUPPORTED_LANGS = ['en', 'zh-Hant'];
+
+  /* English -> Traditional Chinese (zh-Hant) dictionary for major UI labels
+   * and every new dialog. The selector stores the choice in localStorage. */
+  const I18N = {
+    'zh-Hant': {
+      'Workspace': '工作區',
+      'Diagnostics': '診斷',
+      'Sources': '訊號來源',
+      'Programs': '節目',
+      'Encoders': '編碼器',
+      'Packages': '封裝',
+      'Channels': '頻道',
+      'Workers': '工作程序',
+      'Protocol Console': '協定主控台',
+      'Sign In': '登入',
+      'Username': '使用者名稱',
+      'Password': '密碼',
+      'Remember Me': '記住我',
+      'Change Password': '變更密碼',
+      'Log Out': '登出',
+      'Export Configuration': '匯出設定',
+      'Import Configuration': '匯入設定',
+      'Upload Assets': '上傳素材',
+      'Upload Asset': '上傳素材',
+      'Settings': '設定',
+      'Download System Logs': '下載系統日誌',
+      'About': '關於',
+      'Account': '帳戶',
+      'System menu': '系統選單',
+      'Live workers': '執行中工作程序',
+      'Language': '語言',
+      'Sources': '訊號來源',
+      'Programs': '節目',
+      'Encoders': '編碼器',
+      'Packages': '封裝',
+      'Channels': '頻道',
+      'Program detail': '節目詳細資料',
+      'Program structure': '節目結構',
+      'Configure Program': '設定節目',
+      'Add Program': '新增節目',
+      'Save Program': '儲存節目',
+      'Copy Program': '複製節目',
+      'Remove Program': '移除節目',
+      'Edit Program': '編輯節目',
+      'Add Rendition': '新增轉譯',
+      'Edit Rendition': '編輯轉譯',
+      'Configure Rendition': '設定轉譯',
+      'Configure Segment': '設定片段',
+      'Edit Segment': '編輯片段',
+      'Configure Material': '設定素材層',
+      'Edit Material': '編輯素材層',
+      'Trigger Conditions': '觸發條件',
+      'Resource Browser': '資源瀏覽器',
+      'Make this segment active.': '將此片段設為作用中。',
+      'Remove Segment': '移除片段',
+      'Segment detail': '片段詳細資料',
+      'Segment layers': '片段圖層',
+      'Materials': '素材層',
+      'Guides': '輔助線',
+      'Labels': '標籤',
+      'Name': '名稱',
+      'Description': '說明',
+      'Renditions': '轉譯',
+      'Rendition': '轉譯',
+      'Kind': '類型',
+      'Resource': '資源',
+      'Label': '標籤',
+      'X (%)': 'X (%)',
+      'Y (%)': 'Y (%)',
+      'Width (%)': '寬度 (%)',
+      'Height (%)': '高度 (%)',
+      'Opacity (0–1)': '不透明度 (0–1)',
+      'Z-order': 'Z 順序',
+      'Image': '圖片',
+      'Video': '視訊',
+      'Audio': '音訊',
+      'Text': '文字',
+      'Color': '色彩',
+      'Audio Tracks': '音訊軌',
+      'Track name': '軌道名稱',
+      'Language': '語言',
+      'Audio channels': '聲道數',
+      'Append': '附加',
+      'Add audio track': '新增音軌',
+      '+ Add audio track': '+ 新增音軌',
+      'Start': '開始',
+      'End': '結束',
+      'Start type': '開始類型',
+      'Start value': '開始值',
+      'Start offset (ms)': '開始位移 (ms)',
+      'End type': '結束類型',
+      'End value': '結束值',
+      'End offset (ms)': '結束位移 (ms)',
+      'Encoders': '編碼器',
+      'Encoder detail': '編碼器詳細資料',
+      'Configure Encoder': '設定編碼器',
+      'Edit Encoder': '編輯編碼器',
+      'Copy Encoder': '複製編碼器',
+      'Remove Encoder': '移除編碼器',
+      'Add a new encoder.': '新增編碼器。',
+      'Streams': '串流',
+      'Stream': '串流',
+      'Add a new stream.': '新增串流。',
+      'Custom Stream': '自訂串流',
+      'All Presets': '所有預設',
+      'Add from preset': '從預設新增',
+      'Configure Stream': '設定串流',
+      'Edit Stream': '編輯串流',
+      'Target': '目標',
+      'Actions': '操作',
+      'Video codec': '視訊編碼器',
+      'Profile': '設定檔',
+      'Width': '寬度',
+      'Height': '高度',
+      'Framerate (fps)': '畫面更新率 (fps)',
+      'Video bitrate (kbps)': '視訊位元率 (kbps)',
+      'Rate control': '速率控制',
+      'Keyframe interval (frames)': '關鍵畫面間隔 (影格)',
+      'Audio codec': '音訊編碼器',
+      'Audio bitrate (kbps)': '音訊位元率 (kbps)',
+      'Sample rate (Hz)': '取樣率 (Hz)',
+      'AAC': 'AAC',
+      'None (audio only)': '無（僅音訊）',
+      'None (video only)': '無（僅視訊）',
+      'Packages': '封裝',
+      'Package detail': '封裝詳細資料',
+      'Package configuration': '封裝設定',
+      'Materialization status': '產出狀態',
+      'Add a new package.': '新增封裝。',
+      'Add a new variant.': '新增變體。',
+      'Preview Package': '預覽封裝',
+      'Edit Package': '編輯封裝',
+      'Configure Package': '設定封裝',
+      'Copy Package': '複製封裝',
+      'Remove Package': '移除封裝',
+      'Materialize': '產出檔案',
+      'Materialize Package': '產出封裝檔案',
+      'Refresh status': '重新整理狀態',
+      'Refresh Status': '重新整理狀態',
+      'Save Package Config': '儲存封裝設定',
+      'Reset': '重設',
+      'Config (JSON object)': '設定 (JSON 物件)',
+      'Variants': '變體',
+      'Selected package': '已選封裝',
+      'Configure Variant': '設定變體',
+      'Edit Variant': '編輯變體',
+      'Variant config (JSON object)': '變體設定 (JSON 物件)',
+      'Video Stream': '視訊串流',
+      'Audio Stream': '音訊串流',
+      'Package type': '封裝類型',
+      'Channel': '頻道',
+      'Preview URL': '預覽 URL',
+      'Copy URL': '複製 URL',
+      'Open Preview Page': '開啟預覽頁面',
+      'Open Artifact': '開啟產出檔案',
+      'Offline scan code': '離線掃描碼',
+      'Channel detail': '頻道詳細資料',
+      'Configure Channel': '設定頻道',
+      'Channel Start': '頻道啟動',
+      'Captioning': '字幕',
+      'Captioning Preview': '字幕預覽',
+      'Channel Captioning Preview': '頻道字幕預覽',
+      'StartPreview': '開始預覽',
+      'Mute': '靜音',
+      'Back to Channel': '返回頻道',
+      'Copy to clipboard.': '複製到剪貼簿。',
+      'Open in new window.': '在新視窗開啟。',
+      'Packages / Outputs': '封裝 / 輸出',
+      'Outputs': '輸出',
+      'Package': '封裝',
+      'Add a package.': '新增封裝。',
+      'Schedule Channel Activation': '排程頻道啟用',
+      'Scheduled Streams': '已排程串流',
+      'Configure Channel Event': '設定頻道事件',
+      'Event': '事件',
+      'Title': '標題',
+      'Schedule': '排程',
+      'Weekdays': '星期',
+      'Once': '一次',
+      'Daily': '每日',
+      'Weekly': '每週',
+      'Monthly': '每月',
+      'Sunday': '星期日',
+      'Monday': '星期一',
+      'Tuesday': '星期二',
+      'Wednesday': '星期三',
+      'Thursday': '星期四',
+      'Friday': '星期五',
+      'Saturday': '星期六',
+      'Event Time — Start': '事件時間 — 開始',
+      'Event Time — End': '事件時間 — 結束',
+      'Range — Start By': '範圍 — 開始於',
+      'Range — End By': '範圍 — 結束於',
+      'Invalid range.': '範圍無效。',
+      'Network Configuration': '網路設定',
+      'External Resources': '外部資源',
+      'Notifications': '通知',
+      'Thumbnails': '縮圖',
+      'Social Media Accounts': '社群媒體帳號',
+      'Audio Descriptions': '音訊描述',
+      'Advanced': '進階',
+      'General': '一般',
+      'Filter': '篩選',
+      'All resources': '所有資源',
+      'Images': '圖片',
+      'Videos': '影片',
+      'Text / other': '文字 / 其他',
+      'Select Resource': '選取資源',
+      'No resource selected': '未選取資源',
+      'No resource selected.': '未選取資源。',
+      'Cancel': '取消',
+      'Save': '儲存',
+      'Close': '關閉',
+      'Remove': '移除',
+      'Edit': '編輯',
+      'Copy': '複製',
+      'Duplicate': '複製一份',
+      'Delete': '刪除',
+      'Browse': '瀏覽',
+      'Open': '開啟',
+      'Add': '新增',
+      'No streams yet': '尚無串流',
+      'No programs yet': '尚無節目',
+      'No encoders yet': '尚無編碼器',
+      'No packages yet': '尚無封裝',
+      'No variants': '尚無變體',
+      'No channels yet': '尚無頻道',
+      'No materials yet': '尚無素材層',
+      'Status': '狀態',
+      'State': '狀態',
+      'Loading…': '載入中…',
+    },
+  };
+
+  function currentLang() {
+    return app.lang === 'zh-Hant' ? 'zh-Hant' : 'en';
+  }
+
+  function t(text) {
+    const key = String(text);
+    if (currentLang() === 'en') return key;
+    const dict = I18N[currentLang()];
+    return dict && Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : key;
+  }
+
+  function localizeTextNode(node) {
+    const currentValue = node.nodeValue;
+    if (node.__i18nSource === undefined || currentValue !== node.__i18nApplied) {
+      node.__i18nSource = currentValue;
+    }
+    const raw = node.__i18nSource;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let next = raw;
+    if (currentLang() !== 'en') {
+      const translated = t(trimmed);
+      if (translated !== trimmed) {
+        const lead = raw.slice(0, raw.indexOf(trimmed));
+        const trail = raw.slice(raw.indexOf(trimmed) + trimmed.length);
+        next = lead + translated + trail;
+      }
+    }
+    if (node.nodeValue !== next) node.nodeValue = next;
+    node.__i18nApplied = next;
+  }
+
+  /** Translate text nodes under `root` using the English-keyed dictionary. */
+  function translateTree(root) {
+    if (!root) return;
+    if (root.nodeType === 3) { localizeTextNode(root); return; }
+    if (root.nodeType !== 1 && root.nodeType !== 11) return;
+    if (root.nodeType === 1 && ['SCRIPT', 'STYLE', 'TEXTAREA', 'NOSCRIPT'].includes(root.tagName)) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      const parent = node.parentElement;
+      if (!parent || ['SCRIPT', 'STYLE', 'TEXTAREA', 'NOSCRIPT'].includes(parent.tagName)) continue;
+      localizeTextNode(node);
+    }
+  }
+
+  /** Re-translate a workspace screen after dynamic rendering (zh-Hant only). */
+  function translateScreen(name) {
+    if (currentLang() === 'en') return;
+    const node = document.querySelector(`[data-screen="${name}"]`);
+    if (node) translateTree(node);
+  }
+
+  function applyLanguage(lang) {
+    app.lang = SUPPORTED_LANGS.includes(lang) ? lang : 'en';
+    try { localStorage.setItem(LANG_KEY, app.lang); } catch (_) { /* storage unavailable */ }
+    document.documentElement.lang = app.lang === 'zh-Hant' ? 'zh-Hant' : 'en';
+    const select = $('language-select');
+    if (select && select.value !== app.lang) select.value = app.lang;
+    translateTree(document.body);
+    if (app.view === 'signin') document.title = `${t('Sign In')} · OpenCapture Stream`;
+    else if (app.screen) document.title = `${t(SCREEN_TITLES[app.screen] || 'OpenCapture Stream')} · OpenCapture Stream`;
+    else document.title = 'OpenCapture Stream';
+  }
+
+  function initLanguage() {
+    let stored = LANG_DEFAULT;
+    try {
+      const saved = localStorage.getItem(LANG_KEY);
+      if (saved && SUPPORTED_LANGS.includes(saved)) stored = saved;
+    } catch (_) { /* storage unavailable: default English */ }
+    app.lang = stored;
+    applyLanguage(stored);
+  }
 
   const STATE_CLASSES = {
     Waiting: 'waiting',
@@ -160,7 +473,41 @@
       assets: '',
       schedules: '',
       encoders: '',
+      packages: '',
     },
+    packages: [],
+    packagesLoaded: false,
+    packagesError: '',
+    selectedPackage: null,
+    editingPackage: null,
+    variantDraft: null,
+    packageConfigDirty: false,
+    packagePreview: { packageId: null, data: null, variantId: '' },
+    materialize: { id: null, data: null, error: '', loading: false },
+    encoders: [],
+    encodersLoaded: false,
+    encodersError: '',
+    presets: [],
+    editingEncoder: null,
+    editingStream: null,
+    depth: { programId: null, rendition: 0, segment: 0, material: 0, guides: true, labels: true },
+    editingRendition: null,
+    editingSegment: null,
+    editingMaterial: null,
+    editingConditions: null,
+    resourceTarget: null,
+    resourceSelection: '',
+    resourceKindFilter: 'all',
+    resourceQuery: '',
+    editingVariant: null,
+    editingScheduleId: null,
+    captionPreviewChannelId: null,
+    captionTimer: null,
+    captionCueIndex: 0,
+    captionMuted: false,
+    captions: { machine: 'local', channelId: null, data: null, cues: [] },
+    channelDialogPackages: [],
+    lang: LANG_DEFAULT,
     lastUpdated: null,
     consoleTouched: false,
     calendarMonth: null,
@@ -303,6 +650,11 @@
       location.replace(HOME_HASH);
       return;
     }
+    const captionMatch = /^\/live\/captions\/([^/]+)\/(\d+)$/.exec(path);
+    if (captionMatch) {
+      showCaptionsScreen(captionMatch[1], Number(captionMatch[2]));
+      return;
+    }
     let screen = null;
     for (const [key, route] of Object.entries(ROUTES)) {
       if (route === path) screen = key;
@@ -321,9 +673,10 @@
     closeMenus();
     for (const dialog of document.querySelectorAll('dialog.modal[open]')) dialog.close();
     if (!$('console-drawer').hidden) closeConsole();
+    if ($('screen-captions')) $('screen-captions').hidden = true;
     $('app-shell').hidden = true;
     $('view-signin').hidden = false;
-    document.title = 'Sign In · OpenCapture Stream';
+    document.title = `${t('Sign In')} · OpenCapture Stream`;
     $('signin-version').textContent = `v${app.version || '0.1.0'}`;
     if (entering) {
       $('signin-error').textContent = '';
@@ -383,6 +736,8 @@
     app.session = null;
     app.selectedChannel = null;
     app.channelActionMsg = null;
+    stopCaptionPreview();
+    if ($('screen-captions')) $('screen-captions').hidden = true;
     app.busy.clear();
     if (location.hash !== SIGNIN_HASH) location.replace(SIGNIN_HASH);
     showSignIn();
@@ -405,7 +760,10 @@
     for (const section of document.querySelectorAll('[data-screen]')) {
       section.hidden = section.dataset.screen !== screen;
     }
-    document.title = `${SCREEN_TITLES[screen] || 'OpenCapture Stream'} · OpenCapture Stream`;
+    const captionScreen = $('screen-captions');
+    if (captionScreen) captionScreen.hidden = true;
+    stopCaptionPreview();
+    document.title = `${t(SCREEN_TITLES[screen] || 'OpenCapture Stream')} · OpenCapture Stream`;
     if (entering) window.scrollTo(0, 0);
     updateStaticInfo();
     if (entering && app.session) refreshAll();
@@ -435,7 +793,10 @@
 
   function openDialog(id) {
     const dialog = $(id);
-    if (dialog && !dialog.open) dialog.showModal();
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+      translateTree(dialog);
+    }
   }
 
   function closeDialog(id) {
@@ -511,7 +872,7 @@
     try {
       if (!app.identityLoaded) await loadIdentity();
 
-      const [channelsRes, workersRes, outputsRes, snmpRes, sourcesRes, programsRes, assetsRes, schedulesRes, settingsRes] = await Promise.allSettled([
+      const [channelsRes, workersRes, outputsRes, snmpRes, sourcesRes, programsRes, assetsRes, schedulesRes, settingsRes, packagesRes, encodersRes] = await Promise.allSettled([
         fetchJson('/api/channels'),
         fetchJson('/api/workers'),
         fetchJson('/api/outputs/config'),
@@ -521,6 +882,8 @@
         fetchJson('/api/assets'),
         fetchJson('/api/schedules'),
         fetchJson('/api/settings'),
+        fetchJson('/api/packages'),
+        fetchJson('/api/encoders'),
       ]);
 
       if (channelsRes.status === 'fulfilled' && channelsRes.value && Array.isArray(channelsRes.value.channels)) {
@@ -614,8 +977,27 @@
         app.settingsError = errorMessage(settingsRes.status === 'rejected' ? settingsRes.reason : null);
       }
 
+      if (packagesRes.status === 'fulfilled' && packagesRes.value && Array.isArray(packagesRes.value.packages)) {
+        app.packages = packagesRes.value.packages;
+        app.packagesLoaded = true;
+        app.packagesError = '';
+      } else {
+        app.packagesLoaded = false;
+        app.packagesError = errorMessage(packagesRes.status === 'rejected' ? packagesRes.reason : null);
+      }
+
+      if (encodersRes.status === 'fulfilled' && encodersRes.value && Array.isArray(encodersRes.value.encoders)) {
+        app.encoders = encodersRes.value.encoders;
+        app.presets = Array.isArray(encodersRes.value.presets) ? encodersRes.value.presets : app.presets;
+        app.encodersLoaded = true;
+        app.encodersError = '';
+      } else {
+        app.encodersLoaded = false;
+        app.encodersError = errorMessage(encodersRes.status === 'rejected' ? encodersRes.reason : null);
+      }
+
       const snmpAbsent = snmpRes.status === 'rejected' && snmpRes.reason && snmpRes.reason.status === 404;
-      const reachable = channelsRes.status === 'fulfilled' || workersRes.status === 'fulfilled' || outputsRes.status === 'fulfilled' || sourcesRes.status === 'fulfilled' || programsRes.status === 'fulfilled' || assetsRes.status === 'fulfilled' || schedulesRes.status === 'fulfilled' || settingsRes.status === 'fulfilled' || snmpAbsent || snmpRes.status === 'fulfilled';
+      const reachable = channelsRes.status === 'fulfilled' || workersRes.status === 'fulfilled' || outputsRes.status === 'fulfilled' || sourcesRes.status === 'fulfilled' || programsRes.status === 'fulfilled' || assetsRes.status === 'fulfilled' || schedulesRes.status === 'fulfilled' || settingsRes.status === 'fulfilled' || packagesRes.status === 'fulfilled' || encodersRes.status === 'fulfilled' || snmpAbsent || snmpRes.status === 'fulfilled';
       app.online = reachable;
       if (reachable) app.lastUpdated = new Date();
       setConnection(reachable);
@@ -643,6 +1025,7 @@
     renderEncoders();
     renderWorkers();
     renderOutputs();
+    renderPackages();
     renderSnmp();
     renderSources();
     renderPrograms();
@@ -747,6 +1130,71 @@
       msg.className = 'form-msg action-msg';
     }
     renderChannelProgramPanel(channel);
+    renderChannelPackagesPanel(channel);
+    renderChannelCaptioningButton(channel);
+    translateScreen('channels');
+  }
+
+  function packagesForChannel(channel) {
+    const names = String(channel.package || '').split(',').map((part) => part.trim()).filter(Boolean);
+    const packages = Array.isArray(app.packages) ? app.packages : [];
+    return packages.filter((pkg) => pkg && (pkg.channel_id === channel.id || names.includes(String(pkg.name))));
+  }
+
+  function renderChannelPackagesPanel(channel) {
+    const list = $('channel-packages-list');
+    if (!list) return;
+    if (!app.packagesLoaded) {
+      list.replaceChildren(el('li', { class: 'kv-muted', text: app.packagesError || 'Packages unavailable.' }));
+      return;
+    }
+    const matches = packagesForChannel(channel);
+    if (!matches.length) {
+      list.replaceChildren(el('li', { class: 'kv-muted', text: 'No package assigned to this channel yet. Add one in Configure Channel or assign a channel on the Packages screen.' }));
+      return;
+    }
+    list.replaceChildren(...matches.map((pkg) => el('li', { class: 'package-assign-row' },
+      el('span', { class: 'entity-name', text: `#${pkg.id} · ${String(pkg.name ?? '')}` }),
+      el('span', { class: 'pill pill-quiet', text: packageTypeLabel(pkg.package_type) }),
+      el('button', {
+        class: 'btn btn-sm',
+        type: 'button',
+        title: 'Preview the output of this package.',
+        onclick: () => openPackagePreview(pkg),
+      }, 'Preview Package'))));
+  }
+
+  function renderChannelCaptioningButton(channel) {
+    const button = $('channel-captioning-button');
+    if (!button) return;
+    button.textContent = channel && channel.captioning ? 'Captioning Preview · on' : 'Captioning Preview';
+    button.className = channel && channel.captioning ? 'btn btn-captioning-on' : 'btn';
+  }
+
+  function renderChannelDialogPackages() {
+    const list = $('channel-dialog-packages-list');
+    if (!list) return;
+    if (!app.channelDialogPackages.length) {
+      list.replaceChildren(el('li', { class: 'kv-muted', text: 'No packages attached yet.' }));
+      return;
+    }
+    list.replaceChildren(...app.channelDialogPackages.map((name) => el('li', { class: 'chip-item' },
+      el('span', { text: name }),
+      el('button', {
+        type: 'button',
+        title: `Remove package ${name}`,
+        'aria-label': `Remove package ${name}`,
+        onclick: () => {
+          app.channelDialogPackages = app.channelDialogPackages.filter((item) => item !== name);
+          renderChannelDialogPackages();
+        },
+      }, '×'))));
+  }
+
+  function populateChannelPackageOptions() {
+    const datalist = $('channel-package-options');
+    if (!datalist) return;
+    datalist.replaceChildren(...(Array.isArray(app.packages) ? app.packages : []).map((pkg) => el('option', { value: String(pkg.name ?? '') }, `#${pkg.id} · ${packageTypeLabel(pkg.package_type)}`)));
   }
 
   function renderChannelProgramPanel(channel) {
@@ -938,8 +1386,9 @@
       video.value = String(channel.video_stream ?? '');
       audio.value = String(channel.audio_stream ?? '');
       captioning.checked = Boolean(channel.captioning);
-      pkg.value = String(channel.package ?? '');
+      pkg.value = '';
       outputs.value = String(channel.outputs ?? '');
+      app.channelDialogPackages = String(channel.package ?? '').split(',').map((part) => part.trim()).filter(Boolean);
       note.textContent = `Edit channel #${channel.id}. Changes are saved with PUT /api/channels/${channel.id}.`;
     } else {
       name.value = '';
@@ -948,10 +1397,13 @@
       video.value = '';
       audio.value = '';
       captioning.checked = false;
-      pkg.value = app.outputsLoaded && app.outputs && typeof app.outputs.bucket === 'string' ? app.outputs.bucket : '';
+      pkg.value = app.packagesLoaded && app.packages.length ? String(app.packages[0].name ?? '') : '';
       outputs.value = app.outputsLoaded && app.outputs && typeof app.outputs.endpoint === 'string' ? app.outputs.endpoint : '';
+      app.channelDialogPackages = [];
       note.textContent = 'Create a channel. Name and Source are required; optional metadata is stored through POST /api/channels.';
     }
+    populateChannelPackageOptions();
+    renderChannelDialogPackages();
     populateProgramSelect(editing ? String(channel.program ?? '') : '');
     name.disabled = false;
     source.disabled = false;
@@ -975,6 +1427,9 @@
       (name ? sourceInput : nameInput).focus();
       return;
     }
+    const pendingPackage = $('channel-dialog-package').value.trim();
+    const bundle = app.channelDialogPackages.slice();
+    if (pendingPackage && !bundle.includes(pendingPackage)) bundle.push(pendingPackage);
     const payload = {
       name,
       source,
@@ -983,7 +1438,7 @@
       video_stream: $('channel-dialog-video').value.trim(),
       audio_stream: $('channel-dialog-audio').value.trim(),
       captioning: $('channel-dialog-captioning').checked,
-      package: $('channel-dialog-package').value.trim(),
+      package: bundle.join(', '),
       outputs: $('channel-dialog-outputs').value.trim(),
     };
     const editing = app.channelDialogMode === 'edit' && Number.isInteger(app.channelDialogId);
@@ -1331,6 +1786,174 @@
     return `Rendition ${index + 1}`;
   }
 
+  /* ---------- Programs: nested Program -> Rendition -> Segment -> Material ---------- */
+
+  function defaultCondition(type) {
+    return { type: type || 'manual', value: '', offset_ms: 0 };
+  }
+
+  function normalizeConditionValue(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return defaultCondition('manual');
+    const type = typeof value.type === 'string' && value.type.trim() ? value.type.trim() : 'manual';
+    const rawValue = value.value === undefined || value.value === null ? '' : String(value.value);
+    const offset = Number(value.offset_ms);
+    return { ...value, type, value: rawValue, offset_ms: Number.isFinite(offset) ? offset : 0 };
+  }
+
+  function normalizeAudioTrack(track) {
+    const t = track && typeof track === 'object' ? track : {};
+    const channels = Number(t.channels);
+    return {
+      ...t,
+      name: typeof t.name === 'string' ? t.name : '',
+      language: typeof t.language === 'string' ? t.language : '',
+      channels: [1, 2, 6, 8].includes(channels) ? channels : (Number.isFinite(channels) && channels >= 1 && channels <= 16 ? channels : 2),
+      description: typeof t.description === 'string' ? t.description : '',
+    };
+  }
+
+  function normalizeMaterial(material, index) {
+    const m = material && typeof material === 'object' ? material : {};
+    const clampPct = (value, fallback) => {
+      const n = Number(value);
+      return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
+    };
+    const opacity = Number(m.opacity);
+    const z = Number(m.z);
+    return {
+      ...m,
+      name: typeof m.name === 'string' && m.name.trim() ? m.name : `Material ${index + 1}`,
+      kind: ['image', 'video', 'audio', 'text', 'color'].includes(m.kind) ? m.kind : 'image',
+      resource: typeof m.resource === 'string' ? m.resource : '',
+      label: typeof m.label === 'string' ? m.label : '',
+      x: clampPct(m.x, 10),
+      y: clampPct(m.y, 10),
+      width: Math.max(1, clampPct(m.width, 40)),
+      height: Math.max(1, clampPct(m.height, 30)),
+      opacity: Number.isFinite(opacity) ? Math.max(0, Math.min(1, opacity)) : 1,
+      z: Number.isFinite(z) ? Math.max(0, Math.min(999, Math.round(z))) : index,
+    };
+  }
+
+  function normalizeSegment(segment, index) {
+    const s = segment && typeof segment === 'object' ? segment : {};
+    return {
+      ...s,
+      name: typeof s.name === 'string' && s.name.trim() ? s.name : `Segment ${index + 1}`,
+      start_condition: normalizeConditionValue(s.start_condition),
+      end_condition: normalizeConditionValue(s.end_condition),
+      materials: Array.isArray(s.materials) ? s.materials.map((m, i) => normalizeMaterial(m, i)) : [],
+    };
+  }
+
+  function normalizeRendition(rendition, index) {
+    const baseName = renditionLabel(rendition, index);
+    if (rendition && typeof rendition === 'object' && !Array.isArray(rendition)) {
+      return {
+        ...rendition,
+        name: typeof rendition.name === 'string' && rendition.name.trim() ? rendition.name : baseName,
+        audio_tracks: Array.isArray(rendition.audio_tracks) ? rendition.audio_tracks.map(normalizeAudioTrack) : [],
+        segments: Array.isArray(rendition.segments) ? rendition.segments.map((s, i) => normalizeSegment(s, i)) : [],
+      };
+    }
+    return {
+      name: baseName,
+      audio_tracks: [],
+      segments: [{
+        name: 'Primary Segment',
+        start_condition: defaultCondition('manual'),
+        end_condition: defaultCondition('manual'),
+        materials: [],
+      }],
+    };
+  }
+
+  /** Deep, normalized copy of a program's rendition tree used for editing + saving. */
+  function structuredRenditions(program) {
+    const list = program && Array.isArray(program.renditions) ? program.renditions : [];
+    return list.map((r, i) => normalizeRendition(r, i));
+  }
+
+  function currentProgram() {
+    return app.programs.find((item) => item && item.id === app.selectedProgram) || null;
+  }
+
+  function replaceProgramLocal(program) {
+    if (!program || !Number.isInteger(program.id)) return;
+    const index = app.programs.findIndex((item) => item && item.id === program.id);
+    if (index >= 0) app.programs[index] = program;
+    app.sig.programs = '';
+  }
+
+  function clampDepth(renditions) {
+    const depth = app.depth;
+    if (!renditions.length) {
+      depth.rendition = -1;
+      depth.segment = -1;
+      depth.material = -1;
+      return;
+    }
+    depth.rendition = Math.max(0, Math.min(depth.rendition < 0 ? 0 : depth.rendition, renditions.length - 1));
+    const segments = renditions[depth.rendition].segments || [];
+    if (!segments.length) {
+      depth.segment = -1;
+      depth.material = -1;
+      return;
+    }
+    depth.segment = Math.max(0, Math.min(depth.segment < 0 ? 0 : depth.segment, segments.length - 1));
+    const materials = segments[depth.segment].materials || [];
+    if (!materials.length) {
+      depth.material = -1;
+      return;
+    }
+    depth.material = Math.max(0, Math.min(depth.material < 0 ? 0 : depth.material, materials.length - 1));
+  }
+
+  function depthSelection(program, renditions) {
+    if (!program) return null;
+    if (app.depth.programId !== program.id) {
+      app.depth = { programId: program.id, rendition: 0, segment: 0, material: 0, guides: true, labels: true };
+    }
+    clampDepth(renditions);
+    return app.depth;
+  }
+
+  function conditionSummary(condition) {
+    const c = normalizeConditionValue(condition);
+    const value = c.value ? `: ${c.value}` : '';
+    const offset = c.offset_ms ? ` @${c.offset_ms}ms` : '';
+    return `${c.type}${value}${offset}`;
+  }
+
+  function treeButton(label, title, onclick, extraClass = '') {
+    return el('button', {
+      class: `btn btn-sm ${extraClass}`.trim(),
+      type: 'button',
+      title,
+      'aria-label': title,
+      onclick,
+    }, label);
+  }
+
+  async function saveProgramRenditions(program, renditions, okMessage) {
+    try {
+      const reply = await fetchJson(`/api/programs/${program.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ renditions }),
+      });
+      if (reply && reply.program) replaceProgramLocal(reply.program);
+      if (okMessage) toast(okMessage, 'ok');
+      renderPrograms(true);
+      refreshAll();
+      return reply && reply.program ? reply.program : null;
+    } catch (err) {
+      toast(`Program update failed — ${err.message}`, 'error');
+      renderPrograms(true);
+      return null;
+    }
+  }
+
   function renderPrograms(force = false) {
     if (app.programsLoaded) {
       if (app.programs.length === 0) app.selectedProgram = null;
@@ -1338,13 +1961,13 @@
         app.selectedProgram = app.programs[0].id;
       }
     }
+    const selected = app.programs.find((item) => item && item.id === app.selectedProgram) || null;
     const sig = JSON.stringify({
       loaded: app.programsLoaded,
       error: app.programsError,
       programs: app.programs,
       selected: app.selectedProgram,
-      assets: app.assets,
-      assetsLoaded: app.assetsLoaded,
+      depth: app.depth,
     });
     if (!force && sig === app.sig.programs) return;
     app.sig.programs = sig;
@@ -1360,14 +1983,14 @@
     } else {
       empty.hidden = true;
       list.replaceChildren(...app.programs.map((program) => {
-        const selected = program.id === app.selectedProgram;
+        const isSelected = program.id === app.selectedProgram;
         const renditions = Array.isArray(program.renditions) ? program.renditions : [];
         return el('li', {},
           el('button', {
             type: 'button',
-            class: `entity-item${selected ? ' is-selected' : ''}`,
+            class: `entity-item${isSelected ? ' is-selected' : ''}`,
             'data-program-id': String(program.id),
-            'aria-pressed': selected ? 'true' : 'false',
+            'aria-pressed': isSelected ? 'true' : 'false',
             title: `View program #${program.id}`,
           },
             el('span', { class: 'entity-row' },
@@ -1380,7 +2003,7 @@
     const pill = $('programs-pill');
     if (pill) pill.textContent = !app.programsLoaded ? 'unavailable' : `Live · ${app.programs.length} program${app.programs.length === 1 ? '' : 's'}`;
 
-    const program = app.programs.find((item) => item && item.id === app.selectedProgram) || null;
+    const program = selected;
     $('program-detail-empty').hidden = Boolean(program);
     $('program-detail').hidden = !program;
     if (!program) {
@@ -1398,36 +2021,318 @@
       return;
     }
     renderProgramDetail(program);
+    translateScreen('programs');
   }
 
   function renderProgramDetail(program) {
-    const renditions = Array.isArray(program.renditions) ? program.renditions : [];
+    const renditions = structuredRenditions(program);
+    const depth = depthSelection(program, renditions);
     $('program-detail-name').textContent = String(program.name ?? '');
-    $('program-detail-sub').textContent = `#${program.id} · ${renditions.length} rendition${renditions.length === 1 ? '' : 's'}`;
+    $('program-detail-sub').textContent = `#${program.id} · ${renditions.length} rendition${renditions.length === 1 ? '' : 's'} · nested editing through PUT /api/programs/${program.id}`;
     $('program-description-view').textContent = program.description ? String(program.description) : 'No description configured.';
 
-    const treeItems = renditions.length
-      ? el('ol', {}, ...renditions.map((rendition, index) => el('li', {},
-          `Rendition: ${renditionLabel(rendition, index)}`,
-          el('ol', {},
-            el('li', {}, 'Segment: primary'),
-            el('li', {}, 'Material: program output')))))
-      : el('li', { class: 'kv-muted', text: 'No renditions configured.' });
-    const structure = el('ol', { class: 'tree-list' },
-      el('li', {}, `Program: ${String(program.name ?? '')}`, treeItems));
-    $('program-structure').replaceChildren(structure);
+    renderProgramTree(program, renditions, depth);
+    renderSegmentStage(program, renditions, depth);
+  }
 
-    const materials = $('program-materials-list');
-    if (!app.assetsLoaded) {
-      materials.replaceChildren(el('li', { class: 'kv-muted', text: 'Asset library unavailable.' }));
-    } else if (app.assets.length === 0) {
-      materials.replaceChildren(el('li', { class: 'kv-muted', text: 'No uploaded assets yet. Use Browse to upload one.' }));
-    } else {
-      materials.replaceChildren(...app.assets.map((asset) => el('li', {},
-        el('span', { text: asset.name }),
-        ' ',
-        el('span', { class: 'kv-muted', text: `(${Number(asset.size) || 0} bytes)` }))));
+  function renderProgramTree(program, renditions, depth) {
+    const root = $('program-structure');
+    const actions = (nodes) => el('div', { class: 'tree-actions' }, ...nodes);
+    const nodes = [];
+
+    nodes.push(el('div', { class: 'tree-node-head' },
+      el('span', { class: 'tree-node-title', text: `Program: ${String(program.name ?? '')}` }),
+      actions([
+        treeButton('+ Segment', 'Add a segment to the selected rendition.', () => {
+          if (depth.rendition < 0) { toast('Add a rendition first.', 'error'); return; }
+          openSegmentDialog(program, depth.rendition, null);
+        }, 'btn-primary'),
+      ])));
+
+    if (!renditions.length) {
+      nodes.push(el('p', { class: 'tree-empty', text: 'No renditions yet. Use Add Rendition to create one with audio tracks and segments.' }));
+      root.replaceChildren(...nodes);
+      return;
     }
+
+    const renditionNodes = renditions.map((rendition, ri) => {
+      const selectedR = ri === depth.rendition;
+      const head = el('div', { class: 'tree-node-head' },
+        el('button', {
+          class: 'tree-node-title is-button',
+          type: 'button',
+          title: `Select rendition ${rendition.name}`,
+          onclick: () => selectDepth(ri, 0, 0),
+        }, `Rendition: ${rendition.name}`),
+        actions([
+          treeButton('+ Segment', `Add a segment to rendition ${rendition.name}.`, () => openSegmentDialog(program, ri, null)),
+          treeButton('↑', 'Move rendition up.', () => moveRendition(program, ri, -1)),
+          treeButton('↓', 'Move rendition down.', () => moveRendition(program, ri, 1)),
+          treeButton('Edit', 'Edit Rendition', () => openRenditionDialog(program, ri)),
+          treeButton('Copy', 'Copy Rendition', () => copyRendition(program, ri)),
+          treeButton('Remove', 'Remove Rendition', () => removeRendition(program, ri), 'btn-danger'),
+        ]));
+      const node = el('div', { class: `tree-node tree-rendition${selectedR ? ' is-selected' : ''}` },
+        head,
+        el('p', {
+          class: 'tree-node-sub',
+          text: `${rendition.audio_tracks.length} audio track${rendition.audio_tracks.length === 1 ? '' : 's'} · ${rendition.segments.length} segment${rendition.segments.length === 1 ? '' : 's'}`,
+        }));
+
+      if (selectedR) {
+        const children = [];
+        if (rendition.audio_tracks.length) {
+          children.push(el('p', {
+            class: 'tree-node-sub',
+            text: `Audio tracks: ${rendition.audio_tracks.map((track) => `${track.name || 'Track'} (${track.language || 'und'}, ${track.channels}ch)`).join(' · ')}`,
+          }));
+        }
+        if (!rendition.segments.length) {
+          children.push(el('p', { class: 'tree-empty', text: 'No segments in this rendition. Use + Segment to add one.' }));
+        }
+        for (const [si, segment] of rendition.segments.entries()) {
+          const selectedS = si === depth.segment;
+          const segNode = el('div', { class: `tree-node tree-segment${selectedS ? ' is-selected' : ''}` },
+            el('div', { class: 'tree-node-head' },
+              el('button', {
+                class: 'tree-node-title is-button',
+                type: 'button',
+                title: `Select segment ${segment.name}`,
+                onclick: () => selectDepth(ri, si, 0),
+              }, `Segment: ${segment.name}${segment.active ? ' · active' : ''}`),
+              actions([
+                treeButton('+ Material', 'Add a new material.', () => openMaterialDialog(program, ri, si, null, 'image')),
+                treeButton('↑', 'Move segment up.', () => moveSegment(program, ri, si, -1)),
+                treeButton('↓', 'Move segment down.', () => moveSegment(program, ri, si, 1)),
+                treeButton('Edit', 'Edit Segment', () => openSegmentDialog(program, ri, si)),
+                treeButton('Remove', 'Remove Segment', () => removeSegment(program, ri, si), 'btn-danger'),
+              ])),
+            el('p', {
+              class: 'tree-node-sub',
+              text: `start ${conditionSummary(segment.start_condition)} → end ${conditionSummary(segment.end_condition)} · ${segment.materials.length} material${segment.materials.length === 1 ? '' : 's'}`,
+            }));
+          if (selectedS) {
+            const matNodes = [];
+            if (!segment.materials.length) {
+              matNodes.push(el('p', { class: 'tree-empty', text: 'No materials in this segment. Add one with + Material or the Resource Browser.' }));
+            }
+            for (const [mi, material] of segment.materials.entries()) {
+              const selectedM = mi === depth.material;
+              matNodes.push(el('div', { class: `tree-node tree-material${selectedM ? ' is-selected' : ''}` },
+                el('div', { class: 'tree-node-head' },
+                  el('button', {
+                    class: 'tree-node-title is-button',
+                    type: 'button',
+                    title: `Select material ${material.name}`,
+                    onclick: () => selectDepth(ri, si, mi),
+                  }, `Material: ${material.name}`),
+                  actions([
+                    treeButton('↑', 'Move material up.', () => moveMaterial(program, ri, si, mi, -1)),
+                    treeButton('↓', 'Move material down.', () => moveMaterial(program, ri, si, mi, 1)),
+                    treeButton('Edit', 'Edit Material', () => openMaterialDialog(program, ri, si, mi, material.kind)),
+                    treeButton('Duplicate', 'Duplicate this material.', () => duplicateMaterial(program, ri, si, mi)),
+                    treeButton('Remove', 'Remove Material', () => removeMaterial(program, ri, si, mi), 'btn-danger'),
+                  ])),
+                el('p', {
+                  class: 'tree-node-sub',
+                  text: `${material.kind} · ${material.resource || 'no resource'} · x ${Math.round(material.x)}% y ${Math.round(material.y)}% · ${Math.round(material.width)}×${Math.round(material.height)}%`,
+                })));
+            }
+            segNode.append(el('div', { class: 'tree-children' }, ...matNodes));
+          }
+          children.push(segNode);
+        }
+        node.append(el('div', { class: 'tree-children' }, ...children));
+      }
+      return node;
+    });
+    nodes.push(el('div', { class: 'tree-children' }, ...renditionNodes));
+    root.replaceChildren(...nodes);
+  }
+
+  function selectDepth(ri, si, mi) {
+    if (app.depth.rendition !== ri) {
+      app.depth.rendition = ri;
+      app.depth.segment = si;
+      app.depth.material = mi;
+    } else if (app.depth.segment !== si) {
+      app.depth.segment = si;
+      app.depth.material = mi;
+    } else {
+      app.depth.material = mi;
+    }
+    renderPrograms(true);
+  }
+
+  function renderSegmentStage(program, renditions, depth) {
+    const layers = $('segment-preview-layers');
+    const empty = $('segment-preview-empty');
+    const guides = $('segment-preview-guides');
+    const title = $('segment-detail-title');
+    const sub = $('segment-detail-sub');
+    const activePill = $('segment-active-pill');
+    const conditionPill = $('segment-condition-pill');
+    const materialsList = $('program-materials-list');
+    const stage = $('segment-preview-stage');
+    const rend = depth.rendition >= 0 ? renditions[depth.rendition] : null;
+    const seg = rend && depth.segment >= 0 ? rend.segments[depth.segment] : null;
+
+    guides.classList.toggle('is-off', !depth.guides);
+    stage.classList.toggle('layer-labels-off', !depth.labels);
+    $('preview-guides-toggle').setAttribute('aria-pressed', depth.guides ? 'true' : 'false');
+    $('preview-labels-toggle').setAttribute('aria-pressed', depth.labels ? 'true' : 'false');
+    for (const id of ['segment-active-button', 'segment-conditions-button', 'segment-edit-button', 'segment-remove-button', 'segment-material-add', 'segment-material-browse']) {
+      $(id).disabled = !seg;
+    }
+
+    if (!rend) {
+      title.textContent = 'No rendition selected';
+      sub.textContent = 'Use Add Rendition to create a rendition; its segments and materials appear here.';
+      activePill.textContent = 'no segment';
+      activePill.className = 'pill pill-quiet';
+      conditionPill.textContent = 'conditions: —';
+      layers.replaceChildren();
+      empty.hidden = false;
+      empty.textContent = 'No rendition yet. Add a rendition to start building segments.';
+      materialsList.replaceChildren(el('li', { class: 'kv-muted', text: 'No rendition selected.' }));
+      return;
+    }
+    if (!seg) {
+      title.textContent = `Rendition: ${rend.name}`;
+      sub.textContent = 'This rendition has no segments yet. Use + Segment in the tree to add one.';
+      activePill.textContent = 'no segment';
+      activePill.className = 'pill pill-quiet';
+      conditionPill.textContent = 'conditions: —';
+      layers.replaceChildren();
+      empty.hidden = false;
+      empty.textContent = 'No segment yet in this rendition.';
+      materialsList.replaceChildren(el('li', { class: 'kv-muted', text: 'No segment selected.' }));
+      return;
+    }
+
+    title.textContent = `Rendition: ${rend.name} › Segment: ${seg.name}`;
+    sub.textContent = `Start: ${conditionSummary(seg.start_condition)} · End: ${conditionSummary(seg.end_condition)} · ${seg.materials.length} material${seg.materials.length === 1 ? '' : 's'}`;
+    activePill.textContent = seg.active ? 'active segment' : 'inactive';
+    activePill.className = `pill ${seg.active ? 'pill-ok' : 'pill-quiet'}`;
+    conditionPill.textContent = `start ${normalizeConditionValue(seg.start_condition).type} / end ${normalizeConditionValue(seg.end_condition).type}`;
+
+    empty.hidden = seg.materials.length > 0;
+    if (!seg.materials.length) empty.textContent = 'No materials in this segment. Use + Material to add an image, video, audio, text or color layer.';
+
+    layers.replaceChildren(...seg.materials.map((material, mi) => {
+      const selected = mi === depth.material;
+      const label = material.label || material.name;
+      const layer = el('div', {
+        class: `layer layer-kind-${material.kind}${selected ? ' is-selected' : ''}`,
+        'data-material-index': String(mi),
+        title: `${material.name} (${material.kind})`,
+      },
+        el('span', { class: 'layer-label', text: label }),
+        el('span', { class: 'layer-resize', title: 'Drag to resize this layer.' }));
+      layer.style.left = `${material.x}%`;
+      layer.style.top = `${material.y}%`;
+      layer.style.width = `${material.width}%`;
+      layer.style.height = `${material.height}%`;
+      layer.style.opacity = String(material.opacity);
+      layer.style.zIndex = String(10 + (Number(material.z) || 0));
+      if (material.kind === 'text') layer.style.background = material.resource && /^#[0-9a-fA-F]{3,8}$/.test(material.resource) ? material.resource : 'rgba(15, 23, 35, 0.86)';
+      else if (material.kind === 'color' && material.resource && /^#[0-9a-fA-F]{3,8}$/.test(material.resource)) layer.style.backgroundColor = material.resource;
+      attachLayerDrag(layer, layer.querySelector('.layer-resize'), program, seg, mi, depth);
+      return layer;
+    }));
+
+    if (!seg.materials.length) {
+      materialsList.replaceChildren(el('li', { class: 'kv-muted', text: 'No materials yet. Use + Material or Resource Browser.' }));
+    } else {
+      materialsList.replaceChildren(...seg.materials.map((material, mi) => {
+        const selected = mi === depth.material;
+        return el('li', { class: `material-row${selected ? ' is-selected' : ''}` },
+          el('button', {
+            type: 'button',
+            class: 'icon-btn',
+            title: `Select ${material.name}`,
+            onclick: () => selectDepth(depth.rendition, depth.segment, mi),
+          }, '◎'),
+          el('div', { class: 'material-main' },
+            el('strong', { text: material.name }),
+            el('span', { class: 'entity-sub', text: `${material.kind} · ${material.resource || 'no resource'} · x ${Math.round(material.x)}% y ${Math.round(material.y)}% · ${Math.round(material.width)}×${Math.round(material.height)}% · z ${material.z}` })),
+          el('div', { class: 'material-actions' },
+            treeButton('↑', 'Move material up.', () => moveMaterial(program, depth.rendition, depth.segment, mi, -1)),
+            treeButton('↓', 'Move material down.', () => moveMaterial(program, depth.rendition, depth.segment, mi, 1)),
+            treeButton('Edit', 'Edit Material', () => openMaterialDialog(program, depth.rendition, depth.segment, mi, material.kind)),
+            treeButton('Duplicate', 'Duplicate this material.', () => duplicateMaterial(program, depth.rendition, depth.segment, mi)),
+            treeButton('Remove', 'Remove Material', () => removeMaterial(program, depth.rendition, depth.segment, mi), 'btn-danger')));
+      }));
+    }
+  }
+
+  /**
+   * Drag a preview layer to move it (or its corner handle to resize). Geometry
+   * is clamped to the 16:9 stage; pointer-up persists through PUT /api/programs.
+   */
+  function attachLayerDrag(layer, handle, program, seg, mi, depth) {
+    const begin = (event, mode) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const stage = $('segment-preview-stage');
+      const rect = stage.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const material = seg.materials[mi];
+      if (!material) return;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const orig = { x: material.x, y: material.y, width: material.width, height: material.height };
+      let moved = false;
+      const target = mode === 'resize' ? handle : layer;
+      const onMove = (ev) => {
+        const dxPct = ((ev.clientX - startX) / rect.width) * 100;
+        const dyPct = ((ev.clientY - startY) / rect.height) * 100;
+        if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) > 2) moved = true;
+        if (mode === 'resize') {
+          material.width = Math.max(4, Math.min(100 - orig.x, orig.width + dxPct));
+          material.height = Math.max(4, Math.min(100 - orig.y, orig.height + dyPct));
+          layer.style.width = `${material.width}%`;
+          layer.style.height = `${material.height}%`;
+        } else {
+          material.x = Math.max(0, Math.min(100 - orig.width, orig.x + dxPct));
+          material.y = Math.max(0, Math.min(100 - orig.height, orig.y + dyPct));
+          layer.style.left = `${material.x}%`;
+          layer.style.top = `${material.y}%`;
+        }
+      };
+      const onUp = async () => {
+        target.removeEventListener('pointermove', onMove);
+        target.removeEventListener('pointerup', onUp);
+        target.removeEventListener('pointercancel', onUp);
+        app.depth.material = mi;
+        if (!moved) {
+          renderPrograms(true);
+          return;
+        }
+        const rounded = {
+          ...material,
+          x: Math.round(material.x * 10) / 10,
+          y: Math.round(material.y * 10) / 10,
+          width: Math.round(material.width * 10) / 10,
+          height: Math.round(material.height * 10) / 10,
+        };
+        const renditions = structuredRenditions(program);
+        const targetSeg = renditions[depth.rendition] && renditions[depth.rendition].segments[depth.segment];
+        if (targetSeg && targetSeg.materials[mi]) {
+          targetSeg.materials[mi] = { ...targetSeg.materials[mi], ...rounded };
+          await saveProgramRenditions(program, renditions, `${rounded.name} geometry saved.`);
+        } else {
+          renderPrograms(true);
+        }
+      };
+      try { target.setPointerCapture(event.pointerId); } catch (_) { /* optional */ }
+      target.addEventListener('pointermove', onMove);
+      target.addEventListener('pointerup', onUp);
+      target.addEventListener('pointercancel', onUp);
+    };
+    layer.addEventListener('pointerdown', (event) => begin(event, 'move'));
+    if (handle) handle.addEventListener('pointerdown', (event) => begin(event, 'resize'));
   }
 
   function selectProgram(id) {
@@ -1483,9 +2388,23 @@
       $('program-name').focus();
       return;
     }
-    const renditions = renditionsText
-      ? renditionsText.split(',').map((part) => part.trim()).filter(Boolean)
-      : [];
+    let renditions = [];
+    if (renditionsText) {
+      if (renditionsText.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(renditionsText);
+          if (!Array.isArray(parsed)) throw new Error('not an array');
+          renditions = parsed;
+        } catch (err) {
+          msg.textContent = `Renditions JSON is invalid: ${err.message}`;
+          msg.className = 'form-msg bad';
+          $('program-renditions').focus();
+          return;
+        }
+      } else {
+        renditions = renditionsText.split(',').map((part) => part.trim()).filter(Boolean);
+      }
+    }
     const editing = Number.isInteger(app.editingProgram);
     const payload = { name, description, renditions };
     const save = $('program-save');
@@ -1504,6 +2423,7 @@
           });
       const id = reply && reply.program ? reply.program.id : app.editingProgram;
       if (Number.isInteger(id)) app.selectedProgram = id;
+      if (reply && reply.program) replaceProgramLocal(reply.program);
       resetProgramForm();
       toast(editing ? `Program #${id} updated.` : `Program #${id} added.`, 'ok');
       await refreshAll();
@@ -1523,11 +2443,563 @@
       await fetchJson(`/api/programs/${program.id}`, { method: 'DELETE' });
       if (app.editingProgram === program.id) resetProgramForm();
       app.selectedProgram = null;
+      app.sig.programs = '';
       toast(`Program #${program.id} removed.`, 'ok');
       await refreshAll();
     } catch (err) {
       toast(`Remove program failed — ${err.message}`, 'error');
     }
+  }
+
+  async function copySelectedProgram() {
+    const program = currentProgram();
+    if (!program) return;
+    try {
+      const reply = await fetchJson(`/api/programs/${program.id}/copy`, { method: 'POST' });
+      if (reply && Number.isInteger(reply.id)) app.selectedProgram = reply.id;
+      if (reply && reply.program) replaceProgramLocal(reply.program);
+      app.sig.programs = '';
+      toast(`Program #${program.id} copied to #${reply && reply.id}.`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`Copy program failed — ${err.message}`, 'error');
+    }
+  }
+
+  /* ---------- Program depth actions ---------- */
+
+  function openRenditionDialog(program, ri) {
+    if (!program) return;
+    const renditions = structuredRenditions(program);
+    const existing = ri !== null && renditions[ri] ? renditions[ri] : null;
+    app.editingRendition = { programId: program.id, index: ri, preset: null };
+    $('dialog-rendition-title').textContent = existing ? 'Edit Rendition' : 'Configure Rendition';
+    $('rendition-name').value = existing ? existing.name : '';
+    $('rendition-note').textContent = existing
+      ? 'Update the rendition name and audio tracks. Audio tracks are saved with PUT /api/programs/{id}/renditions/{ri}/audio-tracks.'
+      : 'Add a rendition with a name and audio tracks. It is saved through PUT /api/programs/{id}.';
+    $('rendition-msg').textContent = '';
+    $('rendition-msg').className = 'form-msg bad';
+    $('rendition-audio-tracks').replaceChildren();
+    const tracks = existing ? existing.audio_tracks : [];
+    for (const track of tracks) addAudioTrackRow(track);
+    if (!tracks.length) addAudioTrackRow({ name: 'Rendition audio track 1', language: 'en', channels: 2, description: '' });
+    openDialog('dialog-rendition');
+    translateTree($('dialog-rendition'));
+    $('rendition-name').focus();
+  }
+
+  function addAudioTrackRow(track) {
+    const t = normalizeAudioTrack(track || {});
+    const row = el('div', { class: 'audio-track-row' },
+      el('div', { class: 'field' },
+        el('label', { text: 'Track name' }),
+        el('input', { type: 'text', class: 'audio-track-name', value: t.name, placeholder: 'Track name', maxlength: '120' })),
+      el('div', { class: 'field' },
+        el('label', { text: 'Language' }),
+        el('input', { type: 'text', class: 'audio-track-language', value: t.language, placeholder: 'en', maxlength: '35' })),
+      el('div', { class: 'field' },
+        el('label', { text: 'Audio channels' }),
+        el('input', { type: 'number', class: 'audio-track-channels', value: String(t.channels), min: '1', max: '16', step: '1' })),
+      el('div', { class: 'field' },
+        el('label', { text: 'Description' }),
+        el('input', { type: 'text', class: 'audio-track-description', value: t.description, placeholder: 'Optional description', maxlength: '200' })),
+      el('button', {
+        class: 'btn btn-sm btn-danger',
+        type: 'button',
+        title: 'Remove this audio track.',
+        onclick: () => row.remove(),
+      }, 'Remove'));
+    $('rendition-audio-tracks').append(row);
+  }
+
+  function collectAudioTrackRows() {
+    const rows = [];
+    for (const row of document.querySelectorAll('#rendition-audio-tracks .audio-track-row')) {
+      const name = row.querySelector('.audio-track-name').value.trim();
+      if (!name) return { error: 'Every audio track needs a name.' };
+      const channels = Number(row.querySelector('.audio-track-channels').value);
+      if (!Number.isInteger(channels) || channels < 1 || channels > 16) return { error: 'Audio track channels must be an integer in 1..=16.' };
+      rows.push({
+        name,
+        language: row.querySelector('.audio-track-language').value.trim().toLowerCase(),
+        channels,
+        description: row.querySelector('.audio-track-description').value.trim(),
+      });
+    }
+    return { tracks: rows };
+  }
+
+  async function handleRenditionSubmit(event) {
+    event.preventDefault();
+    const msg = $('rendition-msg');
+    msg.textContent = '';
+    const state = app.editingRendition;
+    const program = currentProgram();
+    if (!state || !program) return;
+    const name = $('rendition-name').value.trim();
+    if (!name) { msg.textContent = 'Rendition name is required.'; return; }
+    const collected = collectAudioTrackRows();
+    if (collected.error) { msg.textContent = collected.error; return; }
+    const save = $('rendition-save');
+    save.disabled = true;
+    try {
+      if (state.index === null || state.index === undefined) {
+        const renditions = structuredRenditions(program);
+        renditions.push({ name, audio_tracks: collected.tracks, segments: [] });
+        app.depth.rendition = renditions.length - 1;
+        app.depth.segment = -1;
+        app.depth.material = -1;
+        const updated = await saveProgramRenditions(program, renditions, `Rendition ${name} added.`);
+        if (!updated) return;
+      } else {
+        const ri = state.index;
+        const reply = await fetchJson(`/api/programs/${program.id}/renditions/${ri}/audio-tracks`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audio_tracks: collected.tracks }),
+        });
+        let updated = reply && reply.program ? reply.program : program;
+        replaceProgramLocal(updated);
+        const renditions = structuredRenditions(updated);
+        if (renditions[ri] && renditions[ri].name !== name) {
+          renditions[ri].name = name;
+          updated = (await saveProgramRenditions(updated, renditions, null)) || updated;
+        } else {
+          toast(`Rendition ${name} audio tracks saved.`, 'ok');
+        }
+        renderPrograms(true);
+        refreshAll();
+      }
+      closeDialog('dialog-rendition');
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Rendition save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  function openSegmentDialog(program, ri, si) {
+    if (!program) return;
+    const renditions = structuredRenditions(program);
+    const rendition = renditions[ri];
+    if (!rendition) { toast('Add a rendition first.', 'error'); return; }
+    const existing = si !== null && rendition.segments[si] ? rendition.segments[si] : null;
+    app.editingSegment = { programId: program.id, ri, si };
+    $('dialog-segment-title').textContent = existing ? 'Edit Segment' : 'Configure Segment';
+    $('segment-name').value = existing ? existing.name : `Segment ${rendition.segments.length + 1}`;
+    $('segment-msg').textContent = '';
+    $('segment-msg').className = 'form-msg bad';
+    openDialog('dialog-segment');
+    translateTree($('dialog-segment'));
+    $('segment-name').focus();
+  }
+
+  async function handleSegmentSubmit(event) {
+    event.preventDefault();
+    const msg = $('segment-msg');
+    const state = app.editingSegment;
+    const program = currentProgram();
+    if (!state || !program) return;
+    const name = $('segment-name').value.trim();
+    if (!name) { msg.textContent = 'Segment name is required.'; return; }
+    const renditions = structuredRenditions(program);
+    const rendition = renditions[state.ri];
+    if (!rendition) { msg.textContent = 'Rendition no longer exists.'; return; }
+    if (state.si === null || state.si === undefined) {
+      rendition.segments.push({ name, start_condition: defaultCondition('manual'), end_condition: defaultCondition('manual'), materials: [] });
+      app.depth.rendition = state.ri;
+      app.depth.segment = rendition.segments.length - 1;
+      app.depth.material = -1;
+    } else if (rendition.segments[state.si]) {
+      rendition.segments[state.si].name = name;
+    } else {
+      msg.textContent = 'Segment no longer exists.';
+      return;
+    }
+    const save = $('segment-save');
+    save.disabled = true;
+    try {
+      const updated = await saveProgramRenditions(program, renditions, state.si === null || state.si === undefined ? `Segment ${name} added.` : `Segment ${name} saved.`);
+      if (updated) closeDialog('dialog-segment');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  function openMaterialDialog(program, ri, si, mi, presetKind, presetResource) {
+    if (!program) return;
+    const renditions = structuredRenditions(program);
+    const segment = renditions[ri] && renditions[ri].segments[si];
+    if (!segment) { toast('Select a segment first.', 'error'); return; }
+    const existing = mi !== null && segment.materials[mi] ? segment.materials[mi] : null;
+    const kind = existing ? existing.kind : (['image', 'video', 'audio', 'text', 'color'].includes(presetKind) ? presetKind : 'image');
+    const defaults = {
+      image: { name: 'Image material', resource: '', label: '', width: 40, height: 30 },
+      video: { name: 'Video material', resource: '', label: '', width: 46, height: 34 },
+      audio: { name: 'Audio material', resource: '', label: '', width: 24, height: 14 },
+      text: { name: 'Text material', resource: '', label: 'Caption text', width: 40, height: 12 },
+      color: { name: 'Color material', resource: '#243349', label: '', width: 100, height: 100 },
+    }[kind];
+    app.editingMaterial = { programId: program.id, ri, si, mi, segmentCount: segment.materials.length };
+    $('dialog-material-title').textContent = existing ? 'Edit Material' : 'Configure Material';
+    $('material-name').value = existing ? existing.name : defaults.name;
+    $('material-kind').value = kind;
+    $('material-resource').value = existing ? existing.resource : (presetResource || defaults.resource);
+    $('material-label').value = existing ? existing.label : defaults.label;
+    $('material-x').value = existing ? String(existing.x) : '10';
+    $('material-y').value = existing ? String(existing.y) : '10';
+    $('material-width').value = existing ? String(existing.width) : String(defaults.width);
+    $('material-height').value = existing ? String(existing.height) : String(defaults.height);
+    $('material-opacity').value = existing ? String(existing.opacity) : '1';
+    $('material-z').value = existing ? String(existing.z) : String(segment.materials.length);
+    $('material-msg').textContent = '';
+    $('material-msg').className = 'form-msg bad';
+    openDialog('dialog-material');
+    translateTree($('dialog-material'));
+    $('material-name').focus();
+  }
+
+  async function handleMaterialSubmit(event) {
+    event.preventDefault();
+    const msg = $('material-msg');
+    msg.textContent = '';
+    const state = app.editingMaterial;
+    const program = currentProgram();
+    if (!state || !program) return;
+    const name = $('material-name').value.trim();
+    if (!name) { msg.textContent = 'Material name is required.'; return; }
+    const num = (id, min, max, label) => {
+      const value = Number($(id).value);
+      if (!Number.isFinite(value) || value < min || value > max) {
+        msg.textContent = `${label} must be a number in ${min}..${max}.`;
+        $(id).focus();
+        return null;
+      }
+      return value;
+    };
+    const x = num('material-x', 0, 100, 'X');
+    if (x === null) return;
+    const y = num('material-y', 0, 100, 'Y');
+    if (y === null) return;
+    const width = num('material-width', 1, 100, 'Width');
+    if (width === null) return;
+    const height = num('material-height', 1, 100, 'Height');
+    if (height === null) return;
+    const opacity = num('material-opacity', 0, 1, 'Opacity');
+    if (opacity === null) return;
+    const z = num('material-z', 0, 999, 'Z-order');
+    if (z === null) return;
+    if (x + width > 100.01 || y + height > 100.01) {
+      msg.textContent = 'Layer must fit inside the 16:9 stage (X + Width ≤ 100 and Y + Height ≤ 100).';
+      return;
+    }
+    const material = {
+      ...(state.mi !== null && structuredRenditions(program)[state.ri].segments[state.si].materials[state.mi]
+        ? structuredRenditions(program)[state.ri].segments[state.si].materials[state.mi]
+        : {}),
+      name,
+      kind: $('material-kind').value,
+      resource: $('material-resource').value.trim(),
+      label: $('material-label').value.trim(),
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      width: Math.round(width * 10) / 10,
+      height: Math.round(height * 10) / 10,
+      opacity: Math.round(opacity * 100) / 100,
+      z: Math.round(z),
+    };
+    const renditions = structuredRenditions(program);
+    const segment = renditions[state.ri] && renditions[state.ri].segments[state.si];
+    if (!segment) { msg.textContent = 'Segment no longer exists.'; return; }
+    if (state.mi === null || state.mi === undefined) {
+      segment.materials.push(material);
+      app.depth.material = segment.materials.length - 1;
+    } else if (segment.materials[state.mi]) {
+      segment.materials[state.mi] = material;
+    } else {
+      msg.textContent = 'Material no longer exists.';
+      return;
+    }
+    const save = $('material-save');
+    save.disabled = true;
+    try {
+      const updated = await saveProgramRenditions(program, renditions, `Material ${name} saved.`);
+      if (updated) closeDialog('dialog-material');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  function openTriggerDialog() {
+    const program = currentProgram();
+    if (!program) return;
+    const renditions = structuredRenditions(program);
+    const depth = depthSelection(program, renditions);
+    const segment = depth.rendition >= 0 && depth.segment >= 0 ? renditions[depth.rendition].segments[depth.segment] : null;
+    if (!segment) { toast('Select a segment first.', 'error'); return; }
+    app.editingConditions = { programId: program.id, ri: depth.rendition, si: depth.segment };
+    const fill = (prefix, condition) => {
+      const c = normalizeConditionValue(condition);
+      const select = $(`trigger-${prefix}-type`);
+      const known = ['manual', 'time', 'gpio', 'audio_level', 'playlist_end', 'webhook', 'custom'];
+      if (!known.includes(c.type) && !select.querySelector(`option[value="${c.type.replace(/"/g, '')}"]`)) {
+        select.append(el('option', { value: c.type }, c.type));
+      }
+      select.value = c.type;
+      $(`trigger-${prefix}-value`).value = c.value;
+      $(`trigger-${prefix}-offset`).value = String(c.offset_ms);
+    };
+    fill('start', segment.start_condition);
+    fill('end', segment.end_condition);
+    $('trigger-msg').textContent = '';
+    $('trigger-msg').className = 'form-msg bad';
+    $('dialog-trigger-title').textContent = 'Trigger Conditions';
+    openDialog('dialog-trigger-conditions');
+    translateTree($('dialog-trigger-conditions'));
+  }
+
+  async function saveTriggerConditions() {
+    const msg = $('trigger-msg');
+    msg.textContent = '';
+    const state = app.editingConditions;
+    const program = currentProgram();
+    if (!state || !program) return;
+    const read = (prefix) => {
+      const offset = Number($(`trigger-${prefix}-offset`).value);
+      return { type: $(`trigger-${prefix}-type`).value, value: $(`trigger-${prefix}-value`).value.trim(), offset_ms: Number.isFinite(offset) ? Math.round(offset) : 0 };
+    };
+    const start = read('start');
+    const end = read('end');
+    if ((start.type === 'time' || start.type === 'audio_level' || start.type === 'gpio') && !start.value && start.type !== 'time' && start.type !== 'audio_level') {
+      msg.textContent = 'Start value is required for this condition type.';
+      return;
+    }
+    const button = $('trigger-save');
+    button.disabled = true;
+    try {
+      const reply = await fetchJson(`/api/programs/${program.id}/renditions/${state.ri}/segments/${state.si}/conditions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ start, end }),
+      });
+      if (reply && reply.program) replaceProgramLocal(reply.program);
+      closeDialog('dialog-trigger-conditions');
+      toast('Trigger conditions saved.', 'ok');
+      renderPrograms(true);
+      refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Trigger conditions failed — ${err.message}`, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function moveRendition(program, ri, delta) {
+    const target = ri + delta;
+    const renditions = structuredRenditions(program);
+    if (target < 0 || target >= renditions.length) return;
+    [renditions[ri], renditions[target]] = [renditions[target], renditions[ri]];
+    if (app.depth.rendition === ri) app.depth.rendition = target;
+    else if (app.depth.rendition === target) app.depth.rendition = ri;
+    await saveProgramRenditions(program, renditions, 'Rendition order saved.');
+  }
+
+  async function copyRendition(program, ri) {
+    const renditions = structuredRenditions(program);
+    if (!renditions[ri]) return;
+    const clone = JSON.parse(JSON.stringify(renditions[ri]));
+    clone.name = `${clone.name} copy`.slice(0, 120);
+    renditions.splice(ri + 1, 0, clone);
+    app.depth.rendition = ri + 1;
+    app.depth.segment = 0;
+    app.depth.material = 0;
+    await saveProgramRenditions(program, renditions, `Rendition ${clone.name} copied.`);
+  }
+
+  async function removeRendition(program, ri) {
+    const renditions = structuredRenditions(program);
+    if (!renditions[ri]) return;
+    const removed = renditions.splice(ri, 1)[0];
+    clampDepth(renditions);
+    await saveProgramRenditions(program, renditions, `Rendition ${removed.name} removed.`);
+  }
+
+  async function moveSegment(program, ri, si, delta) {
+    const renditions = structuredRenditions(program);
+    const segments = renditions[ri] && renditions[ri].segments;
+    if (!segments) return;
+    const target = si + delta;
+    if (target < 0 || target >= segments.length) return;
+    [segments[si], segments[target]] = [segments[target], segments[si]];
+    if (app.depth.rendition === ri) {
+      if (app.depth.segment === si) app.depth.segment = target;
+      else if (app.depth.segment === target) app.depth.segment = si;
+    }
+    await saveProgramRenditions(program, renditions, 'Segment order saved.');
+  }
+
+  async function removeSegment(program, ri, si) {
+    const renditions = structuredRenditions(program);
+    const segments = renditions[ri] && renditions[ri].segments;
+    if (!segments || !segments[si]) return;
+    const removed = segments.splice(si, 1)[0];
+    clampDepth(renditions);
+    await saveProgramRenditions(program, renditions, `Segment ${removed.name} removed.`);
+  }
+
+  async function makeSegmentActive(program, ri, si) {
+    const renditions = structuredRenditions(program);
+    let found = false;
+    for (const rendition of renditions) {
+      for (const segment of rendition.segments) {
+        const active = rendition === renditions[ri] && segment === renditions[ri].segments[si];
+        segment.active = active;
+        if (active) found = true;
+      }
+    }
+    if (!found) return;
+    app.depth.rendition = ri;
+    app.depth.segment = si;
+    await saveProgramRenditions(program, renditions, 'Active segment updated.');
+  }
+
+  async function moveMaterial(program, ri, si, mi, delta) {
+    const renditions = structuredRenditions(program);
+    const materials = renditions[ri] && renditions[ri].segments[si] && renditions[ri].segments[si].materials;
+    if (!materials) return;
+    const target = mi + delta;
+    if (target < 0 || target >= materials.length) return;
+    [materials[mi], materials[target]] = [materials[target], materials[mi]];
+    if (app.depth.rendition === ri && app.depth.segment === si) {
+      if (app.depth.material === mi) app.depth.material = target;
+      else if (app.depth.material === target) app.depth.material = mi;
+    }
+    await saveProgramRenditions(program, renditions, 'Material order saved.');
+  }
+
+  async function duplicateMaterial(program, ri, si, mi) {
+    const renditions = structuredRenditions(program);
+    const segment = renditions[ri] && renditions[ri].segments[si];
+    if (!segment || !segment.materials[mi]) return;
+    const clone = JSON.parse(JSON.stringify(segment.materials[mi]));
+    clone.name = `${clone.name} copy`.slice(0, 120);
+    clone.x = Math.min(100 - clone.width, clone.x + 3);
+    clone.y = Math.min(100 - clone.height, clone.y + 3);
+    clone.z = segment.materials.length;
+    segment.materials.splice(mi + 1, 0, clone);
+    app.depth.rendition = ri;
+    app.depth.segment = si;
+    app.depth.material = mi + 1;
+    await saveProgramRenditions(program, renditions, `Material ${clone.name} duplicated.`);
+  }
+
+  async function removeMaterial(program, ri, si, mi) {
+    const renditions = structuredRenditions(program);
+    const segment = renditions[ri] && renditions[ri].segments[si];
+    if (!segment || !segment.materials[mi]) return;
+    const removed = segment.materials.splice(mi, 1)[0];
+    clampDepth(renditions);
+    await saveProgramRenditions(program, renditions, `Material ${removed.name} removed.`);
+  }
+
+  /* ---------- Resource Browser (backed by GET /api/assets) ---------- */
+
+  function resourceKindOf(name) {
+    const lower = String(name || '').toLowerCase();
+    if (/\.(png|jpe?g|gif|webp|bmp|svg|ico|tiff?)$/.test(lower)) return 'image';
+    if (/\.(mp4|mov|mkv|webm|avi|m4v|ts|m2ts|mxf)$/.test(lower)) return 'video';
+    if (/\.(mp3|wav|aac|flac|ogg|m4a|ac3|opus)$/.test(lower)) return 'audio';
+    return 'text';
+  }
+
+  function resourceMatches(resource, kind, query) {
+    if (kind !== 'all' && kind !== 'text' && resourceKindOf(resource.name) !== kind) return false;
+    if (kind === 'text' && resourceKindOf(resource.name) !== 'text') return false;
+    if (query && !String(resource.name || '').toLowerCase().includes(query.toLowerCase())) return false;
+    return true;
+  }
+
+  function openResourceBrowser(onSelect, current) {
+    app.resourceTarget = typeof onSelect === 'function' ? onSelect : null;
+    app.resourceSelection = current || '';
+    const input = document.querySelector('#dialog-resource-browser #resource-browser-filter');
+    if (input) input.value = app.resourceQuery || '';
+    const kind = document.querySelector('#dialog-resource-browser #resource-browser-kind');
+    if (kind) kind.value = app.resourceKindFilter || 'all';
+    $('resource-browser-msg').textContent = '';
+    $('resource-browser-msg').className = 'form-msg';
+    renderResourceBrowser();
+    openDialog('dialog-resource-browser');
+    translateTree($('dialog-resource-browser'));
+  }
+
+  function renderResourceBrowser() {
+    const kind = app.resourceKindFilter || 'all';
+    $('resource-browser-path').textContent = `/assets/${kind}`;
+    const list = $('resource-browser-list');
+    const preview = $('resource-browser-preview');
+    const resources = Array.isArray(app.assets) ? app.assets : [];
+    const filtered = resources.filter((resource) => resource && resourceMatches(resource, kind, app.resourceQuery || ''));
+    if (!app.assetsLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, app.assetsError || 'Resource library unavailable.'));
+    } else if (!filtered.length) {
+      list.replaceChildren(el('li', { class: 'entity-note' }, resources.length ? 'No resources match this filter.' : 'No resources yet. Use Upload Asset to add files to /api/assets.'));
+    } else {
+      list.replaceChildren(...filtered.map((resource) => {
+        const name = String(resource.name ?? '');
+        const rkind = resourceKindOf(name);
+        const selected = app.resourceSelection === name;
+        return el('li', {},
+          el('button', {
+            type: 'button',
+            class: `resource-item${selected ? ' is-selected' : ''}`,
+            'data-resource-name': name,
+            'aria-pressed': selected ? 'true' : 'false',
+            title: `Preview resource ${name}`,
+            onclick: () => {
+              app.resourceSelection = name;
+              renderResourceBrowser();
+            },
+          },
+            el('span', { class: 'resource-icon', 'aria-hidden': 'true', text: rkind === 'image' ? '▣' : (rkind === 'video' ? '▶' : (rkind === 'audio' ? '♪' : '≡')) }),
+            el('span', { class: 'entity-name', text: name }),
+            el('span', { class: 'resource-meta', text: `${rkind} · ${Number(resource.size) || 0} bytes` })));
+      }));
+    }
+    const selectedResource = resources.find((resource) => resource && resource.name === app.resourceSelection);
+    if (!selectedResource) {
+      preview.replaceChildren(
+        el('strong', { text: 'No resource selected' }),
+        el('p', { class: 'note', text: 'Select a file to preview its metadata. Selecting a resource fills the material Resource field.' }));
+      return;
+    }
+    const name = String(selectedResource.name ?? '');
+    const rkind = resourceKindOf(name);
+    const nodes = [
+      el('strong', { text: name }),
+      el('dl', { class: 'kv compact' },
+        el('dt', { text: 'Kind' }), el('dd', { text: rkind }),
+        el('dt', { text: 'Size' }), el('dd', { text: `${Number(selectedResource.size) || 0} bytes` }),
+        el('dt', { text: 'Origin' }), el('dd', {}, el('code', { text: 'GET /api/assets' }))),
+      el('p', { class: 'note', text: 'Asset metadata is listed from the asset store; bytes are not streamed by this preview.' }),
+    ];
+    preview.replaceChildren(...nodes);
+  }
+
+  function handleResourceSelect() {
+    const name = app.resourceSelection;
+    if (!name) {
+      $('resource-browser-msg').textContent = 'Select a resource first.';
+      $('resource-browser-msg').className = 'form-msg bad';
+      return;
+    }
+    const callback = app.resourceTarget;
+    closeDialog('dialog-resource-browser');
+    if (callback) callback(name);
+    toast(`Resource ${name} selected.`, 'ok');
   }
 
   /* ---------- Assets ---------- */
@@ -1640,128 +3112,631 @@
     }
   }
 
-  /* ---------- Encoders (live workers + stream/channel list) ---------- */
+  /* ---------- Encoders (encoders, validated streams, live workers) ---------- */
+
+  const VIDEO_PROFILES = {
+    h264: ['baseline', 'main', 'high'],
+    hevc: ['main', 'main10'],
+    av1: ['main', 'main10'],
+    none: [],
+  };
+
+  function codecLabel(codec) {
+    return { h264: 'H.264', hevc: 'HEVC', av1: 'AV1', none: 'None' }[codec] || String(codec || '—');
+  }
+
+  function audioCodecLabel(codec) {
+    return { aac: 'AAC', opus: 'Opus', mp3: 'MP3', ac3: 'AC-3', none: 'None' }[codec] || String(codec || '—');
+  }
+
+  function currentEncoder() {
+    return app.encoders.find((encoder) => encoder && encoder.id === app.selectedEncoder) || null;
+  }
+
+  function replaceEncoderLocal(encoder) {
+    if (!encoder || !Number.isInteger(encoder.id)) return;
+    const index = app.encoders.findIndex((item) => item && item.id === encoder.id);
+    if (index >= 0) app.encoders[index] = encoder;
+    else app.encoders.push(encoder);
+    app.sig.encoders = '';
+  }
+
+  function streamVideoText(stream) {
+    if (stream.video_codec === 'none') return 'Audio only';
+    return `${codecLabel(stream.video_codec)} ${stream.video_profile || ''} · ${stream.width}×${stream.height} @ ${stream.framerate} fps`;
+  }
+
+  function streamVideoDetail(stream) {
+    if (stream.video_codec === 'none') return '—';
+    return `${Number(stream.video_bitrate_kbps) || 0} kbps ${String(stream.rate_control || '').toUpperCase()} · GOP ${stream.keyframe_interval}`;
+  }
+
+  function streamAudioText(stream) {
+    if (stream.audio_codec === 'none') return 'No audio';
+    return `${audioCodecLabel(stream.audio_codec)} · ${Number(stream.audio_bitrate_kbps) || 0} kbps · ${Number(stream.audio_sample_rate) || 0} Hz · ${stream.audio_channels} ch`;
+  }
 
   function selectEncoder(id) {
     if (!Number.isInteger(id) || app.selectedEncoder === id) return;
     app.selectedEncoder = id;
+    hideStreamMenu();
     renderEncoders(true);
   }
 
-  function openChannelFromStream(id) {
-    if (!Number.isInteger(id)) return;
-    app.selectedChannel = id;
-    app.channelActionMsg = null;
-    if (location.hash === '#/live/channels') {
-      renderChannels(true);
-    } else {
-      location.hash = '#/live/channels';
+  function hideStreamMenu() {
+    const menu = $('encoder-stream-menu');
+    if (menu) menu.hidden = true;
+    const button = $('encoder-add-stream');
+    if (button) button.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderStreamPresetMenu() {
+    const menu = $('encoder-stream-menu');
+    if (!menu) return;
+    const items = [];
+    items.push(el('div', { class: 'menu-group', text: 'Add from preset' }));
+    for (const preset of app.presets) {
+      items.push(el('button', {
+        class: 'menu-item',
+        type: 'button',
+        role: 'menuitem',
+        'data-add-preset': String(preset.name || ''),
+        title: `Add preset ${preset.name}`,
+      },
+        el('strong', { text: String(preset.name || 'Preset') }),
+        el('small', { text: `${streamVideoText(preset)} · ${streamAudioText(preset)}` })));
     }
+    items.push(el('div', { class: 'menu-sep', role: 'separator' }));
+    items.push(el('button', {
+      class: 'menu-item',
+      type: 'button',
+      role: 'menuitem',
+      'data-stream-action': 'custom',
+      title: 'Create a custom stream.',
+    }, 'Custom Stream', el('small', { text: 'Pick codecs, resolution, bitrate and audio by hand.' })));
+    items.push(el('button', {
+      class: 'menu-item',
+      type: 'button',
+      role: 'menuitem',
+      'data-stream-action': 'all',
+      title: 'Add all presets.',
+    }, 'All Presets', el('small', { text: 'Add every built-in preset as a stream on this encoder.' })));
+    menu.replaceChildren(...items);
   }
 
   function renderEncoders(force = false) {
-    if (app.channelsLoaded) {
-      if (app.channels.length === 0) app.selectedEncoder = null;
-      else if (app.selectedEncoder === null || !app.channels.some((channel) => channel && channel.id === app.selectedEncoder)) {
-        app.selectedEncoder = app.channels[0].id;
+    if (app.encodersLoaded) {
+      if (app.encoders.length === 0) app.selectedEncoder = null;
+      else if (app.selectedEncoder === null || !app.encoders.some((encoder) => encoder && encoder.id === app.selectedEncoder)) {
+        app.selectedEncoder = app.encoders[0].id;
       }
     }
     const sig = JSON.stringify({
-      loaded: app.channelsLoaded,
-      error: app.channelError,
-      channels: app.channels,
-      workersLoaded: app.workersLoaded,
-      workers: app.workers,
+      loaded: app.encodersLoaded,
+      error: app.encodersError,
+      encoders: app.encoders,
+      presets: app.presets,
       selected: app.selectedEncoder,
     });
     if (!force && sig === app.sig.encoders) return;
     app.sig.encoders = sig;
 
+    const pill = $('encoders-pill');
+    if (pill) pill.textContent = app.encodersLoaded ? `Live · ${app.encoders.length} encoder${app.encoders.length === 1 ? '' : 's'}` : 'unavailable';
+
     const list = $('encoder-list');
     const empty = $('encoder-list-empty');
-    if (!app.channelsLoaded) {
-      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Streams unavailable — ${app.channelError || 'the service did not answer.'}`));
+    if (!app.encodersLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Encoders unavailable — ${app.encodersError || 'the service did not answer.'}`));
       empty.hidden = true;
-    } else if (app.channels.length === 0) {
+    } else if (app.encoders.length === 0) {
       list.replaceChildren();
       empty.hidden = false;
     } else {
       empty.hidden = true;
-      list.replaceChildren(...app.channels.map((channel) => {
-        const state = typeof channel.state === 'string' ? channel.state : 'Unknown';
-        const selected = channel.id === app.selectedEncoder;
+      list.replaceChildren(...app.encoders.map((encoder) => {
+        const selected = encoder.id === app.selectedEncoder;
+        const streams = Array.isArray(encoder.streams) ? encoder.streams : [];
         return el('li', {},
           el('button', {
             type: 'button',
             class: `entity-item${selected ? ' is-selected' : ''}`,
-            'data-encoder-id': String(channel.id),
+            'data-encoder-id': String(encoder.id),
             'aria-pressed': selected ? 'true' : 'false',
-            title: `View encoder stream #${channel.id}`,
+            title: `View encoder #${encoder.id}`,
           },
             el('span', { class: 'entity-row' },
-              el('span', { class: 'chan-id', text: `#${channel.id}` }),
-              el('span', { class: 'entity-name', text: String(channel.name ?? '') }),
-              el('span', { class: `badge badge-${stateClass(state)}`, text: state })),
-            el('span', { class: 'entity-sub', text: String(channel.source ?? '') })));
+              el('span', { class: 'chan-id', text: `#${encoder.id}` }),
+              el('span', { class: 'entity-name', text: String(encoder.name ?? '') }),
+              el('span', { class: 'entity-meta', text: `${streams.length} stream${streams.length === 1 ? '' : 's'}` })),
+            el('span', { class: 'entity-sub', text: `type: ${String(encoder.encoder_type || 'software')}` })));
       }));
     }
 
-    const selected = app.channels.find((channel) => channel && channel.id === app.selectedEncoder) || null;
+    const encoder = currentEncoder();
     const detail = $('encoder-detail-kv');
-    if (!selected) {
-      detail.replaceChildren(el('dd', { class: 'kv-empty' }, app.channelsLoaded ? 'No stream selected.' : 'Channel data unavailable.'));
+    for (const id of ['encoder-edit-button', 'encoder-copy-button', 'encoder-remove-button']) $(id).disabled = !encoder;
+    if (!encoder) {
+      detail.replaceChildren(el('dd', { class: 'kv-empty' }, app.encodersLoaded ? 'No encoder selected. Use + to add one.' : 'Encoders unavailable.'));
     } else {
-      const workers = selected.workers && typeof selected.workers === 'object' ? selected.workers : {};
-      const running = ['program', 'encode', 'preview'].filter((key) => workers[key]).length;
+      const streams = Array.isArray(encoder.streams) ? encoder.streams : [];
+      const videoStreams = streams.filter((stream) => stream.video_codec !== 'none').length;
+      const audioOnly = streams.filter((stream) => stream.video_codec === 'none').length;
       const rows = [
-        ['Stream', `#${selected.id} · ${String(selected.name ?? '')}`],
-        ['Source', String(selected.source ?? '—')],
-        ['Program', String(selected.program || '—')],
-        ['Video stream', String(selected.video_stream || '—')],
-        ['Audio stream', String(selected.audio_stream || '—')],
-        ['Description', String(selected.description || '—')],
-        ['State', String(selected.state ?? '—')],
-        ['Workers', `${running}/3 running`],
+        ['Encoder', `#${encoder.id} · ${String(encoder.name ?? '')}`],
+        ['Type', String(encoder.encoder_type || 'software')],
+        ['Streams', String(streams.length)],
+        ['Video streams', String(videoStreams)],
+        ['Audio-only streams', String(audioOnly)],
+        ['Built-in presets', String(app.presets.length)],
       ];
       const frag = [];
       for (const [term, value] of rows) frag.push(el('dt', { text: term }), el('dd', {}, el('code', { text: value })));
       detail.replaceChildren(...frag);
     }
 
-    const body = $('encoder-streams-body');
-    if (!app.channelsLoaded) {
-      body.replaceChildren(el('tr', { class: 'empty-row' }, el('td', { colspan: '5' }, app.channelError || 'Channels unavailable.')));
-    } else if (app.channels.length === 0) {
-      body.replaceChildren(el('tr', { class: 'empty-row' },
+    const streamPill = $('encoders-streams-pill');
+    const tableBody = $('encoder-streams-body');
+    if (!encoder) {
+      streamPill.textContent = app.encodersLoaded ? 'no encoder' : 'unavailable';
+      streamPill.className = 'pill pill-quiet';
+      tableBody.replaceChildren(el('tr', { class: 'empty-row' },
         el('td', { colspan: '5' },
-          el('strong', { text: 'No streams yet' }),
-          ' Use Add a new stream. to create a channel; it appears here with its worker state.')));
+          el('strong', { text: app.encodersLoaded ? 'No encoder selected' : 'Encoders unavailable' }),
+          app.encodersLoaded ? ' Add an encoder with +, then add streams from a preset, as a custom stream or all presets.' : ` ${app.encodersError || ''}`)));
     } else {
-      body.replaceChildren(...app.channels.map((channel) => {
-        const state = typeof channel.state === 'string' ? channel.state : 'Unknown';
-        const actions = el('td', { class: 'col-actions' });
-        actions.append(
-          el('button', {
-            class: 'btn btn-sm',
-            type: 'button',
-            title: `Open channel #${channel.id}`,
-            onclick: () => openChannelFromStream(channel.id),
-          }, 'Open'),
-          ' ',
-          el('button', {
-            class: 'btn btn-sm',
-            type: 'button',
-            title: `Configure channel #${channel.id}`,
-            onclick: () => openChannelDialog('edit', channel),
-          }, 'Configure'),
-        );
-        return el('tr', {},
-          el('td', {}, el('span', { class: 'chan-id', text: `#${channel.id}` }), ' ', String(channel.name ?? '')),
-          el('td', {}, el('code', { text: String(channel.source ?? '') })),
-          el('td', { text: String(channel.program || '—') }),
-          el('td', {}, el('span', { class: `badge badge-${stateClass(state)}`, text: state })),
-          actions);
-      }));
+      const streams = Array.isArray(encoder.streams) ? encoder.streams : [];
+      streamPill.textContent = `${streams.length} stream${streams.length === 1 ? '' : 's'}`;
+      streamPill.className = 'pill pill-ok';
+      if (!streams.length) {
+        tableBody.replaceChildren(el('tr', { class: 'empty-row' },
+          el('td', { colspan: '5' },
+            el('strong', { text: 'No streams yet' }),
+            ' Use Add a new stream. to add a preset, a custom stream or all presets.')));
+      } else {
+        tableBody.replaceChildren(...streams.map((stream) => el('tr', {},
+          el('td', {},
+            el('strong', { text: String(stream.name ?? '') }),
+            stream.preset ? el('span', { class: 'pill pill-quiet', text: String(stream.preset), title: 'Added from preset' }) : null),
+          el('td', {},
+            el('span', { text: streamVideoText(stream) }),
+            el('span', { class: 'entity-sub', text: streamVideoDetail(stream) })),
+          el('td', { text: streamAudioText(stream) }),
+          el('td', {},
+            el('span', { class: 'pill pill-quiet', text: stream.preset ? 'preset' : 'custom' }),
+            el('span', { class: 'entity-sub', text: `keyframe ${stream.keyframe_interval || 0}` })),
+          el('td', { class: 'col-actions' },
+            el('button', {
+              class: 'btn btn-sm', type: 'button', title: 'Edit Stream',
+              onclick: () => openStreamDialog(encoder, stream),
+            }, 'Edit'),
+            ' ',
+            el('button', {
+              class: 'btn btn-sm', type: 'button', title: 'Duplicate this stream.',
+              onclick: () => duplicateStream(encoder, stream),
+            }, 'Duplicate'),
+            ' ',
+            el('button', {
+              class: 'btn btn-sm btn-danger', type: 'button', title: 'Remove this stream.',
+              onclick: () => removeStream(encoder, stream),
+            }, 'Remove')))));
+      }
+    }
+    const addButton = $('encoder-add-stream');
+    if (addButton) addButton.disabled = !encoder;
+    const customButton = $('encoder-custom-stream');
+    if (customButton) customButton.disabled = !encoder;
+    renderStreamPresetMenu();
+    translateScreen('encoders');
+  }
+
+  function openEncoderDialog(encoder) {
+    const editing = Boolean(encoder);
+    app.editingEncoder = editing ? encoder.id : null;
+    $('dialog-encoder-title').textContent = editing ? 'Edit Encoder' : 'Configure Encoder';
+    $('encoder-dialog-name').value = editing ? String(encoder.name ?? '') : '';
+    $('encoder-dialog-type').value = editing && ['software', 'hardware', 'custom'].includes(encoder.encoder_type) ? encoder.encoder_type : 'software';
+    $('encoder-dialog-msg').textContent = '';
+    $('encoder-dialog-msg').className = 'form-msg bad';
+    openDialog('dialog-encoder');
+    translateTree($('dialog-encoder'));
+    $('encoder-dialog-name').focus();
+  }
+
+  async function handleEncoderSubmit(event) {
+    event.preventDefault();
+    const msg = $('encoder-dialog-msg');
+    msg.textContent = '';
+    const name = $('encoder-dialog-name').value.trim();
+    const encoderType = $('encoder-dialog-type').value;
+    if (!name) { msg.textContent = 'Encoder name is required.'; $('encoder-dialog-name').focus(); return; }
+    if (!['software', 'hardware', 'custom'].includes(encoderType)) { msg.textContent = 'Choose a valid encoder type.'; return; }
+    const editing = Number.isInteger(app.editingEncoder);
+    const save = $('encoder-dialog-save');
+    save.disabled = true;
+    try {
+      const reply = editing
+        ? await fetchJson(`/api/encoders/${app.editingEncoder}`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, encoder_type: encoderType }),
+          })
+        : await fetchJson('/api/encoders', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, encoder_type: encoderType }),
+          });
+      const encoder = reply && reply.encoder ? reply.encoder : null;
+      const id = editing ? app.editingEncoder : (reply && reply.id);
+      if (encoder) replaceEncoderLocal(encoder);
+      if (Number.isInteger(id)) app.selectedEncoder = id;
+      closeDialog('dialog-encoder');
+      toast(editing ? `Encoder #${id} updated.` : `Encoder #${id} added.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Encoder save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  async function copySelectedEncoder() {
+    const encoder = currentEncoder();
+    if (!encoder) return;
+    try {
+      const reply = await fetchJson(`/api/encoders/${encoder.id}/copy`, { method: 'POST' });
+      if (reply && reply.encoder) replaceEncoderLocal(reply.encoder);
+      if (reply && Number.isInteger(reply.id)) app.selectedEncoder = reply.id;
+      toast(`Encoder #${encoder.id} copied to #${reply && reply.id}.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Copy encoder failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function removeSelectedEncoder() {
+    const encoder = currentEncoder();
+    if (!encoder) return;
+    try {
+      await fetchJson(`/api/encoders/${encoder.id}`, { method: 'DELETE' });
+      app.encoders = app.encoders.filter((item) => item && item.id !== encoder.id);
+      app.selectedEncoder = null;
+      app.sig.encoders = '';
+      toast(`Encoder #${encoder.id} removed.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove encoder failed — ${err.message}`, 'error');
+    }
+  }
+
+  function populateStreamProfiles(codec, selected) {
+    const select = $('stream-video-profile');
+    const profiles = VIDEO_PROFILES[codec] || [];
+    select.replaceChildren(...profiles.map((profile) => el('option', { value: profile }, profile)));
+    if (selected && profiles.includes(selected)) select.value = selected;
+    else if (profiles.length) select.value = profiles[profiles.length - 1];
+  }
+
+  function syncStreamCodecFields(keepProfile) {
+    const videoCodec = $('stream-video-codec').value;
+    populateStreamProfiles(videoCodec, keepProfile);
+    for (const field of document.querySelectorAll('#stream-video-fields .field')) {
+      const label = field.querySelector('label');
+      if (label && label.textContent.trim().startsWith('Video codec')) continue;
+      field.hidden = videoCodec === 'none';
+    }
+    const audioCodec = $('stream-audio-codec').value;
+    for (const field of document.querySelectorAll('#stream-audio-fields .field')) {
+      const label = field.querySelector('label');
+      if (label && label.textContent.trim().startsWith('Audio codec')) continue;
+      field.hidden = audioCodec === 'none';
+    }
+  }
+
+  function openStreamDialog(encoder, stream) {
+    if (!encoder) { toast('Select an encoder first.', 'error'); return; }
+    const editing = Boolean(stream);
+    app.editingStream = { encoderId: encoder.id, streamId: editing ? stream.id : null, preset: editing && stream.preset ? stream.preset : null };
+    const s = stream || {
+      name: '', video_codec: 'h264', video_profile: 'high', width: 1920, height: 1080, framerate: 30,
+      video_bitrate_kbps: 6000, rate_control: 'cbr', keyframe_interval: 60,
+      audio_codec: 'aac', audio_bitrate_kbps: 128, audio_sample_rate: 48000, audio_channels: 2,
+    };
+    $('dialog-stream-title').textContent = editing ? 'Edit Stream' : 'Configure Stream';
+    $('stream-preset-note').textContent = app.editingStream.preset
+      ? `Based on preset ${app.editingStream.preset}. Saving keeps this stream on encoder #${encoder.id}; validation runs on the server before anything is stored.`
+      : `Custom stream on encoder #${encoder.id}. H.264, HEVC or AV1 video with AAC, Opus, MP3 or AC-3 audio; every value is validated on the server.`;
+    $('stream-name').value = String(s.name ?? '');
+    $('stream-video-codec').value = VIDEO_PROFILES[s.video_codec] ? s.video_codec : (s.video_codec === 'none' ? 'none' : 'h264');
+    $('stream-width').value = String(Number.isFinite(Number(s.width)) && Number(s.width) > 0 ? s.width : 1920);
+    $('stream-height').value = String(Number.isFinite(Number(s.height)) && Number(s.height) > 0 ? s.height : 1080);
+    $('stream-framerate').value = String(Number.isFinite(Number(s.framerate)) && Number(s.framerate) > 0 ? s.framerate : 30);
+    $('stream-video-bitrate').value = String(Number.isFinite(Number(s.video_bitrate_kbps)) && Number(s.video_bitrate_kbps) > 0 ? s.video_bitrate_kbps : 4000);
+    $('stream-rate-control').value = ['cbr', 'vbr', 'crf'].includes(s.rate_control) ? s.rate_control : 'cbr';
+    $('stream-keyframe').value = String(Number.isFinite(Number(s.keyframe_interval)) && Number(s.keyframe_interval) > 0 ? s.keyframe_interval : 60);
+    $('stream-audio-codec').value = ['aac', 'opus', 'mp3', 'ac3', 'none'].includes(s.audio_codec) ? s.audio_codec : 'aac';
+    $('stream-audio-bitrate').value = String(Number.isFinite(Number(s.audio_bitrate_kbps)) && Number(s.audio_bitrate_kbps) > 0 ? s.audio_bitrate_kbps : 128);
+    const sampleRate = Number(s.audio_sample_rate);
+    $('stream-audio-sample-rate').value = [32000, 44100, 48000, 96000].includes(sampleRate) ? String(sampleRate) : '48000';
+    const channels = Number(s.audio_channels);
+    $('stream-audio-channels').value = [1, 2, 6, 8].includes(channels) ? String(channels) : '2';
+    syncStreamCodecFields(s.video_profile);
+    $('stream-msg').textContent = '';
+    $('stream-msg').className = 'form-msg bad';
+    openDialog('dialog-stream');
+    translateTree($('dialog-stream'));
+    $('stream-name').focus();
+  }
+
+  function collectStreamForm() {
+    const name = $('stream-name').value.trim();
+    if (!name) return { error: 'Stream name is required.' };
+    if (name.length > 120) return { error: 'Stream name must be at most 120 characters.' };
+    const videoCodec = $('stream-video-codec').value;
+    const audioCodec = $('stream-audio-codec').value;
+    const profiles = VIDEO_PROFILES[videoCodec] || [];
+    const payload = {
+      name,
+      video_codec: videoCodec,
+      video_profile: profiles.includes($('stream-video-profile').value) ? $('stream-video-profile').value : (profiles[profiles.length - 1] || ''),
+      width: Number($('stream-width').value),
+      height: Number($('stream-height').value),
+      framerate: Number($('stream-framerate').value),
+      video_bitrate_kbps: Number($('stream-video-bitrate').value),
+      rate_control: $('stream-rate-control').value,
+      keyframe_interval: Number($('stream-keyframe').value),
+      audio_codec: audioCodec,
+      audio_bitrate_kbps: Number($('stream-audio-bitrate').value),
+      audio_sample_rate: Number($('stream-audio-sample-rate').value),
+      audio_channels: Number($('stream-audio-channels').value),
+      preset: app.editingStream && app.editingStream.preset ? app.editingStream.preset : null,
+    };
+    if (videoCodec === 'none' && audioCodec === 'none') return { error: 'A stream needs a video codec, an audio codec, or both.' };
+    if (videoCodec !== 'none') {
+      if (!payload.video_profile) return { error: 'Choose a video profile for the selected codec.' };
+      if (!Number.isInteger(payload.width) || payload.width < 16 || payload.width > 7680 || payload.width % 2 !== 0) return { error: 'Width must be an even integer in 16..=7680.' };
+      if (!Number.isInteger(payload.height) || payload.height < 16 || payload.height > 4320 || payload.height % 2 !== 0) return { error: 'Height must be an even integer in 16..=4320.' };
+      if (!Number.isFinite(payload.framerate) || payload.framerate < 1 || payload.framerate > 120) return { error: 'Framerate must be in 1..=120.' };
+      if (!Number.isInteger(payload.video_bitrate_kbps) || payload.video_bitrate_kbps < 16 || payload.video_bitrate_kbps > 200000) return { error: 'Video bitrate must be an integer in 16..=200000 kbps.' };
+      if (!['cbr', 'vbr', 'crf'].includes(payload.rate_control)) return { error: 'Rate control must be CBR, VBR or CRF.' };
+      if (!Number.isInteger(payload.keyframe_interval) || payload.keyframe_interval < 1 || payload.keyframe_interval > 600) return { error: 'Keyframe interval must be an integer in 1..=600.' };
+    }
+    if (audioCodec !== 'none') {
+      if (!['aac', 'opus', 'mp3', 'ac3'].includes(audioCodec)) return { error: 'Choose a valid audio codec.' };
+      if (!Number.isInteger(payload.audio_bitrate_kbps) || payload.audio_bitrate_kbps < 32 || payload.audio_bitrate_kbps > 1024) return { error: 'Audio bitrate must be an integer in 32..=1024 kbps.' };
+      if (![32000, 44100, 48000, 96000].includes(payload.audio_sample_rate)) return { error: 'Audio sample rate must be 32000, 44100, 48000 or 96000 Hz.' };
+      if (![1, 2, 6, 8].includes(payload.audio_channels)) return { error: 'Audio channels must be 1, 2, 6 or 8.' };
+    }
+    return { payload };
+  }
+
+  async function handleStreamSubmit(event) {
+    event.preventDefault();
+    const msg = $('stream-msg');
+    msg.textContent = '';
+    const state = app.editingStream;
+    if (!state) return;
+    const collected = collectStreamForm();
+    if (collected.error) { msg.textContent = collected.error; return; }
+    const editing = Number.isInteger(state.streamId);
+    const save = $('stream-save');
+    save.disabled = true;
+    try {
+      const reply = editing
+        ? await fetchJson(`/api/encoders/${state.encoderId}/streams/${state.streamId}`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(collected.payload),
+          })
+        : await fetchJson(`/api/encoders/${state.encoderId}/streams`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(collected.payload),
+          });
+      if (reply && reply.encoder) replaceEncoderLocal(reply.encoder);
+      closeDialog('dialog-stream');
+      toast(editing ? `Stream ${collected.payload.name} updated.` : `Stream ${collected.payload.name} added.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Stream save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  async function addStreamFromPreset(preset) {
+    const encoder = currentEncoder();
+    if (!encoder) { toast('Add an encoder first.', 'error'); return; }
+    try {
+      const reply = await fetchJson(`/api/encoders/${encoder.id}/streams`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset }),
+      });
+      if (reply && reply.encoder) replaceEncoderLocal(reply.encoder);
+      hideStreamMenu();
+      const label = preset === '*' ? `${reply && Number.isInteger(reply.added) ? reply.added : app.presets.length} presets` : `preset ${preset}`;
+      toast(`Added ${label} to ${encoder.name}.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      hideStreamMenu();
+      toast(`Add stream failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function duplicateStream(encoder, stream) {
+    try {
+      const reply = await fetchJson(`/api/encoders/${encoder.id}/streams/${stream.id}/copy`, { method: 'POST' });
+      if (reply && reply.encoder) replaceEncoderLocal(reply.encoder);
+      toast(`Stream ${stream.name} duplicated.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Duplicate stream failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function removeStream(encoder, stream) {
+    try {
+      const reply = await fetchJson(`/api/encoders/${encoder.id}/streams/${stream.id}`, { method: 'DELETE' });
+      if (reply && reply.encoder) replaceEncoderLocal(reply.encoder);
+      toast(`Stream ${stream.name} removed.`, 'ok');
+      renderEncoders(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove stream failed — ${err.message}`, 'error');
+    }
+  }
+
+  /* ---------- Channels: captioning preview + /live/captions route screen ---------- */
+
+  function captionPreviewUrl(channelId, machine) {
+    const origin = location.origin || '';
+    return `${origin}/live/captions/${encodeURIComponent(machine || 'local')}/${channelId}`;
+  }
+
+  async function requestChannelPreview(channelId) {
+    const reply = await fetchJson(`/api/channels/${channelId}/preview`, { method: 'POST' });
+    return reply && reply.preview ? reply.preview : null;
+  }
+
+  function openCaptionPreviewDialog(channel) {
+    if (!channel) { toast('Select a channel first.', 'error'); return; }
+    app.captionPreviewChannelId = channel.id;
+    $('caption-preview-url').value = captionPreviewUrl(channel.id, 'local');
+    $('caption-preview-state').textContent = channel.captioning ? 'captioning enabled' : 'captioning disabled';
+    $('caption-preview-caption').textContent = channel.captioning
+      ? 'Press StartPreview to request the captioning preview.'
+      : 'Captioning is disabled on this channel. Enable it in Configure Channel to see cues.';
+    $('caption-preview-cue-list').replaceChildren();
+    $('caption-preview-msg').textContent = '';
+    $('caption-preview-msg').className = 'form-msg';
+    $('dialog-caption-preview-title').textContent = `Channel Captioning Preview · #${channel.id} ${String(channel.name ?? '')}`;
+    openDialog('dialog-caption-preview');
+    translateTree($('dialog-caption-preview'));
+  }
+
+  async function startDialogCaptionPreview() {
+    const id = app.captionPreviewChannelId;
+    const msg = $('caption-preview-msg');
+    const statePill = $('caption-preview-state');
+    if (!Number.isInteger(id)) return;
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    statePill.textContent = 'loading';
+    statePill.className = 'pill';
+    try {
+      const preview = await requestChannelPreview(id);
+      const cues = preview && Array.isArray(preview.captions) ? preview.captions : [];
+      $('caption-preview-url').value = `${location.origin || ''}${(preview && preview.path) || `/live/captions/local/${id}`}`;
+      statePill.textContent = preview && preview.captioning ? `previewing · ${cues.length} cue${cues.length === 1 ? '' : 's'}` : 'captioning disabled';
+      statePill.className = `pill ${preview && preview.captioning ? 'pill-ok' : 'pill-quiet'}`;
+      $('caption-preview-caption').textContent = cues.length ? String(cues[0].text ?? '') : (preview && preview.captioning ? 'Captioning is enabled; no cues yet.' : 'Captioning is disabled on this channel.');
+      $('caption-preview-cue-list').replaceChildren(...cues.map((cue) => el('li', {},
+        el('time', { text: `${(Number(cue.start_ms) || 0) / 1000}s – ${(Number(cue.end_ms) || 0) / 1000}s` }),
+        el('span', { text: String(cue.text ?? '') }))));
+    } catch (err) {
+      statePill.textContent = 'error';
+      statePill.className = 'pill pill-bad';
+      msg.textContent = `Preview failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Caption preview failed — ${err.message}`, 'error');
+    }
+  }
+
+  function stopCaptionPreview() {
+    if (app.captionTimer) {
+      clearInterval(app.captionTimer);
+      app.captionTimer = null;
+    }
+  }
+
+  async function showCaptionsScreen(machine, channelId) {
+    if (!app.session) { location.replace(SIGNIN_HASH); return; }
+    stopCaptionPreview();
+    app.view = 'captions';
+    app.screen = 'captions';
+    app.captionMuted = false;
+    closeMenus();
+    $('view-signin').hidden = true;
+    $('app-shell').hidden = false;
+    for (const link of document.querySelectorAll('.nav-link[data-route]')) {
+      link.classList.remove('is-active');
+      link.removeAttribute('aria-current');
+    }
+    for (const section of document.querySelectorAll('[data-screen]')) section.hidden = true;
+    $('screen-captions').hidden = false;
+    $('captions-route-label').textContent = `/live/captions/${machine}/${channelId}`;
+    $('captions-title').textContent = `Captions · Channel #${channelId}`;
+    $('captions-channel-pill').textContent = `Channel #${channelId}`;
+    $('captions-state').textContent = 'idle';
+    $('captions-state').className = 'pill pill-quiet';
+    $('captions-overlay').textContent = 'Press StartPreview to request the captioning preview.';
+    $('captions-cue-list').replaceChildren();
+    $('captions-msg').textContent = '';
+    $('captions-msg').className = 'form-msg';
+    $('captions-progress-bar').style.width = '0%';
+    $('captions-mute').textContent = 'Mute';
+    $('captions-mute').setAttribute('aria-pressed', 'false');
+    $('captions-mute').classList.remove('is-on');
+    app.captions = { machine, channelId, data: null, cues: [] };
+    document.title = `Captions · Channel #${channelId} · OpenCapture Stream`;
+    const channel = app.channels.find((item) => item && item.id === channelId);
+    if (channel) $('captions-streams').textContent = `${channel.video_stream || 'video-0'} · ${channel.audio_stream || 'audio-0'}`;
+    translateTree($('screen-captions'));
+    window.scrollTo(0, 0);
+    await startCaptionPreview();
+  }
+
+  async function startCaptionPreview() {
+    const state = app.captions;
+    if (!Number.isInteger(state.channelId)) return;
+    const channel = app.channels.find((item) => item && item.id === state.channelId);
+    const msg = $('captions-msg');
+    const statePill = $('captions-state');
+    stopCaptionPreview();
+    statePill.textContent = 'loading';
+    statePill.className = 'pill';
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    if (channel) $('captions-channel-pill').textContent = `Channel #${channel.id} · ${String(channel.name ?? '')}`;
+    try {
+      const preview = await requestChannelPreview(state.channelId);
+      if (app.view !== 'captions' || app.captions.channelId !== state.channelId) return;
+      app.captions.data = preview;
+      app.captions.cues = preview && Array.isArray(preview.captions) ? preview.captions : [];
+      const cues = app.captions.cues;
+      statePill.textContent = preview && preview.captioning ? (cues.length ? 'previewing' : 'captioning on') : 'captioning off';
+      statePill.className = `pill ${preview && preview.captioning ? 'pill-ok' : 'pill-quiet'}`;
+      $('captions-route-label').textContent = (preview && preview.path) || `/live/captions/${state.machine}/${state.channelId}`;
+      $('captions-streams').textContent = `${(preview && preview.video_stream) || 'video-0'} · ${(preview && preview.audio_stream) || 'audio-0'}`;
+      $('captions-cue-list').replaceChildren(...cues.map((cue, index) => el('li', { 'data-cue-index': String(index) },
+        el('time', { text: `${(Number(cue.start_ms) || 0) / 1000}s – ${(Number(cue.end_ms) || 0) / 1000}s` }),
+        el('span', { text: String(cue.text ?? '') }))));
+      if (!cues.length) {
+        $('captions-overlay').textContent = preview && preview.captioning ? 'Captioning is enabled; no caption cues returned yet.' : 'Captioning is disabled on this channel. Enable it in Configure Channel.';
+        $('captions-progress-bar').style.width = '0%';
+        return;
+      }
+      app.captionCueIndex = 0;
+      const cycle = () => {
+        const list = app.captions.cues;
+        if (!list.length) return;
+        const index = app.captionCueIndex % list.length;
+        const cue = list[index];
+        $('captions-overlay').textContent = String(cue.text ?? '');
+        for (const item of document.querySelectorAll('#captions-cue-list li')) item.classList.toggle('is-current', Number(item.dataset.cueIndex) === index);
+        const total = Math.max(Number(list[list.length - 1].end_ms) || 4000, 4000);
+        const elapsed = Number(cue.start_ms) || 0;
+        $('captions-progress-bar').style.width = `${Math.min(100, Math.round((elapsed / total) * 100))}%`;
+        app.captionCueIndex += 1;
+      };
+      cycle();
+      app.captionTimer = setInterval(cycle, 2500);
+    } catch (err) {
+      statePill.textContent = 'error';
+      statePill.className = 'pill pill-bad';
+      msg.textContent = `Preview failed: ${err.message}`;
+      msg.className = 'form-msg bad';
     }
   }
 
@@ -1937,11 +3912,29 @@
         const channel = app.channels.find((item) => item && item.id === schedule.channel_id);
         const channelName = channel ? String(channel.name ?? '') : `Channel #${schedule.channel_id}`;
         const note = typeof schedule.note === 'string' && schedule.note.trim() ? schedule.note : 'Channel activation';
+        const title = typeof schedule.title === 'string' && schedule.title.trim() ? schedule.title : note;
+        const endText = schedule.end_ms ? ` → ${formatScheduleTime(schedule.end_ms)}` : '';
         return el('li', { class: 'entity-item scheduled-item' },
           el('div', { class: 'scheduled-main' },
-            el('span', { class: 'entity-name', text: note }),
-            el('span', { class: 'entity-sub', text: `${formatScheduleTime(schedule.start_ms)} · ${channelName} (#${schedule.channel_id}) · schedule #${schedule.id}` })),
+            el('span', { class: 'entity-row' },
+              el('span', { class: 'entity-name', text: title }),
+              el('span', { class: 'pill pill-quiet', text: scheduleRecurrence(schedule) }),
+              schedule.fired ? el('span', { class: 'pill', text: 'fired' }) : null),
+            el('span', { class: 'entity-sub', text: `${formatScheduleTime(schedule.start_ms)}${endText} · ${channelName} (#${schedule.channel_id}) · schedule #${schedule.id}` }),
+            el('span', { class: 'entity-sub', text: scheduleEventSummary(schedule) })),
           el('div', { class: 'scheduled-actions' },
+            el('button', {
+              class: 'btn btn-sm',
+              type: 'button',
+              title: `Copy schedule #${schedule.id}`,
+              onclick: () => openEventDialog(schedule, true),
+            }, 'Copy'),
+            el('button', {
+              class: 'btn btn-sm',
+              type: 'button',
+              title: `Edit schedule #${schedule.id}`,
+              onclick: () => openEventDialog(schedule, false),
+            }, 'Edit'),
             el('button', {
               class: 'btn btn-sm btn-danger',
               type: 'button',
@@ -1953,6 +3946,7 @@
     scheduleChannelOptions($('schedule-channel'));
     scheduleChannelOptions($('event-channel'));
     if ($('dialog-schedule').open) renderCalendar();
+    if (currentLang() !== 'en') translateTree($('dialog-schedule'));
   }
 
   async function handleScheduleSubmit(event) {
@@ -2010,31 +4004,78 @@
     }
   }
 
-  function openEventDialog() {
+  function scheduleRecurrence(schedule) {
+    const rec = String(schedule && schedule.recurrence ? schedule.recurrence : 'once').toLowerCase();
+    return { once: 'Once', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' }[rec] || 'Once';
+  }
+
+  function scheduleEventSummary(schedule) {
+    const parts = [scheduleRecurrence(schedule)];
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    if (Array.isArray(schedule.weekdays) && schedule.weekdays.length) {
+      parts.push(schedule.weekdays.map((day) => days[Number(day)] || '?').join(', '));
+    }
+    if (schedule.time_start || schedule.time_end) {
+      parts.push(`event time ${schedule.time_start || '00:00'}–${schedule.time_end || '23:59'}`);
+    }
+    if (schedule.range_start_ms || schedule.range_end_ms) {
+      parts.push(`range ${schedule.range_start_ms ? dateKeyFromMs(schedule.range_start_ms) : '…'} → ${schedule.range_end_ms ? dateKeyFromMs(schedule.range_end_ms) : '…'}`);
+    }
+    if (schedule.end_ms) parts.push(`ends ${formatScheduleTime(schedule.end_ms)}`);
+    return parts.join(' · ');
+  }
+
+  function localDateTimeInput(ms) {
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return '';
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function openEventDialog(schedule, copy = false) {
     if (!app.calendarMonth) {
       const now = new Date();
       app.calendarMonth = new Date(now.getFullYear(), now.getMonth(), 1);
     }
+    const existing = schedule && schedule.start_ms ? schedule : null;
+    const editing = Boolean(existing && !copy);
+    app.editingScheduleId = editing ? existing.id : null;
     const selectedDate = $('schedule-date').value || app.selectedScheduleDate || todayDateKey();
-    scheduleChannelOptions($('event-channel'), app.selectedChannel);
+    scheduleChannelOptions($('event-channel'), existing ? existing.channel_id : app.selectedChannel);
     const now = new Date();
     const pad = (value) => String(value).padStart(2, '0');
     const localDateTime = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
     const startMs = parseLocalDateTimeMs(selectedDate, `${pad(now.getHours())}:${pad(now.getMinutes())}`);
-    const startValue = `${selectedDate}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    const endValue = localDateTime(new Date((Number.isFinite(startMs) ? startMs : now.getTime()) + 60 * 60 * 1000));
-    $('event-start').value = startValue;
-    $('event-end').value = endValue;
-    $('event-title').value = '';
-    $('event-schedule').value = 'Once';
-    for (const box of document.querySelectorAll('[data-event-weekday]')) box.checked = false;
-    $('event-time-start').value = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    $('event-time-end').value = `${pad((now.getHours() + 1) % 24)}:${pad(now.getMinutes())}`;
-    $('event-range-start').value = selectedDate;
-    const rangeEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30);
-    $('event-range-end').value = `${rangeEnd.getFullYear()}-${pad(rangeEnd.getMonth() + 1)}-${pad(rangeEnd.getDate())}`;
+    const defaultStartValue = `${selectedDate}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const defaultEndValue = localDateTime(new Date((Number.isFinite(startMs) ? startMs : now.getTime()) + 60 * 60 * 1000));
+    const rec = existing ? scheduleRecurrence(existing) : 'Once';
+    $('dialog-channel-event-title').textContent = editing ? 'Edit Channel Event' : 'Configure Channel Event';
+    $('event-start').value = existing ? localDateTimeInput(existing.start_ms) : defaultStartValue;
+    $('event-end').value = existing && existing.end_ms ? localDateTimeInput(existing.end_ms) : (existing ? localDateTimeInput((Number(existing.start_ms) || Date.now()) + 60 * 60 * 1000) : defaultEndValue);
+    let title = existing && typeof existing.title === 'string' ? existing.title : '';
+    if (!title && existing && typeof existing.note === 'string') {
+      title = existing.note.replace(/^\[[^\]]*\]\s*/, '');
+    }
+    $('event-title').value = copy && title ? `${title} copy` : title;
+    $('event-schedule').value = rec;
+    const days = existing && Array.isArray(existing.weekdays) ? existing.weekdays.map(Number) : [];
+    for (const box of document.querySelectorAll('[data-event-weekday]')) {
+      box.checked = days.includes(Number(box.dataset.eventWeekday));
+    }
+    const startDate = new Date(existing ? Number(existing.start_ms) : (Number.isFinite(startMs) ? startMs : now.getTime()));
+    $('event-time-start').value = existing && existing.time_start ? existing.time_start : `${pad(startDate.getHours())}:${pad(startDate.getMinutes())}`;
+    $('event-time-end').value = existing && existing.time_end ? existing.time_end : `${pad((startDate.getHours() + 1) % 24)}:${pad(startDate.getMinutes())}`;
+    $('event-range-start').value = existing && existing.range_start_ms ? dateKeyFromMs(existing.range_start_ms) : (existing ? dateKeyFromMs(existing.start_ms) : selectedDate);
+    if (existing && existing.range_end_ms) {
+      $('event-range-end').value = dateKeyFromMs(existing.range_end_ms);
+    } else {
+      const base = existing ? new Date(Number(existing.start_ms)) : now;
+      const rangeEnd = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 30);
+      $('event-range-end').value = `${rangeEnd.getFullYear()}-${pad(rangeEnd.getMonth() + 1)}-${pad(rangeEnd.getDate())}`;
+    }
     $('event-msg').textContent = '';
     openDialog('dialog-channel-event');
+    translateTree($('dialog-channel-event'));
     $('event-title').focus();
   }
 
@@ -2047,14 +4088,15 @@
       return;
     }
     const scheduleType = $('event-schedule').value;
-    const weekdays = [];
+    const weekdayIndexes = [];
     const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     for (const box of document.querySelectorAll('[data-event-weekday]')) {
       if (box.checked) {
         const index = Number(box.dataset.eventWeekday);
-        if (Number.isInteger(index) && names[index]) weekdays.push(names[index]);
+        if (Number.isInteger(index) && names[index]) weekdayIndexes.push(index);
       }
     }
+    weekdayIndexes.sort((a, b) => a - b);
     const startText = $('event-start').value;
     const endText = $('event-end').value;
     const rangeStart = $('event-range-start').value;
@@ -2084,22 +4126,50 @@
       msg.textContent = 'Invalid range.';
       return;
     }
+    const rangeStartMs = rangeStart ? parseLocalDateTimeMs(rangeStart, '00:00') : null;
+    const rangeEndMs = rangeEnd ? parseLocalDateTimeMs(rangeEnd, '23:59') : null;
+    if (Number.isFinite(rangeStartMs) && Number.isFinite(rangeEndMs) && rangeEndMs < rangeStartMs) {
+      msg.textContent = 'Invalid range.';
+      return;
+    }
     const title = $('event-title').value.trim();
+    const recurrence = scheduleType.toLowerCase();
+    const dayLabels = weekdayIndexes.map((index) => names[index]);
     let prefix = `[${scheduleType}`;
-    if (scheduleType === 'Weekly' && weekdays.length) prefix += ` ${weekdays.join(',')}`;
+    if (dayLabels.length) prefix += ` ${dayLabels.join(',')}`;
     prefix += ']';
     const channel = app.channels.find((item) => item && item.id === channelId);
     const fallbackTitle = channel ? String(channel.name ?? '') : `Channel #${channelId}`;
     const note = `${prefix} ${title || fallbackTitle}`.trim();
+    const payload = {
+      channel_id: channelId,
+      start_ms: startMs,
+      note,
+      recurrence,
+      weekdays: weekdayIndexes,
+      end_ms: Number.isFinite(endMs) ? endMs : null,
+      range_start_ms: Number.isFinite(rangeStartMs) ? rangeStartMs : null,
+      range_end_ms: Number.isFinite(rangeEndMs) ? rangeEndMs : null,
+      time_start: timeStart || null,
+      time_end: timeEnd || null,
+      title: title || null,
+    };
+    const editing = Number.isInteger(app.editingScheduleId);
     const save = $('event-save');
     save.disabled = true;
     try {
-      const reply = await fetchJson('/api/schedules', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel_id: channelId, start_ms: startMs, note }),
-      });
-      const id = reply && reply.id;
+      const reply = editing
+        ? await fetchJson(`/api/schedules/${app.editingScheduleId}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await fetchJson('/api/schedules', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+      const id = editing ? app.editingScheduleId : (reply && reply.id);
       app.selectedScheduleDate = dateKeyFromMs(startMs);
       $('schedule-date').value = app.selectedScheduleDate;
       if (startMs) {
@@ -2107,7 +4177,7 @@
         app.calendarMonth = new Date(d.getFullYear(), d.getMonth(), 1);
       }
       closeDialog('dialog-channel-event');
-      toast(`Scheduled event #${id} saved.`, 'ok');
+      toast(editing ? `Scheduled event #${id} updated.` : `Scheduled event #${id} saved.`, 'ok');
       await refreshAll();
     } catch (err) {
       msg.textContent = `Save failed: ${err.message}`;
@@ -2389,6 +4459,690 @@
       fillOutputsForm(o);
       $('outputs-form-msg').textContent = '';
       $('outputs-form-msg').className = 'form-msg';
+    }
+  }
+
+  /* ---------- Packages: packages, variants, config editor, preview, materialization ---------- */
+
+  function currentPackage() {
+    return app.packages.find((pkg) => pkg && pkg.id === app.selectedPackage) || null;
+  }
+
+  function replacePackageLocal(pkg) {
+    if (!pkg || !Number.isInteger(pkg.id)) return;
+    const index = app.packages.findIndex((item) => item && item.id === pkg.id);
+    if (index >= 0) app.packages[index] = pkg;
+    else app.packages.push(pkg);
+    app.sig.packages = '';
+  }
+
+  function packageTypeLabel(type) {
+    return {
+      hls: 'HLS', dash: 'DASH', rtmp: 'RTMP', mp4: 'MP4', transportstream: 'Transport Stream',
+      cmaf: 'CMAF', mp3: 'MP3', youtubelive: 'Live target A', facebooklive: 'Live target B', periscope: 'Live target C', rtmpazure: 'RTMP (Azure)',
+    }[type] || String(type || '—');
+  }
+
+  function channelNameFor(id) {
+    if (!Number.isInteger(id)) return 'None';
+    const channel = app.channels.find((item) => item && item.id === id);
+    return channel ? `#${id} · ${String(channel.name ?? '')}` : `#${id}`;
+  }
+
+  function selectPackage(id) {
+    if (!Number.isInteger(id) || app.selectedPackage === id) return;
+    app.selectedPackage = id;
+    app.packageConfigDirty = false;
+    app.sig.packages = '';
+    renderPackages(true);
+  }
+
+  async function fetchMaterializeStatus(id, options = {}) {
+    if (!Number.isInteger(id)) return;
+    if (app.materialize.id === id && app.materialize.loading) return;
+    app.materialize = { id, data: app.materialize.id === id ? app.materialize.data : null, error: '', loading: true };
+    try {
+      const data = await fetchJson(`/api/packages/${id}/materialization`);
+      if (app.materialize.id !== id) return;
+      app.materialize = { id, data, error: '', loading: false };
+      const msg = $('package-materialize-msg');
+      if (msg && !options.silent) { msg.textContent = ''; msg.className = 'form-msg'; }
+    } catch (err) {
+      if (app.materialize.id !== id) return;
+      app.materialize = { id, data: null, error: err.message, loading: false };
+      if (!options.silent) toast(`Materialization status failed — ${err.message}`, 'error');
+    }
+    app.sig.packages = '';
+    renderPackages(true);
+  }
+
+  function renderPackages(force = false) {
+    if (app.packagesLoaded) {
+      if (app.packages.length === 0) app.selectedPackage = null;
+      else if (app.selectedPackage === null || !app.packages.some((pkg) => pkg && pkg.id === app.selectedPackage)) {
+        app.selectedPackage = app.packages[0].id;
+        app.packageConfigDirty = false;
+      }
+    }
+    const sig = JSON.stringify({
+      loaded: app.packagesLoaded,
+      error: app.packagesError,
+      packages: app.packages,
+      selected: app.selectedPackage,
+      materialize: app.materialize,
+      channels: app.channels,
+      configDirty: app.packageConfigDirty,
+    });
+    if (!force && sig === app.sig.packages) return;
+    app.sig.packages = sig;
+
+    const pill = $('packages-pill');
+    if (pill) pill.textContent = app.packagesLoaded ? `Live · ${app.packages.length} package${app.packages.length === 1 ? '' : 's'}` : 'unavailable';
+
+    const list = $('package-list');
+    const empty = $('package-list-empty');
+    if (!app.packagesLoaded) {
+      list.replaceChildren(el('li', { class: 'entity-note is-error' }, `Packages unavailable — ${app.packagesError || 'the service did not answer.'}`));
+      empty.hidden = true;
+    } else if (app.packages.length === 0) {
+      list.replaceChildren();
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+      list.replaceChildren(...app.packages.map((pkg) => {
+        const selected = pkg.id === app.selectedPackage;
+        const variants = Array.isArray(pkg.variants) ? pkg.variants : [];
+        return el('li', {},
+          el('button', {
+            type: 'button',
+            class: `entity-item${selected ? ' is-selected' : ''}`,
+            'data-package-id': String(pkg.id),
+            'aria-pressed': selected ? 'true' : 'false',
+            title: `View package #${pkg.id}`,
+          },
+            el('span', { class: 'entity-row' },
+              el('span', { class: 'chan-id', text: `#${pkg.id}` }),
+              el('span', { class: 'entity-name', text: String(pkg.name ?? '') }),
+              el('span', { class: 'pill pill-quiet', text: packageTypeLabel(pkg.package_type) })),
+            el('span', { class: 'entity-sub', text: `${variants.length} variant${variants.length === 1 ? '' : 's'} · channel ${pkg.channel_id ? `#${pkg.channel_id}` : 'none'}` })));
+      }));
+    }
+
+    const pkg = currentPackage();
+    $('variant-add-button').disabled = !pkg;
+    $('variant-panel-title').textContent = pkg ? `Variants · ${String(pkg.name ?? '')}` : 'Selected package';
+    renderVariantList(pkg);
+    renderPackageDetail(pkg);
+    if (pkg && app.materialize.id !== pkg.id && !app.materialize.loading) {
+      fetchMaterializeStatus(pkg.id, { silent: true });
+    }
+    translateScreen('packages');
+  }
+
+  function renderVariantList(pkg) {
+    const list = $('variant-list');
+    const empty = $('variant-list-empty');
+    const variants = pkg && Array.isArray(pkg.variants) ? pkg.variants : [];
+    if (!pkg) {
+      list.replaceChildren();
+      empty.hidden = true;
+      return;
+    }
+    if (!variants.length) {
+      list.replaceChildren();
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    list.replaceChildren(...variants.map((variant) => el('li', {},
+      el('div', { class: 'entity-item variant-item' },
+        el('span', { class: 'entity-row' },
+          el('span', { class: 'entity-name', text: String(variant.name ?? '') }),
+          el('span', { class: 'entity-meta', text: variant.rendition ? `rendition ${variant.rendition}` : 'any rendition' })),
+        el('span', { class: 'entity-sub', text: `video ${variant.video_stream || '—'} · audio ${variant.audio_stream || '—'} · config ${Object.keys(variant.config && typeof variant.config === 'object' ? variant.config : {}).length} key(s)` }),
+        el('div', { class: 'toolbar-actions' },
+          el('button', { class: 'btn btn-sm', type: 'button', title: 'Duplicate this variant.', onclick: () => duplicateVariant(pkg, variant) }, 'Duplicate'),
+          el('button', { class: 'btn btn-sm', type: 'button', title: 'Edit this variant.', onclick: () => openVariantDialog(pkg, variant) }, 'Edit'),
+          el('button', { class: 'btn btn-sm btn-danger', type: 'button', title: 'Remove this variant.', onclick: () => removeVariant(pkg, variant) }, 'Remove'))))));
+  }
+
+  function renderPackageDetail(pkg) {
+    const pill = $('package-detail-pill');
+    const kv = $('package-detail-kv');
+    const controls = ['package-edit-button', 'package-copy-button', 'package-remove-button', 'package-preview-button', 'package-materialize-button', 'package-materialize-refresh', 'package-config-save', 'package-config-reset'];
+    for (const id of controls) $(id).disabled = !pkg;
+    const textarea = $('package-config-json');
+    if (!pkg) {
+      pill.textContent = app.packagesLoaded ? 'no package' : 'unavailable';
+      pill.className = 'pill pill-quiet';
+      kv.replaceChildren(el('dd', { class: 'kv-empty' }, app.packagesLoaded ? 'No package selected. Use + to add an output package.' : (app.packagesError || 'Packages unavailable.')));
+      textarea.value = '';
+      textarea.disabled = true;
+      $('package-materialize-pill').textContent = 'unknown';
+      $('package-materialize-pill').className = 'pill pill-quiet';
+      $('package-materialize-kv').replaceChildren(el('dd', { class: 'kv-empty' }, 'Select a package to inspect materialization status.'));
+      $('package-materialize-files').replaceChildren();
+      return;
+    }
+    textarea.disabled = false;
+    pill.textContent = packageTypeLabel(pkg.package_type);
+    pill.className = 'pill pill-ok';
+    const variants = Array.isArray(pkg.variants) ? pkg.variants : [];
+    const rows = [
+      ['Name', String(pkg.name ?? '')],
+      ['Package type', `${packageTypeLabel(pkg.package_type)} (${String(pkg.package_type)})`],
+      ['Channel', channelNameFor(pkg.channel_id)],
+      ['Variants', String(variants.length)],
+      ['Config', JSON.stringify(pkg.config && typeof pkg.config === 'object' ? pkg.config : {})],
+    ];
+    const frag = [];
+    for (const [term, value] of rows) frag.push(el('dt', { text: term }), el('dd', {}, term === 'Config' ? el('code', { text: value }) : el('span', { text: value })));
+    kv.replaceChildren(...frag);
+
+    if (!app.packageConfigDirty) textarea.value = JSON.stringify(pkg.config && typeof pkg.config === 'object' ? pkg.config : {}, null, 2);
+
+    const status = app.materialize.id === pkg.id ? app.materialize : { id: pkg.id, data: null, error: '', loading: false };
+    const mPill = $('package-materialize-pill');
+    const mKv = $('package-materialize-kv');
+    const mFiles = $('package-materialize-files');
+    if (status.loading && !status.data) {
+      mPill.textContent = 'loading…';
+      mPill.className = 'pill';
+      mKv.replaceChildren(el('dd', { class: 'kv-empty' }, 'Reading GET /api/packages/{id}/materialize…'));
+      mFiles.replaceChildren();
+    } else if (status.error && !status.data) {
+      mPill.textContent = 'status error';
+      mPill.className = 'pill pill-bad';
+      mKv.replaceChildren(el('dd', { class: 'kv-empty' }, status.error));
+      mFiles.replaceChildren();
+    } else if (status.data) {
+      const data = status.data;
+      mPill.textContent = data.materialized ? 'materialized' : 'not materialized';
+      mPill.className = `pill ${data.materialized ? 'pill-ok' : 'pill-quiet'}`;
+      mKv.replaceChildren(
+        el('dt', { text: 'Directory' }), el('dd', {}, el('code', { text: String(data.directory || '—') })),
+        el('dt', { text: 'Manifest' }), el('dd', {}, el('code', { text: String(data.manifest || '—') })),
+        el('dt', { text: 'Stream URL' }), el('dd', {}, el('code', { text: String(data.stream_url || 'not materialized yet') })),
+        el('dt', { text: 'Preview page' }), el('dd', {}, el('code', { text: String(data.preview_page || '—') })));
+      const files = Array.isArray(data.files) ? data.files : [];
+      mFiles.replaceChildren(...files.map((file) => el('li', {},
+        el('span', { text: String(file.name ?? '') }),
+        el('span', { class: 'entity-meta', text: `${Number(file.size) || 0} bytes` }))));
+      if (!files.length) mFiles.replaceChildren(el('li', { class: 'kv-muted', text: 'No files written yet. Press Materialize to create the package outputs.' }));
+    } else {
+      mPill.textContent = 'unknown';
+      mPill.className = 'pill pill-quiet';
+      mKv.replaceChildren(el('dd', { class: 'kv-empty' }, 'Status not loaded yet.'));
+      mFiles.replaceChildren();
+    }
+  }
+
+  function openPackageDialog(pkg) {
+    const editing = Boolean(pkg);
+    app.editingPackage = editing ? pkg.id : null;
+    $('dialog-package-title').textContent = editing ? 'Edit Package' : 'Configure Package';
+    $('package-name').value = editing ? String(pkg.name ?? '') : '';
+    const typeSelect = $('package-type');
+    const known = Array.from(typeSelect.options).map((option) => option.value);
+    if (editing && pkg.package_type && !known.includes(pkg.package_type)) {
+      typeSelect.append(el('option', { value: String(pkg.package_type) }, packageTypeLabel(pkg.package_type)));
+    }
+    typeSelect.value = editing && pkg.package_type ? String(pkg.package_type) : 'hls';
+    const channelSelect = $('package-channel');
+    channelSelect.replaceChildren(el('option', { value: '' }, 'None'), ...app.channels.map((channel) => el('option', { value: String(channel.id) }, `#${channel.id} · ${String(channel.name ?? '')}`)));
+    channelSelect.value = editing && Number.isInteger(pkg.channel_id) && app.channels.some((channel) => channel.id === pkg.channel_id) ? String(pkg.channel_id) : '';
+    $('package-edit-config').value = editing ? JSON.stringify(pkg.config && typeof pkg.config === 'object' ? pkg.config : {}, null, 2) : '{}';
+    $('package-msg').textContent = '';
+    $('package-msg').className = 'form-msg bad';
+    openDialog('dialog-package');
+    translateTree($('dialog-package'));
+    $('package-name').focus();
+  }
+
+  async function handlePackageSubmit(event) {
+    event.preventDefault();
+    const msg = $('package-msg');
+    msg.textContent = '';
+    const name = $('package-name').value.trim();
+    if (!name) { msg.textContent = 'Package name is required.'; $('package-name').focus(); return; }
+    let config;
+    try {
+      config = JSON.parse($('package-edit-config').value.trim() || '{}');
+    } catch (err) {
+      msg.textContent = `Config is not valid JSON: ${err.message}`;
+      return;
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      msg.textContent = 'Config must be a JSON object.';
+      return;
+    }
+    const channelValue = $('package-channel').value;
+    const payload = {
+      name,
+      package_type: $('package-type').value,
+      channel_id: channelValue ? Number(channelValue) : null,
+      config,
+    };
+    const editing = Number.isInteger(app.editingPackage);
+    const save = $('package-save');
+    save.disabled = true;
+    try {
+      const reply = editing
+        ? await fetchJson(`/api/packages/${app.editingPackage}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        : await fetchJson('/api/packages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const saved = reply && reply.package ? reply.package : null;
+      const id = saved ? saved.id : (reply && reply.id);
+      if (saved) replacePackageLocal(saved);
+      if (Number.isInteger(id)) { app.selectedPackage = id; app.packageConfigDirty = false; }
+      closeDialog('dialog-package');
+      toast(editing ? `Package #${id} updated.` : `Package #${id} added.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Package save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  async function copySelectedPackage() {
+    const pkg = currentPackage();
+    if (!pkg) return;
+    try {
+      const reply = await fetchJson(`/api/packages/${pkg.id}/copy`, { method: 'POST' });
+      if (reply && reply.package) replacePackageLocal(reply.package);
+      if (reply && Number.isInteger(reply.id)) { app.selectedPackage = reply.id; app.packageConfigDirty = false; }
+      toast(`Package #${pkg.id} copied to #${reply && reply.id}.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Copy package failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function removeSelectedPackage() {
+    const pkg = currentPackage();
+    if (!pkg) return;
+    try {
+      await fetchJson(`/api/packages/${pkg.id}`, { method: 'DELETE' });
+      app.packages = app.packages.filter((item) => item && item.id !== pkg.id);
+      app.selectedPackage = null;
+      app.packageConfigDirty = false;
+      app.sig.packages = '';
+      toast(`Package #${pkg.id} removed.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove package failed — ${err.message}`, 'error');
+    }
+  }
+
+  function openVariantDialog(pkg, variant) {
+    if (!pkg) { toast('Select a package first.', 'error'); return; }
+    const editing = Boolean(variant);
+    app.editingVariant = { packageId: pkg.id, variantId: editing ? variant.id : null };
+    $('dialog-variant-title').textContent = editing ? 'Edit Variant' : 'Configure Variant';
+    $('variant-name').value = editing ? String(variant.name ?? '') : '';
+    $('variant-rendition').value = editing ? String(variant.rendition ?? '') : '';
+    $('variant-video-stream').value = editing ? String(variant.video_stream ?? '') : '';
+    $('variant-audio-stream').value = editing ? String(variant.audio_stream ?? '') : '';
+    $('variant-config').value = editing ? JSON.stringify(variant.config && typeof variant.config === 'object' ? variant.config : {}, null, 2) : '{}';
+    const renditions = new Set();
+    for (const program of app.programs) {
+      if (!program || !Array.isArray(program.renditions)) continue;
+      program.renditions.forEach((rendition, index) => renditions.add(renditionLabel(rendition, index)));
+    }
+    $('variant-rendition-options').replaceChildren(...Array.from(renditions).map((name) => el('option', { value: name }, name)));
+    $('variant-msg').textContent = '';
+    $('variant-msg').className = 'form-msg bad';
+    openDialog('dialog-variant');
+    translateTree($('dialog-variant'));
+    $('variant-name').focus();
+  }
+
+  async function handleVariantSubmit(event) {
+    event.preventDefault();
+    const msg = $('variant-msg');
+    msg.textContent = '';
+    const state = app.editingVariant;
+    if (!state) return;
+    const name = $('variant-name').value.trim();
+    if (!name) { msg.textContent = 'Variant name is required.'; $('variant-name').focus(); return; }
+    let config;
+    try {
+      config = JSON.parse($('variant-config').value.trim() || '{}');
+    } catch (err) {
+      msg.textContent = `Variant config is not valid JSON: ${err.message}`;
+      return;
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      msg.textContent = 'Variant config must be a JSON object.';
+      return;
+    }
+    const payload = {
+      name,
+      rendition: $('variant-rendition').value.trim(),
+      video_stream: $('variant-video-stream').value.trim(),
+      audio_stream: $('variant-audio-stream').value.trim(),
+      config,
+    };
+    const editing = Number.isInteger(state.variantId);
+    const save = $('variant-save');
+    save.disabled = true;
+    try {
+      const reply = editing
+        ? await fetchJson(`/api/packages/${state.packageId}/variants/${state.variantId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        : await fetchJson(`/api/packages/${state.packageId}/variants`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (reply && reply.package) replacePackageLocal(reply.package);
+      closeDialog('dialog-variant');
+      toast(editing ? `Variant ${name} updated.` : `Variant ${name} added.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      toast(`Variant save failed — ${err.message}`, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  async function duplicateVariant(pkg, variant) {
+    try {
+      const reply = await fetchJson(`/api/packages/${pkg.id}/variants/${variant.id}/copy`, { method: 'POST' });
+      if (reply && reply.package) replacePackageLocal(reply.package);
+      toast(`Variant ${variant.name} duplicated.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Duplicate variant failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function removeVariant(pkg, variant) {
+    try {
+      const reply = await fetchJson(`/api/packages/${pkg.id}/variants/${variant.id}`, { method: 'DELETE' });
+      if (reply && reply.package) replacePackageLocal(reply.package);
+      toast(`Variant ${variant.name} removed.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      toast(`Remove variant failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function savePackageConfig() {
+    const pkg = currentPackage();
+    const msg = $('package-config-msg');
+    if (!pkg) return;
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    let config;
+    try {
+      config = JSON.parse($('package-config-json').value.trim() || '{}');
+    } catch (err) {
+      msg.textContent = `Config is not valid JSON: ${err.message}`;
+      msg.className = 'form-msg bad';
+      return;
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      msg.textContent = 'Config must be a JSON object.';
+      msg.className = 'form-msg bad';
+      return;
+    }
+    const button = $('package-config-save');
+    button.disabled = true;
+    try {
+      const reply = await fetchJson(`/api/packages/${pkg.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ config }) });
+      if (reply && reply.package) replacePackageLocal(reply.package);
+      app.packageConfigDirty = false;
+      msg.textContent = 'Package configuration saved through PUT /api/packages/{id}.';
+      msg.className = 'form-msg ok';
+      toast(`Package #${pkg.id} configuration saved.`, 'ok');
+      renderPackages(true);
+      await refreshAll();
+    } catch (err) {
+      msg.textContent = `Save failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      toast(`Package config save failed — ${err.message}`, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function resetPackageConfigForm() {
+    const pkg = currentPackage();
+    app.packageConfigDirty = false;
+    $('package-config-json').value = pkg ? JSON.stringify(pkg.config && typeof pkg.config === 'object' ? pkg.config : {}, null, 2) : '';
+    $('package-config-msg').textContent = '';
+    $('package-config-msg').className = 'form-msg';
+  }
+
+  async function materializePackageById(id, options = {}) {
+    if (!Number.isInteger(id)) return null;
+    const msg = $('package-materialize-msg');
+    const button = $('package-materialize-button');
+    if (msg) { msg.textContent = 'Materializing…'; msg.className = 'form-msg'; }
+    if (button) button.disabled = true;
+    try {
+      const reply = await fetchJson(`/api/packages/${id}/materialize`, { method: 'POST' });
+      if (reply && reply.package) replacePackageLocal(reply.package);
+      const files = Array.isArray(reply && reply.files) ? reply.files : [];
+      if (msg) {
+        msg.textContent = `Materialized package #${id} — ${files.length} file${files.length === 1 ? '' : 's'} written.`;
+        msg.className = 'form-msg ok';
+      }
+      if (!options.silent) toast(`Package #${id} materialized (${files.length} file${files.length === 1 ? '' : 's'}).`, 'ok');
+      await fetchMaterializeStatus(id, { silent: true });
+      if (app.packagePreview.packageId === id) await loadPackagePreview(id, app.packagePreview.variantId);
+      await refreshAll();
+      return reply;
+    } catch (err) {
+      if (msg) { msg.textContent = `Materialize failed: ${err.message}`; msg.className = 'form-msg bad'; }
+      if (!options.silent) toast(`Materialize failed — ${err.message}`, 'error');
+      return null;
+    } finally {
+      if (button) button.disabled = !currentPackage();
+    }
+  }
+
+  function packagePreviewUrl(pkg, data, variantId) {
+    if (!pkg || !data) return '';
+    const origin = location.origin || '';
+    let path = '';
+    if (data.materialized && data.preview_page) path = String(data.preview_page);
+    else if (data.materialized && data.stream_url) path = String(data.stream_url);
+    else if (!data.materialized) path = '';
+    if (!path) return '';
+    if (variantId) path += `${path.includes('?') ? '&' : '?'}variant=${encodeURIComponent(variantId)}`;
+    return `${origin}${path}`;
+  }
+
+  function drawOfflineScanCode(canvas, text) {
+    if (!canvas) return;
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) return;
+    const size = canvas.width;
+    const modules = 29;
+    const cell = Math.floor(size / modules);
+    const offset = Math.floor((size - cell * modules) / 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, size, size);
+    if (!text) {
+      ctx.fillStyle = '#c8d2df';
+      for (let y = 2; y < modules - 2; y += 2) for (let x = 2; x < modules - 2; x += 2) ctx.fillRect(offset + x * cell, offset + y * cell, cell, cell);
+      return;
+    }
+    // Deterministic pseudo-random matrix seeded by the URL text (FNV-1a + xorshift32).
+    let seed = 0x811c9dc5;
+    for (let i = 0; i < text.length; i += 1) {
+      seed ^= text.charCodeAt(i);
+      seed = Math.imul(seed, 0x01000193) >>> 0;
+    }
+    if (seed === 0) seed = 0x9e3779b9;
+    const next = () => {
+      seed ^= seed << 13; seed >>>= 0;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5; seed >>>= 0;
+      return seed;
+    };
+    const grid = Array.from({ length: modules }, () => new Array(modules).fill(false));
+    const reserved = Array.from({ length: modules }, () => new Array(modules).fill(false));
+    const finder = (ox, oy) => {
+      for (let y = -1; y <= 7; y += 1) {
+        for (let x = -1; x <= 7; x += 1) {
+          const gx = ox + x;
+          const gy = oy + y;
+          if (gx < 0 || gy < 0 || gx >= modules || gy >= modules) continue;
+          reserved[gy][gx] = true;
+          if (x < 0 || y < 0 || x > 6 || y > 6) { grid[gy][gx] = false; continue; }
+          const border = x === 0 || y === 0 || x === 6 || y === 6;
+          const center = x >= 2 && x <= 4 && y >= 2 && y <= 4;
+          grid[gy][gx] = border || center;
+        }
+      }
+    };
+    finder(1, 1);
+    finder(modules - 8, 1);
+    finder(1, modules - 8);
+    for (let i = 8; i < modules - 8; i += 1) {
+      reserved[7][i] = true; reserved[i][7] = true;
+      const on = i % 2 === 0;
+      grid[7][i] = on; grid[i][7] = on;
+    }
+    for (let y = 0; y < modules; y += 1) {
+      for (let x = 0; x < modules; x += 1) {
+        if (reserved[y][x]) continue;
+        grid[y][x] = (next() & 1) === 1;
+      }
+    }
+    ctx.fillStyle = '#0b111a';
+    for (let y = 0; y < modules; y += 1) {
+      for (let x = 0; x < modules; x += 1) {
+        if (grid[y][x]) ctx.fillRect(offset + x * cell, offset + y * cell, cell, cell);
+      }
+    }
+  }
+
+  function renderPackagePreview() {
+    const state = app.packagePreview;
+    const pkg = app.packages.find((item) => item && item.id === state.packageId) || null;
+    const data = state.data;
+    const meta = $('package-preview-meta');
+    const select = $('package-preview-variant');
+    const urlInput = $('package-preview-url');
+    const openLink = $('package-preview-open');
+    const materializedPill = $('package-preview-materialized');
+    const filesList = $('package-preview-files');
+    const video = $('package-preview-video');
+    const msg = $('package-preview-msg');
+    const help = $('package-preview-help');
+    if (!pkg) {
+      meta.textContent = 'Select a package to preview its URL and materialization status.';
+      select.replaceChildren(el('option', { value: '' }, 'No package'));
+      urlInput.value = '';
+      openLink.hidden = true;
+      materializedPill.textContent = 'unknown';
+      materializedPill.className = 'pill pill-quiet';
+      filesList.replaceChildren();
+      video.hidden = true;
+      drawOfflineScanCode($('package-preview-code'), '');
+      return;
+    }
+    if (!data) {
+      meta.textContent = `Package #${pkg.id} · ${String(pkg.name ?? '')} · loading preview…`;
+      return;
+    }
+    const variants = Array.isArray(pkg.variants) ? pkg.variants : [];
+    const currentVariant = state.variantId || '';
+    select.replaceChildren(el('option', { value: '' }, 'All variants (default)'), ...variants.map((variant) => el('option', { value: String(variant.id) }, `${variant.name}${variant.rendition ? ` · ${variant.rendition}` : ''}`)));
+    if (currentVariant && variants.some((variant) => String(variant.id) === currentVariant)) select.value = currentVariant;
+    else if (currentVariant) select.value = '';
+    const variant = variants.find((item) => String(item.id) === select.value) || null;
+    const url = packagePreviewUrl(pkg, data, variant ? String(variant.id) : '');
+    const previewPage = data.materialized && data.preview_page ? `${location.origin || ''}${data.preview_page}${variant ? `&variant=${encodeURIComponent(String(variant.id))}` : ''}` : '';
+    meta.textContent = `Package #${pkg.id} · ${String(pkg.name ?? '')} · ${packageTypeLabel(pkg.package_type)}${variant ? ` · variant ${variant.name}` : ' · all variants (default)'}`;
+    urlInput.value = previewPage || url;
+    if (previewPage || url) {
+      openLink.href = previewPage || url;
+      openLink.textContent = previewPage ? 'Open Preview Page' : 'Open Artifact';
+      openLink.hidden = false;
+    } else {
+      openLink.hidden = true;
+      openLink.removeAttribute('href');
+    }
+    materializedPill.textContent = data.materialized ? 'materialized' : 'not materialized';
+    materializedPill.className = `pill ${data.materialized ? 'pill-ok' : 'pill-quiet'}`;
+    const files = Array.isArray(data.files) ? data.files : [];
+    filesList.classList.add('file-list');
+    filesList.replaceChildren(...files.map((file) => el('li', {},
+      el('code', { text: String(file.name ?? '') }),
+      el('span', { class: 'entity-meta', text: `${Number(file.size) || 0} bytes` }))));
+    if (!files.length) filesList.replaceChildren(el('li', { class: 'kv-muted', text: 'No files on disk yet — press Materialize Package.' }));
+    const canPlayMp4 = Boolean(url && /\.mp4(\?|$)/.test(url));
+    video.hidden = !canPlayMp4;
+    if (canPlayMp4) video.src = url;
+    else video.removeAttribute('src');
+    help.textContent = data.materialized
+      ? (data.preview_page ? `HLS/DASH preview page: ${data.preview_page} (same-origin, no external player library).` : 'Artifact URL points at the materialized output file (same-origin).')
+      : 'This package has not been materialized yet. Press Materialize Package to write the output files, then copy or open the preview URL.';
+    if (msg && !msg.textContent) { msg.textContent = ''; msg.className = 'form-msg'; }
+    drawOfflineScanCode($('package-preview-code'), urlInput.value);
+    const note = $('package-preview-code-note');
+    if (note) note.textContent = urlInput.value
+      ? 'Offline scan code drawn locally from the URL text (visual code, not a standards-compliant QR code; no external service). Use Copy URL to share the exact link.'
+      : 'Offline scan code appears once the package is materialized and a URL exists.';
+  }
+
+  async function loadPackagePreview(id, variantId) {
+    const state = { packageId: id, data: null, variantId: variantId || '' };
+    app.packagePreview = state;
+    const msg = $('package-preview-msg');
+    msg.textContent = '';
+    msg.className = 'form-msg';
+    try {
+      const data = await fetchJson(`/api/packages/${id}/preview`);
+      if (app.packagePreview.packageId !== id) return;
+      app.packagePreview = { packageId: id, data, variantId: variantId || '' };
+      renderPackagePreview();
+    } catch (err) {
+      msg.textContent = `Preview failed: ${err.message}`;
+      msg.className = 'form-msg bad';
+      renderPackagePreview();
+    }
+  }
+
+  async function openPackagePreview(pkg) {
+    closeMenus();
+    const target = pkg || currentPackage();
+    if (!target) { toast('Select a package first.', 'error'); return; }
+    app.packagePreview = { packageId: target.id, data: null, variantId: '' };
+    $('package-preview-variant').replaceChildren(el('option', { value: '' }, 'All variants (default)'));
+    $('package-preview-msg').textContent = '';
+    $('package-preview-msg').className = 'form-msg';
+    openDialog('dialog-package-preview');
+    translateTree($('dialog-package-preview'));
+    await loadPackagePreview(target.id, '');
+  }
+
+  async function copyTextToClipboard(text, okMessage) {
+    if (!text) { toast('Nothing to copy.', 'error'); return; }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const helper = el('textarea', { value: text, 'aria-hidden': 'true' });
+        helper.style.position = 'fixed';
+        helper.style.opacity = '0';
+        document.body.append(helper);
+        helper.select();
+        const ok = document.execCommand && document.execCommand('copy');
+        helper.remove();
+        if (!ok) throw new Error('clipboard unavailable');
+      }
+      toast(okMessage || 'Copied to clipboard.', 'ok');
+    } catch (err) {
+      toast(`Copy failed — select the URL and copy it manually (${err.message}).`, 'error');
     }
   }
 
@@ -2953,6 +5707,18 @@
 
   /* ---------- event wiring ---------- */
 
+  function browseResourceForNewMaterial() {
+    const program = currentProgram();
+    if (!program) return;
+    if (app.depth.rendition < 0 || app.depth.segment < 0) {
+      toast('Select a segment first.', 'error');
+      return;
+    }
+    openResourceBrowser((name) => {
+      openMaterialDialog(program, app.depth.rendition, app.depth.segment, null, resourceKindOf(name), name);
+    }, '');
+  }
+
   function bindEvents() {
     window.addEventListener('hashchange', applyRoute);
 
@@ -2996,6 +5762,7 @@
         return;
       }
       if (!event.target.closest('.menu-wrap')) closeMenus();
+      if (!event.target.closest('.stream-toolbar')) hideStreamMenu();
     });
 
     for (const dialog of document.querySelectorAll('dialog.modal')) {
@@ -3039,12 +5806,42 @@
       if (channel) openChannelDialog('edit', channel);
     });
     $('detail-schedule').addEventListener('click', openScheduleDialog);
+    $('channel-captioning-button').addEventListener('click', () => {
+      const channel = findChannel(app.selectedChannel);
+      if (channel) openCaptionPreviewDialog(channel);
+    });
     $('channel-program-configure').addEventListener('click', () => {
       const channel = findChannel(app.selectedChannel);
       if (channel) openChannelDialog('edit', channel);
     });
     $('channel-program-schedule').addEventListener('click', openScheduleDialog);
-    $('channel-package-preview').addEventListener('click', previewOutputTarget);
+    $('channel-package-preview').addEventListener('click', () => {
+      const channel = findChannel(app.selectedChannel);
+      if (!channel) return;
+      const matches = packagesForChannel(channel);
+      const pkg = matches[0] || currentPackage();
+      if (!pkg) { toast('No package assigned to this channel. Add one in Configure Channel or on the Packages screen.', 'error'); return; }
+      openPackagePreview(pkg);
+    });
+    $('channel-package-manage').addEventListener('click', () => { location.hash = '#/live/packages'; });
+    $('channel-package-schedule').addEventListener('click', openScheduleDialog);
+    $('channel-dialog-package-add').addEventListener('click', () => {
+      const input = $('channel-dialog-package');
+      const name = input.value.trim();
+      if (!name) { input.focus(); return; }
+      if (!app.channelDialogPackages.includes(name)) app.channelDialogPackages.push(name);
+      input.value = '';
+      renderChannelDialogPackages();
+    });
+    $('caption-preview-copy').addEventListener('click', () => copyTextToClipboard($('caption-preview-url').value, 'Captioning preview URL copied.'));
+    $('caption-preview-open').addEventListener('click', () => {
+      const url = $('caption-preview-url').value;
+      if (url) window.open(url, '_blank', 'noopener');
+    });
+    $('caption-preview-start').addEventListener('click', startDialogCaptionPreview);
+    $('dialog-channel').addEventListener('close', () => {
+      $('channel-dialog-msg').textContent = '';
+    });
     $('channel-dialog-form').addEventListener('submit', handleChannelDialogSubmit);
     document.querySelector('#channel-detail .tabs').addEventListener('click', (event) => {
       const tab = event.target.closest('[data-channel-tab]');
@@ -3081,17 +5878,99 @@
       const program = app.programs.find((item) => item && item.id === app.selectedProgram);
       if (program) startEditProgram(program);
     });
+    $('program-copy-button').addEventListener('click', copySelectedProgram);
     $('program-remove-button').addEventListener('click', deleteSelectedProgram);
-    $('program-browse-assets').addEventListener('click', openAssetsDialog);
+    $('rendition-add-button').addEventListener('click', () => {
+      const program = currentProgram();
+      if (program) openRenditionDialog(program, null);
+    });
+    $('rendition-form').addEventListener('submit', handleRenditionSubmit);
+    $('rendition-audio-add').addEventListener('click', () => addAudioTrackRow({
+      name: `Rendition audio track ${document.querySelectorAll('#rendition-audio-tracks .audio-track-row').length + 1}`,
+      language: 'en', channels: 2, description: '',
+    }));
+    $('segment-form').addEventListener('submit', handleSegmentSubmit);
+    $('material-form').addEventListener('submit', handleMaterialSubmit);
+    $('material-browse').addEventListener('click', () => openResourceBrowser((name) => {
+      $('material-resource').value = name;
+      if (!$('material-label').value.trim()) $('material-label').value = name;
+    }, $('material-resource').value.trim()));
+    $('segment-active-button').addEventListener('click', () => {
+      const program = currentProgram();
+      if (program) makeSegmentActive(program, app.depth.rendition, app.depth.segment);
+    });
+    $('segment-conditions-button').addEventListener('click', openTriggerDialog);
+    $('segment-edit-button').addEventListener('click', () => {
+      const program = currentProgram();
+      if (program) openSegmentDialog(program, app.depth.rendition, app.depth.segment);
+    });
+    $('segment-remove-button').addEventListener('click', () => {
+      const program = currentProgram();
+      if (program) removeSegment(program, app.depth.rendition, app.depth.segment);
+    });
+    $('segment-material-add').addEventListener('click', () => {
+      const program = currentProgram();
+      if (program) openMaterialDialog(program, app.depth.rendition, app.depth.segment, null, 'image');
+    });
+    $('segment-material-browse').addEventListener('click', browseResourceForNewMaterial);
+    $('program-browse-assets').addEventListener('click', browseResourceForNewMaterial);
+    $('preview-guides-toggle').addEventListener('click', () => { app.depth.guides = !app.depth.guides; renderPrograms(true); });
+    $('preview-labels-toggle').addEventListener('click', () => { app.depth.labels = !app.depth.labels; renderPrograms(true); });
+    $('trigger-save').addEventListener('click', saveTriggerConditions);
+
+    // Resource browser
+    $('resource-browser-filter').addEventListener('input', () => {
+      app.resourceQuery = $('resource-browser-filter').value.trim();
+      renderResourceBrowser();
+    });
+    $('resource-browser-kind').addEventListener('change', () => {
+      app.resourceKindFilter = $('resource-browser-kind').value;
+      renderResourceBrowser();
+    });
+    $('resource-browser-upload').addEventListener('click', openAssetsDialog);
+    $('resource-browser-select').addEventListener('click', handleResourceSelect);
 
     // Encoders
     $('encoder-list').addEventListener('click', (event) => {
       const item = event.target.closest('[data-encoder-id]');
       if (item) selectEncoder(Number(item.dataset.encoderId));
     });
-    $('encoder-add-button').addEventListener('click', () => openChannelDialog('create'));
-    $('encoder-add-stream').addEventListener('click', () => openChannelDialog('create'));
-    $('encoder-custom-stream').addEventListener('click', () => openChannelDialog('create'));
+    $('encoder-add-button').addEventListener('click', () => openEncoderDialog(null));
+    $('encoder-edit-button').addEventListener('click', () => {
+      const encoder = currentEncoder();
+      if (encoder) openEncoderDialog(encoder);
+    });
+    $('encoder-copy-button').addEventListener('click', copySelectedEncoder);
+    $('encoder-remove-button').addEventListener('click', removeSelectedEncoder);
+    $('encoder-form').addEventListener('submit', handleEncoderSubmit);
+    $('stream-form').addEventListener('submit', handleStreamSubmit);
+    $('stream-video-codec').addEventListener('change', () => syncStreamCodecFields(''));
+    $('stream-audio-codec').addEventListener('change', () => syncStreamCodecFields(''));
+    $('encoder-add-stream').addEventListener('click', (event) => {
+      event.stopPropagation();
+      const menu = $('encoder-stream-menu');
+      const willOpen = menu.hidden;
+      menu.hidden = !willOpen;
+      $('encoder-add-stream').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    });
+    $('encoder-stream-menu').addEventListener('click', (event) => {
+      const presetButton = event.target.closest('[data-add-preset]');
+      if (presetButton) { addStreamFromPreset(presetButton.dataset.addPreset); return; }
+      const actionButton = event.target.closest('[data-stream-action]');
+      if (!actionButton) return;
+      const action = actionButton.dataset.streamAction;
+      if (action === 'custom') {
+        hideStreamMenu();
+        const encoder = currentEncoder();
+        if (encoder) openStreamDialog(encoder, null);
+      } else if (action === 'all') {
+        addStreamFromPreset('*');
+      }
+    });
+    $('encoder-custom-stream').addEventListener('click', () => {
+      const encoder = currentEncoder();
+      if (encoder) openStreamDialog(encoder, null);
+    });
 
     // Assets dialog
     $('asset-form').addEventListener('submit', handleAssetUpload);
@@ -3099,7 +5978,6 @@
     // Schedule + event dialogs
     $('calendar-prev').addEventListener('click', () => shiftCalendarMonth(-1));
     $('calendar-next').addEventListener('click', () => shiftCalendarMonth(1));
-    $('schedule-event-add').addEventListener('click', openEventDialog);
     $('schedule-form').addEventListener('submit', handleScheduleSubmit);
     $('event-save').addEventListener('click', handleEventSave);
     $('schedule-date').addEventListener('change', () => {
@@ -3112,13 +5990,61 @@
       }
     });
 
+    // Packages: packages, variants, config editor, preview, materialization
+    $('package-list').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-package-id]');
+      if (item) selectPackage(Number(item.dataset.packageId));
+    });
+    $('package-add-button').addEventListener('click', () => openPackageDialog(null));
+    $('package-edit-button').addEventListener('click', () => { const pkg = currentPackage(); if (pkg) openPackageDialog(pkg); });
+    $('package-copy-button').addEventListener('click', copySelectedPackage);
+    $('package-remove-button').addEventListener('click', removeSelectedPackage);
+    $('package-preview-button').addEventListener('click', () => { const pkg = currentPackage(); if (pkg) openPackagePreview(pkg); });
+    $('package-form').addEventListener('submit', handlePackageSubmit);
+    $('variant-add-button').addEventListener('click', () => { const pkg = currentPackage(); if (pkg) openVariantDialog(pkg, null); });
+    $('variant-form').addEventListener('submit', handleVariantSubmit);
+    $('package-config-save').addEventListener('click', savePackageConfig);
+    $('package-config-reset').addEventListener('click', resetPackageConfigForm);
+    $('package-config-json').addEventListener('input', () => {
+      app.packageConfigDirty = true;
+      $('package-config-msg').textContent = '';
+      $('package-config-msg').className = 'form-msg';
+    });
+    $('package-materialize-button').addEventListener('click', () => { const pkg = currentPackage(); if (pkg) materializePackageById(pkg.id); });
+    $('package-materialize-refresh').addEventListener('click', () => { const pkg = currentPackage(); if (pkg) fetchMaterializeStatus(pkg.id, {}); });
+    $('package-preview-variant').addEventListener('change', () => {
+      app.packagePreview.variantId = $('package-preview-variant').value;
+      renderPackagePreview();
+    });
+    $('package-preview-copy').addEventListener('click', () => copyTextToClipboard($('package-preview-url').value, 'Preview URL copied.'));
+    $('package-preview-reload').addEventListener('click', () => { if (Number.isInteger(app.packagePreview.packageId)) loadPackagePreview(app.packagePreview.packageId, app.packagePreview.variantId); });
+    $('package-preview-materialize').addEventListener('click', () => {
+      if (Number.isInteger(app.packagePreview.packageId)) materializePackageById(app.packagePreview.packageId);
+    });
+
+    // Schedule + event dialog + language + caption preview screen
+    $('schedule-event-add').addEventListener('click', () => openEventDialog(null, false));
+    $('language-select').addEventListener('change', () => applyLanguage($('language-select').value));
+    $('captions-start').addEventListener('click', startCaptionPreview);
+    $('captions-mute').addEventListener('click', () => {
+      app.captionMuted = !app.captionMuted;
+      $('captions-mute').textContent = app.captionMuted ? 'Unmute' : 'Mute';
+      $('captions-mute').setAttribute('aria-pressed', app.captionMuted ? 'true' : 'false');
+      $('captions-mute').classList.toggle('is-on', app.captionMuted);
+      $('captions-video').muted = app.captionMuted;
+    });
+    $('captions-back').addEventListener('click', () => {
+      app.selectedChannel = app.captions.channelId;
+      location.hash = '#/live/channels';
+    });
+
     // Packages / outputs form
     $('outputs-form').addEventListener('submit', (event) => {
       event.preventDefault();
       saveOutputs();
     });
     $('outputs-validate').addEventListener('click', () => validateOutputsForm(true));
-    $('outputs-preview-button').addEventListener('click', previewOutputTarget);
+    $('outputs-preview-button').addEventListener('click', () => openPackagePreview(null));
     $('outputs-reset').addEventListener('click', resetOutputsForm);
     for (const id of ['output-mode', 'output-bucket', 'output-endpoint', 'output-access-key', 'output-secret']) {
       const handler = () => {
@@ -3177,11 +6103,17 @@
 
   function init() {
     buildPresets();
+    initLanguage();
     bindEvents();
     app.calendarMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
     app.session = loadSession();
     loadIdentity();
     runConsole(false);
+    const captionPath = /^\/live\/captions\/([^/]+)\/(\d+)\/?$/.exec(location.pathname || '');
+    if (captionPath && !location.hash && app.session) {
+      const target = `#\/live\/captions\/${captionPath[1]}\/${captionPath[2]}`;
+      try { history.replaceState(null, '', target); } catch (_) { location.hash = target; }
+    }
     applyRoute();
     setInterval(() => {
       if (app.session && !document.hidden) refreshAll();

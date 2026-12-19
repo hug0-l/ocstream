@@ -473,6 +473,22 @@ impl ProgramStore {
         Ok(self.items.remove(pos))
     }
 
+    /// Duplicate a program with its full nested rendition tree. The copy is
+    /// named `<name> copy` (clamped to 120 characters) and receives a fresh id.
+    pub fn copy(&mut self, id: u32) -> Result<u32, StoreError> {
+        let source = self
+            .get(id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(format!("program {id} not found")))?;
+        let base = format!("{} copy", source.name);
+        let name: String = if base.chars().count() > 120 {
+            base.chars().take(120).collect()
+        } else {
+            base
+        };
+        self.create(&name, &source.description, source.renditions)
+    }
+
     /// Replace all programs from JSON objects (used by config import). IDs are
     /// reassigned sequentially from 1.
     pub fn replace_from_values(&mut self, items: &[Value]) -> Result<usize, StoreError> {
@@ -603,7 +619,12 @@ impl ProgramStore {
 /// One scheduled channel activation (epoch milliseconds `start_ms`).
 ///
 /// `fired` becomes true once the schedule executor has started the channel for
-/// this schedule; fired schedules never start a channel again.
+/// this occurrence; fired schedules never start a channel again. Recurring
+/// schedules re-arm on the next occurrence after firing until their end/range
+/// bound is reached.
+///
+/// The event fields (`recurrence`, `weekdays`, `end_ms`, `range_*`, `time_*`,
+/// `title`) are optional on load and default to a one-off activation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledChannel {
     pub id: u32,
@@ -611,9 +632,44 @@ pub struct ScheduledChannel {
     pub start_ms: u64,
     pub note: Option<String>,
     pub fired: bool,
+    /// `once`, `daily`, `weekly` or `monthly`.
+    pub recurrence: String,
+    /// Weekday numbers, 0 = Sunday .. 6 = Saturday, sorted and deduplicated.
+    pub weekdays: Vec<u8>,
+    /// Optional event end (epoch ms); must be after `start_ms`.
+    pub end_ms: Option<u64>,
+    /// Optional recurrence range start (epoch ms).
+    pub range_start_ms: Option<u64>,
+    /// Optional recurrence range end (epoch ms).
+    pub range_end_ms: Option<u64>,
+    /// Optional daily event-time window start (`HH:MM`).
+    pub time_start: Option<String>,
+    /// Optional daily event-time window end (`HH:MM`).
+    pub time_end: Option<String>,
+    /// Optional event title.
+    pub title: Option<String>,
 }
 
 impl ScheduledChannel {
+    /// One-off activation with every event field at its default.
+    pub fn new(id: u32, channel_id: u32, start_ms: u64, note: Option<String>) -> Self {
+        Self {
+            id,
+            channel_id,
+            start_ms,
+            note,
+            fired: false,
+            recurrence: "once".into(),
+            weekdays: Vec::new(),
+            end_ms: None,
+            range_start_ms: None,
+            range_end_ms: None,
+            time_start: None,
+            time_end: None,
+            title: None,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -621,11 +677,20 @@ impl ScheduledChannel {
             "start_ms": self.start_ms,
             "note": self.note,
             "fired": self.fired,
+            "recurrence": self.recurrence,
+            "weekdays": self.weekdays,
+            "end_ms": self.end_ms,
+            "range_start_ms": self.range_start_ms,
+            "range_end_ms": self.range_end_ms,
+            "time_start": self.time_start,
+            "time_end": self.time_end,
+            "title": self.title,
         })
     }
 
     /// Restore a schedule from the shape produced by [`Self::to_json`].
-    /// Unknown fields are ignored; a missing `fired` defaults to `false`.
+    /// Unknown fields are ignored; a missing `fired` defaults to `false` and
+    /// missing event fields default to a one-off activation.
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let obj = value
             .as_object()
@@ -652,13 +717,286 @@ impl ScheduledChannel {
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err("schedule.fired must be a boolean".into()),
         };
-        Ok(Self {
+        let recurrence = match obj.get("recurrence") {
+            None | Some(Value::Null) => "once".to_string(),
+            Some(raw) => {
+                parse_recurrence_value(raw).map_err(|err| format!("schedule: {err}"))?
+            }
+        };
+        let weekdays = match obj.get("weekdays") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(raw) => parse_weekdays_value(raw).map_err(|err| format!("schedule: {err}"))?,
+        };
+        let end_ms = parse_optional_epoch(obj.get("end_ms"), "end_ms")
+            .map_err(|err| format!("schedule: {err}"))?;
+        let range_start_ms = parse_optional_epoch(obj.get("range_start_ms"), "range_start_ms")
+            .map_err(|err| format!("schedule: {err}"))?;
+        let range_end_ms = parse_optional_epoch(obj.get("range_end_ms"), "range_end_ms")
+            .map_err(|err| format!("schedule: {err}"))?;
+        let time_start = parse_optional_clock(obj.get("time_start"), "time_start")
+            .map_err(|err| format!("schedule: {err}"))?;
+        let time_end = parse_optional_clock(obj.get("time_end"), "time_end")
+            .map_err(|err| format!("schedule: {err}"))?;
+        let title = parse_optional_title(obj.get("title")).map_err(|err| format!("schedule: {err}"))?;
+        let schedule = Self {
             id,
             channel_id,
             start_ms,
             note,
             fired,
-        })
+            recurrence,
+            weekdays,
+            end_ms,
+            range_start_ms,
+            range_end_ms,
+            time_start,
+            time_end,
+            title,
+        };
+        schedule
+            .validate_event()
+            .map_err(|err| format!("schedule: {err}"))?;
+        Ok(schedule)
+    }
+
+    /// Validate the structured event fields.
+    pub fn validate_event(&self) -> Result<(), String> {
+        if !matches!(self.recurrence.as_str(), "once" | "daily" | "weekly" | "monthly") {
+            return Err(format!(
+                "recurrence must be one of once, daily, weekly, monthly (got '{}')",
+                self.recurrence
+            ));
+        }
+        if let Some(end_ms) = self.end_ms {
+            if end_ms <= self.start_ms {
+                return Err("invalid range: end must be after start".into());
+            }
+        }
+        if let (Some(start), Some(end)) = (self.range_start_ms, self.range_end_ms) {
+            if end < start {
+                return Err("invalid range: range end must not be before range start".into());
+            }
+        }
+        for day in &self.weekdays {
+            if *day > 6 {
+                return Err("weekdays entries must be integers in 0..=6".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Next occurrence after `now_ms` for recurring schedules, or `None` when
+    /// the schedule is one-off or its end/range bound is exhausted.
+    pub fn next_occurrence_after(&self, now_ms: u64) -> Option<u64> {
+        if self.recurrence == "once" {
+            return None;
+        }
+        let limit = match (self.end_ms, self.range_end_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mut next = self.start_ms;
+        for _ in 0..100_000 {
+            next = advance_occurrence(next, &self.recurrence)?;
+            if next > now_ms && next > self.start_ms {
+                if let Some(limit) = limit {
+                    if next > limit {
+                        return None;
+                    }
+                }
+                return Some(next);
+            }
+        }
+        None
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian civil date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of [`days_from_civil`]: returns `(year, month, day)`.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Advance one occurrence: `+1 day`, `+7 days` or `+1 calendar month` (UTC,
+/// clamping the day-of-month to the target month's length).
+pub fn advance_occurrence(ms: u64, recurrence: &str) -> Option<u64> {
+    const DAY_MS: u64 = 86_400_000;
+    match recurrence {
+        "daily" | "weekly" => {
+            let add = if recurrence == "weekly" { 7 } else { 1 } * DAY_MS;
+            ms.checked_add(add)
+        }
+        "monthly" => {
+            let days = (ms / DAY_MS) as i64;
+            let rem = ms % DAY_MS;
+            let (year, month, day) = civil_from_days(days);
+            let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+            let nd = day.min(days_in_month(ny, nm));
+            let ndays = days_from_civil(ny, nm, nd);
+            if ndays < 0 {
+                return None;
+            }
+            (ndays as u64).checked_mul(DAY_MS).and_then(|base| base.checked_add(rem))
+        }
+        _ => None,
+    }
+}
+
+/// Normalize a recurrence string (`Once`, `Does Not Repeat`, `Daily`, ...).
+pub fn parse_recurrence_text(text: &str) -> Result<String, String> {
+    let lower = text.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "once" | "does not repeat" | "does_not_repeat" | "none" | "single" | "" => {
+            Ok("once".into())
+        }
+        "daily" | "every day" => Ok("daily".into()),
+        "weekly" | "every week" => Ok("weekly".into()),
+        "monthly" | "every month" => Ok("monthly".into()),
+        _ => Err(format!(
+            "recurrence must be one of once, daily, weekly, monthly (got '{text}')"
+        )),
+    }
+}
+
+/// Parse a recurrence JSON value.
+pub fn parse_recurrence_value(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(text) => parse_recurrence_text(text),
+        _ => Err("recurrence must be a string".into()),
+    }
+}
+
+/// Parse a weekdays JSON value (array of 0..=6 numbers or short/long day names).
+pub fn parse_weekdays_value(value: &Value) -> Result<Vec<u8>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| "weekdays must be an array".to_string())?;
+    let mut days: Vec<u8> = Vec::new();
+    for item in items {
+        let day = if let Some(number) = item.as_u64() {
+            if number > 6 {
+                return Err("weekdays entries must be integers in 0..=6".into());
+            }
+            number as u8
+        } else if let Some(text) = item.as_str() {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "sun" | "sunday" => 0,
+                "1" | "mon" | "monday" => 1,
+                "2" | "tue" | "tues" | "tuesday" => 2,
+                "3" | "wed" | "wednesday" => 3,
+                "4" | "thu" | "thur" | "thurs" | "thursday" => 4,
+                "5" | "fri" | "friday" => 5,
+                "6" | "sat" | "saturday" => 6,
+                _ => return Err(format!("weekdays entry '{text}' is not a weekday")),
+            }
+        } else {
+            return Err("weekdays entries must be integers in 0..=6 or day names".into());
+        };
+        days.push(day);
+    }
+    days.sort_unstable();
+    days.dedup();
+    Ok(days)
+}
+
+/// Parse an optional epoch-millisecond value (`null`/missing -> `None`).
+pub fn parse_optional_epoch(value: Option<&Value>, field: &str) -> Result<Option<u64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => parse_start_ms(raw)
+            .map(Some)
+            .map_err(|err| err.replace("start_ms", field)),
+    }
+}
+
+/// Parse an optional `HH:MM` clock value, returning it normalized to `HH:MM`.
+pub fn parse_optional_clock(value: Option<&Value>, field: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            normalize_clock(trimmed)
+                .map(Some)
+                .ok_or_else(|| format!("field '{field}' must be a time in HH:MM format"))
+        }
+        Some(_) => Err(format!("field '{field}' must be a string")),
+    }
+}
+
+/// Normalize `H:MM` / `HH:MM` (optional `:SS` suffix is ignored) to `HH:MM`.
+pub fn normalize_clock(text: &str) -> Option<String> {
+    let mut parts = text.split(':');
+    let hour: u32 = parts.next()?.trim().parse().ok()?;
+    let minute_text = parts.next()?.trim();
+    let minute: u32 = minute_text.parse().ok()?;
+    if minute_text.len() != 2 || hour > 23 || minute > 59 {
+        return None;
+    }
+    if let Some(seconds) = parts.next() {
+        if seconds.len() != 2 || seconds.parse::<u32>().ok().filter(|s| *s <= 59).is_none() {
+            return None;
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{hour:02}:{minute:02}"))
+}
+
+/// Parse an optional event title (trimmed; empty -> `None`; at most 200 chars).
+pub fn parse_optional_title(value: Option<&Value>) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.chars().count() > 200 {
+                return Err("field 'title' must be at most 200 characters".into());
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err("field 'title' must be a string".into()),
     }
 }
 
