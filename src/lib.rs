@@ -13,6 +13,7 @@ pub mod channel;
 pub mod http;
 pub mod identity;
 pub mod outputs;
+pub mod s3push;
 pub mod snmp;
 
 pub use channel::{Channel, ChannelError, ChannelManager, ChannelState, WorkerKind, Workers};
