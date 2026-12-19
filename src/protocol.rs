@@ -206,6 +206,7 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
         .to_string();
     let identifier = req.get("identifier").cloned().unwrap_or(Value::Null);
     let data = req.get("data").cloned().unwrap_or(Value::Null);
+    let context = req.get("context").cloned().unwrap_or(Value::Null);
     let c = command.as_str();
 
     match c {
@@ -765,6 +766,9 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
         "RequestChannelPreview" => vec![reply(c, &identifier, json!({ "ok": true }))],
 
         _ => {
+            if let Some(handled) = crate::live_domain::handle(&command, &data, &context) {
+                return vec![reply(c, &identifier, handled)];
+            }
             if crate::ws_commands::is_known(&command) {
                 vec![reply(
                     c,
