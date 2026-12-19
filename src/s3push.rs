@@ -6,21 +6,38 @@
 //! `#EXT-X-ENDLIST`, `.mpd` with closing `</MPD>`).
 //!
 //! [`put_object`] performs the real HTTP `PUT` for a path-style S3-compatible
-//! URL (`endpoint/bucket/key`) using a std-only `TcpStream` client, signed with
-//! AWS Signature Version 4 ([`crate::sigv4`]). Only `http://` endpoints are
-//! supported by the built-in client; `https://` endpoints are rejected with a
-//! clear error because TLS is not implemented in this dependency-free crate.
+//! URL (`endpoint/bucket/key`), signed with AWS Signature Version 4
+//! ([`crate::sigv4`]).
+//!
+//! * `http://` endpoints use the built-in plain `TcpStream` HTTP/1.1 client.
+//! * `https://` endpoints use the same signed request bytes over a `rustls`
+//!   TLS session with real certificate-chain and hostname verification. The
+//!   trust store combines the platform's public roots
+//!   (`rustls-native-certs`) with an optional extra CA bundle in PEM format
+//!   named by the `OCSTREAM_TLS_CA_FILE` environment variable. Certificate,
+//!   hostname and handshake failures are returned as clear
+//!   [`PushError::Transport`] errors; a missing/invalid CA file is a
+//!   [`PushError::Validation`] error reported before any connection attempt.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::fs;
+use std::io::{BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{json, Value};
 
 use crate::outputs::S3OutputConfig;
 use crate::sigv4::{self, SigningInput};
 
+/// Environment variable naming an additional CA certificate bundle (PEM) to
+/// trust for outbound `https://` S3 push requests. The bundle is added on top
+/// of the platform root store (default public roots remain trusted).
+pub const TLS_CA_FILE_ENV: &str = "OCSTREAM_TLS_CA_FILE";
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// Connect/read/write timeout for one built-in HTTP push request.
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,7 +156,8 @@ pub enum PushError {
     /// Request/configuration problem detected before or during preparation
     /// (maps to HTTP 400 in the JSON API).
     Validation(String),
-    /// Endpoint scheme is not supported by the built-in client (`https://`).
+    /// Endpoint scheme is not supported by the built-in client (retained for
+    /// API compatibility; unknown schemes are reported as [`PushError::Validation`]).
     UnsupportedScheme(String),
     /// DNS, TCP connect, timeout or I/O failure talking to the endpoint.
     Transport(String),
@@ -242,24 +260,25 @@ pub fn validate_object_key(key: &str) -> Result<String, String> {
 }
 
 struct EndpointParts {
+    /// `http` or `https`.
+    scheme: &'static str,
     authority: String,
     connect_addr: String,
+    /// Host name (no brackets or port) passed to TLS SNI / hostname checks.
+    tls_host: String,
     base_path_segments: Vec<String>,
 }
 
 fn parse_http_endpoint(endpoint: &str) -> Result<EndpointParts, PushError> {
-    if endpoint.starts_with("https://") {
-        return Err(PushError::UnsupportedScheme(
-            "https endpoints are not supported by the built-in S3 push client (only http:// is); \
-             use an http:// endpoint or a TLS-terminating proxy"
-                .into(),
-        ));
-    }
-    let rest = endpoint.strip_prefix("http://").ok_or_else(|| {
-        PushError::Validation(
+    let (scheme, rest, default_port) = if let Some(rest) = endpoint.strip_prefix("http://") {
+        ("http", rest, 80u16)
+    } else if let Some(rest) = endpoint.strip_prefix("https://") {
+        ("https", rest, 443u16)
+    } else {
+        return Err(PushError::Validation(
             "outputs.endpoint must start with lowercase http:// or https://".into(),
-        )
-    })?;
+        ));
+    };
     if rest.is_empty()
         || rest
             .chars()
@@ -280,25 +299,30 @@ fn parse_http_endpoint(endpoint: &str) -> Result<EndpointParts, PushError> {
             "outputs.endpoint must include a host".into(),
         ));
     }
-    let connect_addr = if authority.starts_with('[') {
+    let (connect_addr, tls_host) = if authority.starts_with('[') {
         match authority.find(']') {
-            Some(close) if authority[close + 1..].starts_with(':') => authority.clone(),
-            Some(close) if close + 1 == authority.len() => format!("{authority}:80"),
+            Some(close) if authority[close + 1..].starts_with(':') => {
+                (authority.clone(), authority[1..close].to_string())
+            }
+            Some(close) if close + 1 == authority.len() => (
+                format!("{authority}:{default_port}"),
+                authority[1..close].to_string(),
+            ),
             _ => {
                 return Err(PushError::Validation(
                     "outputs.endpoint has an invalid IPv6 authority".into(),
                 ))
             }
         }
-    } else if authority.contains(':') {
-        if authority.ends_with(':') {
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() {
             return Err(PushError::Validation(
                 "outputs.endpoint has an empty port".into(),
             ));
         }
-        authority.clone()
+        (authority.clone(), host.to_string())
     } else {
-        format!("{authority}:80")
+        (format!("{authority}:{default_port}"), authority.clone())
     };
     let path = &rest[authority.len()..];
     let base_path_segments: Vec<String> = path
@@ -307,8 +331,10 @@ fn parse_http_endpoint(endpoint: &str) -> Result<EndpointParts, PushError> {
         .map(|segment| segment.to_string())
         .collect();
     Ok(EndpointParts {
+        scheme,
         authority,
         connect_addr,
+        tls_host,
         base_path_segments,
     })
 }
@@ -440,49 +466,83 @@ pub fn put_object_with_headers(
         env!("CARGO_PKG_VERSION")
     );
 
-    let addresses: Vec<_> = parts
-        .connect_addr
-        .to_socket_addrs()
-        .map_err(|err| PushError::Transport(format!("cannot resolve {}: {err}", parts.connect_addr)))?
-        .collect();
-    if addresses.is_empty() {
-        return Err(PushError::Transport(format!(
-            "cannot resolve {}: no addresses",
-            parts.connect_addr
-        )));
-    }
-    let mut last_error = None;
-    let mut connected = None;
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, PUSH_TIMEOUT) {
-            Ok(stream) => {
-                connected = Some(stream);
-                break;
-            }
-            Err(err) => last_error = Some(err),
-        }
-    }
-    let mut stream = match connected {
-        Some(stream) => stream,
-        None => {
-            let detail = last_error
-                .map(|err| err.to_string())
-                .unwrap_or_else(|| "connect failed".into());
-            return Err(PushError::Transport(format!(
-                "cannot connect to {}: {detail}",
-                parts.connect_addr
-            )));
-        }
+    // For https endpoints build the verified TLS client before connecting so a
+    // broken custom CA file is reported as a validation error immediately.
+    let tls_config = if parts.scheme == "https" {
+        let ca_file = tls_ca_file_path();
+        Some(build_tls_client_config(ca_file.as_deref())?)
+    } else {
+        None
     };
-    let _ = stream.set_read_timeout(Some(PUSH_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(PUSH_TIMEOUT));
-    stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.flush())
-        .map_err(|err| PushError::Transport(format!("cannot send request: {err}")))?;
 
-    let raw_response = read_http_response(&mut stream)?;
+    let tcp = connect_endpoint(&parts.connect_addr)?;
+
+    let raw_response = if let Some(config) = tls_config {
+        let server_name = ServerName::try_from(parts.tls_host.clone()).map_err(|err| {
+            PushError::Transport(format!(
+                "TLS: invalid server name '{}' for {}: {err}",
+                parts.tls_host, parts.authority
+            ))
+        })?;
+        let connection = ClientConnection::new(config, server_name).map_err(|err| {
+            PushError::Transport(format!(
+                "TLS setup failed for {}: {err}",
+                parts.authority
+            ))
+        })?;
+        let mut stream = StreamOwned::new(connection, tcp);
+        if let Err(err) = stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(body))
+            .and_then(|_| stream.flush())
+        {
+            if stream.conn.is_handshaking() || looks_like_tls_error(&err.to_string()) {
+                return Err(classify_tls_error(
+                    &parts.authority,
+                    &parts.tls_host,
+                    &err.to_string(),
+                ));
+            }
+            return Err(PushError::Transport(format!("cannot send request: {err}")));
+        }
+        match read_http_response_bytes(&mut stream) {
+            Ok(raw) => raw,
+            Err(ResponseReadError::TooLarge(limit)) => {
+                return Err(PushError::Protocol(format!(
+                    "push target response exceeds {limit} bytes"
+                )))
+            }
+            Err(ResponseReadError::Timeout) => {
+                return Err(PushError::Transport(
+                    "timed out waiting for the push target response".into(),
+                ))
+            }
+            Err(ResponseReadError::Io(err)) => {
+                let detail = err.to_string();
+                if stream.conn.is_handshaking() || looks_like_tls_error(&detail) {
+                    return Err(classify_tls_error(
+                        &parts.authority,
+                        &parts.tls_host,
+                        &detail,
+                    ));
+                }
+                return Err(PushError::Transport(format!(
+                    "cannot read push target response: {detail}"
+                )));
+            }
+        }
+    } else {
+        let mut stream = tcp;
+        let _ = stream.set_read_timeout(Some(PUSH_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(PUSH_TIMEOUT));
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(body))
+            .and_then(|_| stream.flush())
+            .map_err(|err| PushError::Transport(format!("cannot send request: {err}")))?;
+        read_http_response(&mut stream)?
+    };
+
     let response = parse_http_response(&raw_response)?;
     if !(200..300).contains(&response.status) {
         return Err(PushError::HttpStatus {
@@ -491,7 +551,7 @@ pub fn put_object_with_headers(
         });
     }
 
-    let url = format!("http://{}{}", parts.authority, canonical_uri);
+    let url = format!("{}://{}{}", parts.scheme, parts.authority, canonical_uri);
     Ok(HttpPushResult {
         region,
         key,
@@ -506,6 +566,149 @@ pub fn put_object_with_headers(
         etag: response.etag,
         response_body: response.body,
     })
+}
+
+/// Resolve and connect to `connect_addr` (host:port) with [`PUSH_TIMEOUT`].
+fn connect_endpoint(connect_addr: &str) -> Result<TcpStream, PushError> {
+    let addresses: Vec<_> = connect_addr
+        .to_socket_addrs()
+        .map_err(|err| PushError::Transport(format!("cannot resolve {connect_addr}: {err}")))?
+        .collect();
+    if addresses.is_empty() {
+        return Err(PushError::Transport(format!(
+            "cannot resolve {connect_addr}: no addresses"
+        )));
+    }
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, PUSH_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(PUSH_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(PUSH_TIMEOUT));
+                return Ok(stream);
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let detail = last_error
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "connect failed".into());
+    Err(PushError::Transport(format!(
+        "cannot connect to {connect_addr}: {detail}"
+    )))
+}
+
+/// Optional path of the extra CA bundle configured through
+/// [`TLS_CA_FILE_ENV`] (blank values are ignored).
+fn tls_ca_file_path() -> Option<std::path::PathBuf> {
+    std::env::var(TLS_CA_FILE_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Build the rustls client configuration used for `https://` pushes: trust
+/// the platform native root store plus, when supplied, every PEM certificate
+/// in `ca_file`. Returns a [`PushError::Validation`] error when the configured
+/// CA file cannot be read or contains no usable certificate.
+#[allow(deprecated)]
+pub(crate) fn build_tls_client_config(
+    ca_file: Option<&Path>,
+) -> Result<Arc<ClientConfig>, PushError> {
+    let mut roots = RootCertStore::empty();
+    // Load the platform trust store first (public roots for real endpoints),
+    // caching the parsed native certificates for the process lifetime.
+    // Individual malformed platform entries are skipped rather than aborting.
+    for cert in native_root_certs() {
+        let _ = roots.add(cert.clone());
+    }
+    if let Some(path) = ca_file {
+        let bytes = fs::read(path).map_err(|err| {
+            PushError::Validation(format!(
+                "cannot read {TLS_CA_FILE_ENV} '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let mut reader = BufReader::new(Cursor::new(bytes));
+        let mut added = 0usize;
+        for cert in rustls_pemfile::certs(&mut reader) {
+            let cert = cert.map_err(|err| {
+                PushError::Validation(format!(
+                    "invalid PEM certificate in {TLS_CA_FILE_ENV} '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            roots.add(cert).map_err(|err| {
+                PushError::Validation(format!(
+                    "invalid CA certificate in {TLS_CA_FILE_ENV} '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(PushError::Validation(format!(
+                "{TLS_CA_FILE_ENV} '{}' contains no CERTIFICATE PEM blocks",
+                path.display()
+            )));
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| PushError::Validation(format!("cannot initialize TLS client: {err}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Platform trust store certificates loaded once per process.
+fn native_root_certs() -> &'static [CertificateDer<'static>] {
+    static NATIVE_ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
+    NATIVE_ROOTS
+        .get_or_init(|| rustls_native_certs::load_native_certs().certs)
+        .as_slice()
+}
+
+fn looks_like_tls_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "tls",
+        "certificate",
+        "notvalidforname",
+        "unknownissuer",
+        "handshake",
+        "alert",
+        "close_notify",
+        "decrypt",
+        "signature",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Turn a rustls/IO failure into a clear TLS/hostname error message.
+fn classify_tls_error(authority: &str, host: &str, detail: &str) -> PushError {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("notvalidforname")
+        || lower.contains("not valid for name")
+        || lower.contains("hostname")
+    {
+        PushError::Transport(format!(
+            "TLS hostname verification failed for {host} ({authority}): {detail}"
+        ))
+    } else if lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("badcertificate")
+        || lower.contains("signature")
+    {
+        PushError::Transport(format!(
+            "TLS certificate verification failed for {host} ({authority}): {detail}"
+        ))
+    } else {
+        PushError::Transport(format!("TLS handshake with {authority} failed: {detail}"))
+    }
 }
 
 /// Execute one push attempt and record it in `state` (`upload_ok` on 2xx,
@@ -532,7 +735,15 @@ pub fn push_file(
     }
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, PushError> {
+enum ResponseReadError {
+    TooLarge(usize),
+    Timeout,
+    Io(std::io::Error),
+}
+
+fn read_http_response_bytes<R: Read + ?Sized>(
+    stream: &mut R,
+) -> Result<Vec<u8>, ResponseReadError> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -541,9 +752,7 @@ fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, PushError> {
             Ok(read) => {
                 buf.extend_from_slice(&chunk[..read]);
                 if buf.len() > MAX_RESPONSE_BYTES {
-                    return Err(PushError::Protocol(format!(
-                        "push target response exceeds {MAX_RESPONSE_BYTES} bytes"
-                    )));
+                    return Err(ResponseReadError::TooLarge(MAX_RESPONSE_BYTES));
                 }
                 if response_is_complete(&buf) {
                     break;
@@ -561,19 +770,36 @@ fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, PushError> {
                 if response_is_complete(&buf) {
                     break;
                 }
-                return Err(PushError::Transport(
-                    "timed out waiting for the push target response".into(),
-                ));
+                return Err(ResponseReadError::Timeout);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(PushError::Transport(format!(
-                    "cannot read push target response: {err}"
-                )))
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // TLS peers may close the transport without close_notify after
+                // a complete Content-Length response; accept that and record
+                // the EOF error otherwise.
+                if response_is_complete(&buf) {
+                    break;
+                }
+                return Err(ResponseReadError::Io(err));
             }
+            Err(err) => return Err(ResponseReadError::Io(err)),
         }
     }
     Ok(buf)
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, PushError> {
+    read_http_response_bytes(stream).map_err(|err| match err {
+        ResponseReadError::TooLarge(limit) => PushError::Protocol(format!(
+            "push target response exceeds {limit} bytes"
+        )),
+        ResponseReadError::Timeout => {
+            PushError::Transport("timed out waiting for the push target response".into())
+        }
+        ResponseReadError::Io(err) => {
+            PushError::Transport(format!("cannot read push target response: {err}"))
+        }
+    })
 }
 
 fn response_is_complete(buf: &[u8]) -> bool {
@@ -908,19 +1134,80 @@ mod tests {
     }
 
     #[test]
-    fn https_endpoint_returns_clear_error_without_connecting() {
-        let mut config = mock_config("127.0.0.1:1", "us-east-1");
-        config.endpoint = "https://s3.example.test".into();
-        let err = put_object(&config, "a.ts", b"x").unwrap_err();
-        match &err {
-            PushError::UnsupportedScheme(message) => {
-                assert!(message.contains("https"), "{message}");
-                assert!(message.contains("not supported"), "{message}");
-            }
-            other => panic!("unexpected error: {other:?}"),
+    fn endpoint_parser_accepts_https_with_default_port_and_tls_host() {
+        let parts = parse_http_endpoint("https://s3.example.test").unwrap();
+        assert_eq!(parts.scheme, "https");
+        assert_eq!(parts.authority, "s3.example.test");
+        assert_eq!(parts.connect_addr, "s3.example.test:443");
+        assert_eq!(parts.tls_host, "s3.example.test");
+        assert!(parts.base_path_segments.is_empty());
+
+        let parts = parse_http_endpoint("https://LocalHost:9443/tenant/prefix").unwrap();
+        assert_eq!(parts.scheme, "https");
+        assert_eq!(parts.authority, "LocalHost:9443");
+        assert_eq!(parts.connect_addr, "LocalHost:9443");
+        assert_eq!(parts.tls_host, "LocalHost");
+        assert_eq!(parts.base_path_segments, vec!["tenant", "prefix"]);
+
+        let parts = parse_http_endpoint("https://[::1]").unwrap();
+        assert_eq!(parts.connect_addr, "[::1]:443");
+        assert_eq!(parts.tls_host, "::1");
+
+        let parts = parse_http_endpoint("http://127.0.0.1:9000").unwrap();
+        assert_eq!(parts.scheme, "http");
+        assert_eq!(parts.connect_addr, "127.0.0.1:9000");
+
+        for bad in [
+            "ftp://example.test",
+            "https://",
+            "https:///path",
+            "https://:443",
+            "https://host:",
+        ] {
+            assert!(
+                matches!(parse_http_endpoint(bad), Err(PushError::Validation(_))),
+                "{bad:?}"
+            );
         }
-        assert!(err.is_validation());
-        assert!(err.to_string().contains("https"));
+    }
+
+    #[test]
+    fn tls_error_classification_and_ca_validation_are_clear() {
+        let hostname = classify_tls_error(
+            "localhost:443",
+            "localhost",
+            "invalid peer certificate: NotValidForName(NotValidForName)",
+        )
+        .to_string();
+        assert!(hostname.contains("TLS hostname verification failed"), "{hostname}");
+        assert!(hostname.contains("localhost"), "{hostname}");
+
+        let certificate = classify_tls_error(
+            "s3.example.test:443",
+            "s3.example.test",
+            "invalid peer certificate: UnknownIssuer",
+        )
+        .to_string();
+        assert!(certificate.contains("TLS certificate verification failed"), "{certificate}");
+        assert!(certificate.contains("UnknownIssuer"), "{certificate}");
+
+        let handshake = classify_tls_error(
+            "s3.example.test:443",
+            "s3.example.test",
+            "received fatal alert: HandshakeFailure",
+        )
+        .to_string();
+        assert!(handshake.contains("TLS handshake with s3.example.test:443 failed"), "{handshake}");
+
+        // A missing CA file is a validation error reported before any connection.
+        let missing = std::env::temp_dir().join(format!(
+            "ocstream-missing-ca-{}.pem",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let err = build_tls_client_config(Some(&missing)).unwrap_err();
+        assert!(matches!(err, PushError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains(TLS_CA_FILE_ENV));
     }
 
     #[test]

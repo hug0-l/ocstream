@@ -32,6 +32,7 @@ pub mod http;
 pub mod hwaccel;
 pub mod identity;
 pub mod live_domain;
+pub mod live_publish;
 pub mod live_segmenter;
 pub mod media_pipeline;
 #[cfg(windows)]

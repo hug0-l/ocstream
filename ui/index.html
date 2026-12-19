@@ -698,13 +698,71 @@
                 <p class="note">Validation uses the same rules as <code>outputs.rs</code> (lowercase scheme with host, non-empty bucket and keys, mode push/deploy). Save sends PUT /api/outputs/config and stores the validated configuration in the running service; the stored secret is never displayed.</p>
               </section>
 
+              <section class="panel" aria-labelledby="live-publish-title" id="live-publish-panel">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Live backend · GET/POST /api/live/publish</p>
+                    <h2 class="card-title" id="live-publish-title">Live Publish</h2>
+                  </div>
+                  <span class="pill" id="live-publish-pill">idle</span>
+                </div>
+                <p class="note">Bounded outbound ffmpeg publisher: RTMP/RTMPS (FLV, H.264/AAC), SRT, RIST, MPEG-TS over TCP/UDP, UDP MPEG-TS, RTP and TCP. Each job has a hard timeout, exposes PID/status/stderr and is killed and reaped on stop, cancel or timeout.</p>
+                <form id="live-publish-form" class="config-form" autocomplete="off" novalidate>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="live-publish-protocol">Protocol</label>
+                      <select id="live-publish-protocol">
+                        <option value="rtmp">rtmp (FLV, H.264/AAC)</option>
+                        <option value="rtmps">rtmps (FLV over TLS)</option>
+                        <option value="srt">srt (MPEG-TS)</option>
+                        <option value="rist">rist (MPEG-TS)</option>
+                        <option value="mpegts">mpegts (TCP/UDP)</option>
+                        <option value="udp">udp (MPEG-TS)</option>
+                        <option value="rtp">rtp (MPEG-TS)</option>
+                        <option value="tcp">tcp (MPEG-TS)</option>
+                      </select>
+                    </div>
+                    <div class="field field-span">
+                      <label for="live-publish-target">Target URL</label>
+                      <input id="live-publish-target" type="text" placeholder="rtmp://host:1935/app/stream or srt://host:9000" maxlength="2048" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="live-publish-source-file">Source file (optional)</label>
+                      <input id="live-publish-source-file" type="text" placeholder="Local source media file" maxlength="2048" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="live-publish-source-url">or Source URL / lavfi</label>
+                      <input id="live-publish-source-url" type="text" placeholder="Remote URL or lavfi:testsrc2=size=320x180:rate=25" maxlength="2048" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="live-publish-timeout">Timeout (seconds)</label>
+                      <input id="live-publish-timeout" type="number" min="1" max="86400" value="3600">
+                    </div>
+                    <div class="field">
+                      <label for="live-publish-package-id">Package id (optional)</label>
+                      <input id="live-publish-package-id" type="number" min="1" placeholder="Linked package">
+                    </div>
+                  </div>
+                  <div class="toolbar-actions form-actions">
+                    <button class="btn btn-sm btn-primary" type="submit" id="live-publish-start">Start Publish</button>
+                    <button class="btn btn-sm" type="button" id="live-publish-refresh">Refresh Jobs</button>
+                    <button class="btn btn-sm" type="button" id="live-publish-stop">Stop Selected</button>
+                    <button class="btn btn-sm btn-danger" type="button" id="live-publish-cancel">Cancel Selected</button>
+                  </div>
+                  <p class="form-msg" id="live-publish-msg" role="status" aria-live="polite"></p>
+                </form>
+                <ul class="plain-list" id="live-publish-jobs" aria-label="Live publish jobs"></ul>
+                <p class="status-line" id="live-publish-detail">No publish job selected.</p>
+                <pre id="live-publish-stderr" class="note" style="white-space: pre-wrap; max-height: 12rem; overflow: auto;"></pre>
+              </section>
+
               <section class="panel" aria-labelledby="s3-hints-title">
                 <div class="card-head">
                   <div>
                     <p class="panel-kicker">Model reference</p>
                     <h2 class="card-title" id="s3-hints-title">S3 Push state hints</h2>
                   </div>
-                  <span class="pill pill-quiet">no upload transport</span>
+                  <span class="pill pill-quiet">HTTP / verified HTTPS</span>
                 </div>
                 <div class="hint-grid">
                   <div class="hint-card">
@@ -720,7 +778,7 @@
                     <p>Completion is observed from manifest content: <code>.m3u8</code> must contain <code>#EXT-X-ENDLIST</code>; <code>.mpd</code> must contain <code>&lt;/MPD&gt;</code>.</p>
                   </div>
                 </div>
-                <p class="note">Read-only summary of the pure state machine in <code>src/s3push.rs</code>; this build performs no network transfer.</p>
+                <p class="note">Summary of the state machine and transport in <code>src/s3push.rs</code>. <code>POST /api/outputs/push</code> performs real SigV4-signed <code>PUT</code> transfers to plain HTTP endpoints and to HTTPS endpoints with certificate/hostname verification (platform public roots plus an optional extra CA PEM in <code>OCSTREAM_TLS_CA_FILE</code>).</p>
               </section>
             </div>
           </div>
@@ -2004,7 +2062,7 @@
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
       </header>
       <div class="modal-body">
-        <p class="modal-note">Output packages are stored through POST/PUT /api/packages. Config is a JSON object; HLS and DASH packages materialize to real placeholder manifests under data/packages/&lt;id&gt;/.</p>
+        <p class="modal-note">Output packages are stored through POST/PUT /api/packages. Config is a JSON object; a readable source_file materializes real ffmpeg outputs under data/packages/&lt;id&gt;/ (otherwise minimal placeholders are written).</p>
         <div class="field">
           <label for="package-name">Name <span class="req">*</span></label>
           <input id="package-name" type="text" placeholder="Primary HLS" maxlength="120" autocomplete="off" required>

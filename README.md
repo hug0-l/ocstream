@@ -26,8 +26,9 @@ branding is reported.
 
 ## Current scope
 
-This is the standalone product slice (state-file persistence, real worker child processes, output
-package materialization and built-in SigV4 HTTP push; no media capture/encode pipeline yet):
+This is the standalone product slice (state-file persistence, real worker child processes, real
+ffmpeg-backed output package materialization, SigV4 HTTP(S) push and a bounded outbound live
+publisher; no capture-card/NDI/ST2110 ingest pipeline yet):
 
 - [x] Product, service, install, specification and shared persistence-role identity (`identity.rs`)
 - [x] Channel state machine, in-memory channel manager, worker snapshot and **real per-channel
@@ -40,14 +41,30 @@ package materialization and built-in SigV4 HTTP push; no media capture/encode pi
       lowercase strings (`hls`, `dash`, `rtmp`, `mp4`, `youtubelive`, `facebooklive`,
       `transportstream`, `cmaf`, `periscope`, `rtmpazure`, `mp3`), CRUD
       `GET/POST/PUT/DELETE /api/packages`, persisted in the state snapshot, and
-      `POST /api/packages/{id}/materialize` writing real minimal files under
-      `data/packages/<id>/` (HLS `index.m3u8` + `seg000000.ts`, DASH `manifest.mpd`, others
-      `descriptor.json`)
+      `POST /api/packages/{id}/materialize`:
+      with a readable `source_file` ffmpeg builds real outputs for HLS, DASH, MP4, MPEG-TS
+      (`transportstream`, `.ts` always), MP3 (`libmp3lame` with `libshine`/`mp3` encoder
+      fallback, optional `mp3_encoder` override) and CMAF (fragmented MP4 HLS `index.m3u8` +
+      `init.mp4` + `seg*.m4s` and DASH `manifest.mpd` + `init-stream*.m4s` +
+      `chunk-stream*.m4s`); without a source minimal placeholder files are written; live/platform
+      types (`rtmp`, `youtubelive`, `facebooklive`, `periscope`, `rtmpazure`) never fake media:
+      without a target they emit an explicit `descriptor.json` (`"kind":"live_publish_destination"`,
+      `"media_produced":false`), and with a target materialization refuses and points at
+      `POST /api/live/publish`
 - [x] S3-compatible push/deploy output configuration validation with configurable `region`
       (default `us-east-1`; `outputs.rs`), pure-std SHA-256/HMAC-SHA256/AWS SigV4 (`sigv4.rs`), and
-      `POST /api/outputs/push` uploading via a path-style HTTP `PUT` from a `TcpStream` client to
-      `http://endpoint/bucket/key` (AWS4-HMAC-SHA256 signed; `https://` rejected with a clear
-      error), recording attempts/results in `AppState::last_push` (`S3PushState`)
+      `POST /api/outputs/push` uploading via a path-style HTTP `PUT` with unchanged AWS4-HMAC-SHA256
+      signing headers: `http://` uses the built-in `TcpStream` client and `https://` uses real
+      `rustls` TLS 1.2/1.3 with certificate-chain and hostname verification against the platform
+      public roots plus an optional extra CA PEM configured in `OCSTREAM_TLS_CA_FILE` (details in
+      the HTTPS trust section), recording attempts/results in `AppState::last_push` (`S3PushState`)
+- [x] Bounded outbound live publisher (`live_publish.rs`): `GET/POST /api/live/publish`,
+      `GET /api/live/publish/{id}` and `POST /api/live/publish/{id}/{stop|cancel}` start long-running
+      ffmpeg children with explicit argv (never a shell) for `rtmp`/`rtmps` (FLV, H.264/AAC),
+      `srt`, `rist`, `mpegts` (TCP/UDP), `udp`, `rtp` (`rtp_mpegts`) and `tcp`; jobs honor the
+      hwaccel encoder/capacity policy with CPU fallback for hardware init failures, expose
+      PID/status/exit code/args/bounded stderr, enforce a concurrency bound, history cap and hard
+      per-job timeout watchdog, and kill/reap children on stop, cancel, timeout or drop
 - [x] SNMP agent configuration validation and a configurable clean-room placeholder OID map
       (`snmp.rs`)
 - [x] Std-only HTTP/1.1 JSON server, Content-Length body parsing and the control API
@@ -111,15 +128,20 @@ package materialization and built-in SigV4 HTTP push; no media capture/encode pi
       local-mock-S3-push integration tests
 
 Not in this slice: media capture/encode/preview orchestration beyond the documented ffmpeg
-pipeline helpers, gRPC, a Windows service/MSI installer, TLS/HTTPS listeners (both the HTTP API
-and WebSocket listener speak plain HTTP/WS on loopback; adding TLS is a remaining gap), SNMP
-packet processing beyond the documented agent, and loading a generated `gen-config` document
-into `serve`. `serve` and `serve-ws` load the JSON state file and bind loopback only; uploaded
-assets are decoded and written to `data/assets/` on disk as separate files (their bytes are not
-stored in the state JSON) and materialized package files live under `data/packages/<id>/` (also
-not stored in the state JSON). The standalone WebSocket command listener is started separately
-with `serve-ws <port>`. Runtime login sessions are held in memory only and are not persisted, so
-restarting the server signs sessions out.
+pipeline helpers, gRPC, a Windows service/MSI installer, inbound TLS/HTTPS listeners (the HTTP API
+and WebSocket listener still speak plain HTTP/WS on loopback; outbound `https://` S3 push has real
+verified TLS, inbound TLS listeners remain a gap), SNMP packet processing beyond the documented
+agent, and loading a generated `gen-config` document into `serve`. Outbound live publishing was
+verified locally with loopback peers for RTMP, SRT, UDP, TCP and RTP; `rtmps` and `rist` publish
+commands are validated/built and covered by argument tests in this build, but no local TLS-RTMP or
+RIST listener peer is exercised by the automated tests, and `rtmps` server-certificate trust comes
+from the installed ffmpeg build's protocol stack (there is no separate OCSTREAM TLS option for
+`rtmps` publishing). `serve` and `serve-ws` load the JSON state file and bind loopback only;
+uploaded assets are decoded and written to `data/assets/` on disk as separate files (their bytes
+are not stored in the state JSON) and materialized package files live under `data/packages/<id>/`
+(also not stored in the state JSON). The standalone WebSocket command listener is started
+separately with `serve-ws <port>`. Runtime login sessions, the push queue, live publish jobs and
+`last_push` are held in memory only and are not persisted, so restarting the server clears them.
 
 ## Build and run
 
@@ -206,7 +228,7 @@ and return HTML, JavaScript and CSS instead.
 | PUT | `/api/packages/{id}` | partial package fields (`name`, `package_type`, `channel_id` incl. `null` to clear, `config`) | 200 | `{"ok":true,"package":{...}}` |
 | DELETE | `/api/packages/{id}` | - | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | POST | `/api/packages/{id}/copy` | - | 201 | `{"ok":true,"id":2,"package":{...}}` (config + variants copied) |
-| POST | `/api/packages/{id}/materialize` | ignored | 200 | `{"ok":true,"id":1,"package_type":"hls","directory":"data/packages/1","files":[...],"written":[...],"package":{...}}`; packages with variants also write `variants/<vid>/index.m3u8`+`seg000000.ts` (HLS) / `variants/<vid>/manifest.mpd` (DASH) / `variants/<vid>/descriptor.json` (other types) and an HLS `master.m3u8` referencing every variant; a readable `source_file` (variant config first, then package config) runs ffmpeg, otherwise minimal placeholders are written |
+| POST | `/api/packages/{id}/materialize` | ignored | 200 (500 when a live type has a configured target) | `{"ok":true,"id":1,"package_type":"hls","directory":"data/packages/1","files":[...],"written":[...],"package":{...}}`; a readable `source_file` (variant config first, then package config) runs ffmpeg: `hls` writes a VOD playlist + TS segments, `dash` a static MPD + `init-stream*.m4s`/`chunk-stream*.m4s` in the package dir, `mp4` `<stem>.mp4`, `transportstream` `<stem>.ts` (always, copied or transcoded for variants), `mp3` `<stem>.mp3` (real audio encode, optional `audio_bitrate_kbps` 16..=320 default 192, optional `mp3_encoder` with fallback `libmp3lame` → `libshine` → `mp3`), `cmaf` fragmented MP4 HLS (`index.m3u8` with `EXT-X-MAP:URI="init.mp4"`, `init.mp4`, `seg*.m4s`) plus DASH (`manifest.mpd`, `init-stream*.m4s`, `chunk-stream*.m4s`); packages with variants also write `variants/<vid>/…` (same per-type layout, transcoded ladder) and an HLS `master.m3u8`; without a source minimal placeholders are written; live/platform types (`rtmp`, `youtubelive`, `facebooklive`, `periscope`, `rtmpazure`) write only an explicit destination `descriptor.json` (`kind:"live_publish_destination"`, `media_produced:false`) when no target is configured, and return 500 pointing at `POST /api/live/publish` when `target`/`publish_url`/`destination_url`/`rtmp_url` is set |
 | GET | `/api/packages/{id}/materialization` | – | 200 | `{"id","package_type","directory","materialized":bool,"manifest","manifest_file":{...}|null,"files":[{"name","size"}],"stream_url","preview_page","hls_preview","dash_preview","master_url","master_preview","variants":[{"id","name","rendition","materialized","manifest","files","stream_url","preview_page",...}]}` (file names are relative, including `variants/<vid>/…`) |
 | GET | `/api/packages/{id}/preview` | – | 200 | materialization fields plus `"package":{...}` (top-level/master/variant URLs point at `/preview/hls.html?stream=…` / `/preview/dash.html?stream=…` and `/packages/{id}/…`) |
 | GET | `/api/packages/{id}/variants` | – | 200 | `{"package_id":1,"variants":[{"id","name","rendition","video_stream","audio_stream","config"}]}` |
@@ -234,7 +256,12 @@ and return HTML, JavaScript and CSS instead.
 | POST | `/api/settings` | partial (or `{"settings":{...}}`) settings patch | 200 | `{"ok":true,"settings":{...}}` |
 | GET | `/api/outputs/config` | – | 200 | `{"outputs":{"endpoint":...,"bucket":...,"access_key":...,"secret_key":...,"mode":"push","region":"us-east-1"}}` |
 | PUT/POST | `/api/outputs/config` | outputs object (or `{"outputs":{...}}`); `region` optional, defaults to `us-east-1`, and a region-less update keeps the current region | 200 | `{"ok":true,"outputs":{...}}` |
-| POST | `/api/outputs/push` | `{"file_name":"index.m3u8","content_base64":"..."}` or `{"file_name":"seg.ts","path":"/path/to/seg.ts"}`, optional `"object":"key"` / `"s3_path":"prefix"` | 200 | `{"ok":true,"file_name":"...","push":{S3PushState},"result":{"status":200,"region":"us-east-1","key":"...","url":"http://host/bucket/key","etag":...,"bytes_sent":N,"payload_sha256":"...","amz_date":"...","authorization":"AWS4-HMAC-SHA256 ..."}}` |
+| POST | `/api/outputs/push` | `{"file_name":"index.m3u8","content_base64":"..."}` or `{"file_name":"seg.ts","path":"/path/to/seg.ts"}`, optional `"object":"key"` / `"s3_path":"prefix"`, `"compress_manifest"?:bool` | 200 | `{"ok":true,"file_name":"...","push":{S3PushState},"result":{"status":200,"region":"us-east-1","key":"...","url":"http://host/bucket/key or https://host/bucket/key","etag":...,"bytes_sent":N,"payload_sha256":"...","amz_date":"...","authorization":"AWS4-HMAC-SHA256 ..."}}`; `https://` uses verified TLS (`OCSTREAM_TLS_CA_FILE` adds an extra CA PEM; TLS/hostname failures return 502 with a clear `TLS ...` error) |
+| GET | `/api/live/publish` | – | 200 | `{"ok":true,"jobs":[{"id","name","package_id","protocol","muxer","target","input","status":"running\|exited\|failed\|stopped\|cancelled\|timed_out","running":bool,"pid","exit_code","started_ms","finished_ms","elapsed_ms","timeout_secs","encoder","hardware","vendor","args":[...],"stderr":"...","stderr_truncated":bool,"stderr_bytes":N}],"running_count":N,"max_running":N,"max_history":N,"protocols":["rtmp","rtmps","srt","rist","mpegts","udp","rtp","tcp"]}` |
+| POST | `/api/live/publish` | `{"protocol"?:"rtmp\|rtmps\|srt\|rist\|mpegts\|udp\|rtp\|tcp","target":"<scheme>://...","source_file"?: "<path>" \| "source_url"?: "<url>\|lavfi:<graph>", "loop"?:bool,"timeout_secs"?:1..=86400 (default 3600),"video_bitrate"?:"2500k","audio_bitrate"?:"128k","keyframe_secs"?:1..=60,"package_id"?:id,"name"?:"...","encode"?:{...} or top-level "prefer"/"threads"/"low_priority"/"encoder"/"codec"/...}` | 201 | `{"ok":true,"job":{...}}`; validation errors 400, concurrency/capacity bound 429, spawn failure 500. RTMP/RTMPS require an `app/stream` path and H.264/AAC (`-f flv`); SRT/RIST/MPEG-TS/UDP/TCP use `-f mpegts`; RTP uses `-f rtp_mpegts`; targets must include explicit host:port except RTMP/RTMPS and contain no whitespace/control characters. Arguments are passed as an argv vector (no shell) |
+| GET | `/api/live/publish/{id}` | – | 200 | `{"ok":true,"job":{...}}` (refreshes live status; unknown id 404, bad id 400) |
+| POST | `/api/live/publish/{id}/stop` | ignored | 200 | `{"ok":true,"stopped":bool,"already_finished":bool,"job":{...}}` (sends `q` to ffmpeg stdin, waits up to 2 s, then kills/reaps; finished jobs unchanged) |
+| POST | `/api/live/publish/{id}/cancel` | ignored | 200 | `{"ok":true,"cancelled":bool,"already_finished":bool,"job":{...}}` (immediate kill/reap) |
 | POST | `/api/config/import` | `{"outputs"?,"settings"?,"sources"?,"programs"?,"schedules"?}` | 200 | `{"ok":true,"applied":[...],"counts":{...}}` |
 | POST | `/api/command` | command envelope JSON | 200 | protocol reply envelope (see below) |
 | GET | `/api/snmp` | – | 200 | `{"snmp":{...},"snmp_oids":{...},"valid":true,"error":null}` |
@@ -300,18 +327,41 @@ Source objects are `{"id","name","kind","url","config"}` with `kind` one of `SDI
 lowercase strings `hls`, `dash`, `rtmp`, `mp4`, `youtubelive`, `facebooklive`, `transportstream`,
 `cmaf`, `periscope`, `rtmpazure`, `mp3` (evidence `PackageType` enum values 1..11), `channel_id`
 is a positive integer or `null`, and `config` is a JSON object (default `{}`). `POST
-/api/packages/{id}/materialize` writes real minimal files below `<PACKAGE_DIR>/<id>/` where
-`PACKAGE_DIR` defaults to `./data/packages` (override: `OCSTREAM_PACKAGE_DIR`): `hls` writes
-`index.m3u8` (`#EXTM3U` / `#EXT-X-VERSION:3` / `#EXT-X-TARGETDURATION:2` / `#EXTINF:2.0,` +
-`seg000000.ts` / `#EXT-X-ENDLIST`) and a 188-byte placeholder `seg000000.ts` (first byte `0x47`);
-`dash` writes a minimal valid static `manifest.mpd` XML; every other type writes
-`descriptor.json`. `POST /api/outputs/push` performs one SigV4-signed path-style HTTP `PUT` of
-one object (source `content_base64` or local file `path`, exactly one) to
-`endpoint/bucket/key`, where `key` is `object` when given or `s3_path + "/" + file_name`
-otherwise; it returns the `S3PushState` snapshot (`uploaded`, `attempts`, `failed`,
-`manifestComplete`, ...) and the upload result, and stores that state in `AppState::last_push`.
-HTTP failures map to `502` (transport/protocol/non-2xx target response), invalid inputs and
-`https://` endpoints to `400`. Schedule objects
+/api/packages/{id}/materialize` writes files below `<PACKAGE_DIR>/<id>/` where `PACKAGE_DIR`
+defaults to `./data/packages` (override: `OCSTREAM_PACKAGE_DIR`). With no readable `source_file`
+(variant config first, then package config) it writes minimal placeholders: `hls` an `index.m3u8`
+(`#EXTM3U` / `#EXT-X-VERSION:3` / `#EXT-X-TARGETDURATION:2` / `#EXTINF:2.0,` + `seg000000.ts` /
+`#EXT-X-ENDLIST`) and a 188-byte `seg000000.ts` (first byte `0x47`), `dash` a minimal static
+`manifest.mpd`, and all other types `descriptor.json`. With a readable `source_file`, ffmpeg
+materializes real outputs: `hls` (VOD playlist + MPEG-TS segments), `dash` (static MPD plus
+`init-stream*.m4s`/`chunk-stream*.m4s` in the package directory), `mp4` (`<stem>.mp4`),
+`transportstream` (`<stem>.ts` always, remuxed or transcoded for variants), `mp3` (audio-only
+`<stem>.mp3`; `audio_bitrate_kbps` 16..=320 default 192; optional `mp3_encoder`, default
+`libmp3lame` with automatic fallback to `libshine` then ffmpeg's `mp3` encoder when the selected
+encoder is unavailable), and `cmaf` (fragmented MP4 HLS `index.m3u8` with
+`#EXT-X-MAP:URI="init.mp4"`, `init.mp4` containing `ftyp`+`moov`, `seg*.m4s` containing
+`moof`+`mdat`, plus a static DASH `manifest.mpd` with `init-stream*.m4s`/`chunk-stream*.m4s`).
+Variants are materialized under `variants/<vid>/` with the same per-type layout/transcoding rules,
+and HLS packages with variants also write `master.m3u8`. Live/platform package types
+(`rtmp`, `youtubelive`, `facebooklive`, `periscope`, `rtmpazure`) are publish destinations: without
+a configured target materialization writes only `descriptor.json` with
+`"kind":"live_publish_destination"`, `"media_produced":false`, `"requires_live_publish":true`,
+`"publish_endpoint":"/api/live/publish"` and a descriptor string that explicitly says no media
+file was materialized; when a target is configured (`target`, `publish_url`, `destination_url` or
+`rtmp_url`) it refuses with HTTP 500 and points at `POST /api/live/publish` instead of faking
+media. Live publishing itself uses the bounded `/api/live/publish` API (see the route table):
+jobs run at most `OCSTREAM_LIVE_PUBLISH_MAX_JOBS` concurrently (default 4, clamp 1..=32), keep
+at most `OCSTREAM_LIVE_PUBLISH_MAX_HISTORY` records (default 64, clamp 1..=512), honor a hard
+`timeout_secs` watchdog (1..=86400 s), expose PID/status/exit code/args/stderr tail (last 8 KiB)
+and are killed and reaped by stop, cancel, timeout or publisher drop. `POST /api/outputs/push`
+performs one SigV4-signed path-style `PUT` of one object (source `content_base64` or local file
+`path`, exactly one) to `endpoint/bucket/key`, where `key` is `object` when given or
+`s3_path + "/" + file_name` otherwise; it returns the `S3PushState` snapshot (`uploaded`,
+`attempts`, `failed`, `manifestComplete`, ...) and the upload result, and stores that state in
+`AppState::last_push`. The request bytes, path-style canonical URI and SigV4 signing headers are
+identical for `http://` and `https://`; only the transport differs (see HTTPS trust below). HTTP
+failures map to `502` (transport/protocol/TLS failure or non-2xx target response); invalid inputs
+(including an unreadable or invalid `OCSTREAM_TLS_CA_FILE`) map to `400`. Schedule objects
 are `{"id","channel_id","start_ms","note","fired"}`; `start_ms` is epoch milliseconds and
 `channel_id` must refer to an existing channel. `fired` becomes `true` once the schedule executor
 has started the channel for that schedule and is persisted in the state file. Settings expose seven objects (`network`,
@@ -336,13 +386,14 @@ Error responses use `{"error":"..."}`:
 
 | Status | Meaning |
 |---|---|
-| 400 | Malformed JSON/body, missing or mistyped fields, blank required fields, unknown source kind, invalid channel/source/program/package/schedule id, unknown `package_type`, invalid settings or outputs config (including `region`), invalid base64, invalid push source/object key, `https://` push endpoint (unsupported: clear error), malformed `Content-Length`, incomplete/non-UTF-8 body |
-| 404 | Unknown route or action, or channel/source/program/package/schedule/asset id or name does not exist |
+| 400 | Malformed JSON/body, missing or mistyped fields, blank required fields, unknown source kind, invalid channel/source/program/package/schedule/publish job id, unknown `package_type`, invalid settings or outputs config (including `region`), invalid base64, invalid push source/object key, unreadable/invalid `OCSTREAM_TLS_CA_FILE`, invalid live publish target/source/protocol/bitrate/timeout or missing package reference, malformed `Content-Length`, incomplete/non-UTF-8 body |
+| 404 | Unknown route or action, or channel/source/program/package/schedule/asset/publish job id or name does not exist |
 | 405 | Known route called with the wrong method |
 | 409 | Illegal channel state transition (for example starting a `Recording` channel) |
 | 413 | Declared body exceeds 8 MiB, request headers exceed 64 KiB, a decoded asset exceeds 5 MiB, or a `path` push source exceeds 64 MiB |
-| 500 | Storage/runtime failure such as an asset write error, a package materialization write error, a worker child spawn failure, or a state-file save failure (`{"error":"state save failed: ..."}`; the in-memory mutation is rolled back) |
-| 502 | Push target transport/protocol failure or non-2xx response from the S3-compatible endpoint (`{"ok":false,"error":"...","push":{...}}`) |
+| 429 | Live publish concurrency bound (`OCSTREAM_LIVE_PUBLISH_MAX_JOBS`) or hwaccel capacity guard is exhausted (`{"ok":false,"error":"capacity: ..."}`) |
+| 500 | Storage/runtime failure such as an asset write error, a package materialization write/ffmpeg error, live publish spawn failure, a worker child spawn failure, or a state-file save failure (`{"error":"state save failed: ..."}`; the in-memory mutation is rolled back) |
+| 502 | Push target transport/protocol/TLS (certificate, hostname or handshake) failure or non-2xx response from the S3-compatible endpoint (`{"ok":false,"error":"...","push":{...}}`) |
 
 Example session with PowerShell:
 
@@ -449,13 +500,35 @@ Server limits and safety: Rust `std` HTTP/1.1 server plus `serde_json` and chron
 IANA timezone math, single-threaded sequential connections, 64 KiB header cap,
 8 MiB request body cap (needed for base64 asset envelopes; decoded assets are capped at 5 MiB),
 `Content-Length` only (`Transfer-Encoding` is rejected), 10 s read/write timeouts on accepted
-sockets, loopback-only bind in the CLI, plain HTTP only (TLS listeners are not implemented; this
-remains a documented gap). The only outbound network I/O is the explicit
-`POST /api/outputs/push` route: one plain-HTTP/1.1 `PUT` from a `TcpStream` client with 10 s
-connect/read/write timeouts to the configured `http://` endpoint (TLS is not implemented, so
-`https://` endpoints fail fast with a clear error). Asset writes are restricted to safe names
-under `data/assets/`; package materialization writes only below `data/packages/<numeric id>/`
-(or `OCSTREAM_PACKAGE_DIR/<id>/`); `data/` is git-ignored.
+sockets, loopback-only bind in the CLI, plain HTTP only for the inbound API/WS listener (inbound
+TLS listeners are not implemented and remain a documented gap). Outbound network I/O is explicit:
+`POST /api/outputs/push` (and the push queue) sends SigV4-signed path-style `PUT` requests with
+10 s connect/read/write timeouts to the configured endpoint — plain HTTP/1.1 over `TcpStream` for
+`http://`, or the identical HTTP/1.1 bytes over a verified `rustls` TLS 1.2/1.3 session for
+`https://` — and the `/api/live/publish` routes spawn bounded ffmpeg publishers to configured
+targets. Asset writes are restricted to safe names under `data/assets/`; package materialization
+writes only below `data/packages/<numeric id>/` (or `OCSTREAM_PACKAGE_DIR/<id>/`); live publish
+arguments are passed to `Command::args` as an argv vector with no shell involvement; `data/` is
+git-ignored.
+
+### HTTPS trust for outbound S3 push
+
+- `http://` endpoints keep the original built-in `TcpStream` HTTP/1.1 client and SigV4 signing
+  headers unchanged.
+- `https://` endpoints use the same signed request head/body with `rustls` (ring crypto provider,
+  TLS 1.2/1.3), verifying the server certificate chain and hostname (SNI + DNS/IP SAN checks)
+  against the platform native public root store loaded by `rustls-native-certs`.
+- `OCSTREAM_TLS_CA_FILE` optionally names an extra PEM CA certificate bundle (one or more
+  `-----BEGIN CERTIFICATE-----` blocks) that is added on top of the platform roots, for private
+  CAs or local test certificates. A missing, unreadable, malformed or empty CA file is rejected
+  before any connection attempt with a validation error (`400`) naming the variable.
+- Certificate-chain failures, hostname mismatches and TLS handshake failures are reported as
+  transport errors (`502`) whose message starts with a clear `TLS ...` explanation
+  (`TLS certificate verification failed ...`, `TLS hostname verification failed ...` or
+  `TLS handshake with ... failed: ...`).
+- There is no option to disable certificate or hostname verification and no plaintext fallback for
+  `https://` endpoints. Inbound TLS listeners for the REST/WebSocket server are separate and remain
+  unimplemented.
 
 ## Web GUI
 
@@ -705,7 +778,9 @@ Validation is pure; it performs no network I/O and uses no vendor cloud SDK.
   keeps the currently configured region when the request omits the key.
 - The default endpoint is localhost and the default secret is a placeholder. Replace both before
   using any real S3-compatible service. Configuration validation itself performs no network I/O;
-  only `POST /api/outputs/push` sends a signed HTTP request to the configured `http://` endpoint.
+  only `POST /api/outputs/push` (and the push-queue processor) sends a signed HTTP(S) request to
+  the configured `http://` or verified-TLS `https://` endpoint, with `OCSTREAM_TLS_CA_FILE` as the
+  optional extra CA PEM bundle described in the HTTPS trust section.
 
 ### SNMP (`snmp.rs`)
 
@@ -837,10 +912,38 @@ OIDs strictly beneath the configured base.
   local TCP mock S3 server asserting `PUT /bucket/key HTTP/1.1`,
   `Authorization: AWS4-HMAC-SHA256 ...` (credential scope with configured region), signed
   payload hash and exact received body; path-style prefix and percent-encoded keys; non-2xx
-  recorded as a failed attempt; `https://` clear error; connection-refused transport error;
-  `POST /api/outputs/push` for `content_base64` and `path` sources with independent signature
-  recomputation, `S3PushState` recorded in `AppState::last_push`, request validation, 502
-  mapping, and configurable/preserved `outputs.region`.
+  recorded as a failed attempt; `https://` transport failure (unreachable TLS listener) mapped to
+  502; connection-refused transport error; `POST /api/outputs/push` for `content_base64` and
+  `path` sources with independent signature recomputation, `S3PushState` recorded in
+  `AppState::last_push`, request validation, 502 mapping, and configurable/preserved
+  `outputs.region`;
+- **HTTPS push + TLS trust tests** (`tests/tls_push_test.rs`): ephemeral `rcgen` test CA and
+  server certificate, local loopback `rustls` TLS server, real `put_object`/`put_object_with_headers`
+  and `POST /api/outputs/push` over `https://` with `OCSTREAM_TLS_CA_FILE`; request line, path
+  encoding, headers, body and an independent SigV4 signature recomputation match the captured TLS
+  request; untrusted certificate chain and hostname-mismatched certificate are rejected with
+  clear `TLS certificate verification failed ...` / `TLS hostname verification failed ...` errors;
+  missing/invalid/empty CA files fail as validation errors before connecting; route map for TLS
+  failures is 502;
+- **real media output tests** (`tests/media_outputs_test.rs`): lavfi H.264/AAC source clip
+  generated on-host then materialized with ffmpeg into MPEG-TS (`<stem>.ts`, sync bytes at
+  188-byte packet boundaries, ffprobe h264/aac, decode-to-null; TS variant transcode to
+  160x90), MP3 (`<stem>.mp3`, ID3/MPEG sync magic, ffprobe mp3-only, duration, decode; plus
+  configured missing `mp3_encoder` falling back to a working encoder), CMAF (`init.mp4`
+  `ftyp`+`moov`, `seg*.m4s` `moof`+`mdat`, HLS `EXT-X-MAP` VOD playlist, DASH `manifest.mpd`
+  `init-stream*.m4s`/`chunk-stream*.m4s`, ffprobe + decode), and pre-existing HLS/DASH/MP4
+  outputs; REST materialization status/URLs and artifact serving content types for real
+  TS/MP3/CMAF; live/platform package descriptor honesty (`media_produced:false`) and refusal
+  when a target is configured;
+- **live publish tests** (`tests/live_publish_test.rs` + `src/live_publish.rs`): request/target
+  validation and argv construction for all eight protocols, no-shell metacharacter target kept
+  as one argv entry, capacity bound/stop/cancel/status shapes, HTTP error mapping;
+  real loopback publishing through `/api/live/publish` verified against local peers: RTMP with
+  `ffmpeg -listen 1` receiver (FLV magic, ffprobe h264/aac, decode), SRT with libsrt listener
+  receiver (MPEG-TS sync/ffprobe/decode), UDP and TCP with local ffmpeg receivers, RTP captured
+  by a local UDP socket (RTP v2, payload type 33, reconstructed MPEG-TS ffprobe h264/aac), and a
+  real timeout watchdog test that kills/reaps a long-running job (`timed_out`) plus terminal
+  stop/cancel semantics.
 
 A live browser smoke test (Firefox via the DevTools MCP) was also run against a compiled `ocstream
 serve` instance: sign-in, source/program creation, channel dialog create, schedule quick-add and
@@ -960,7 +1063,8 @@ Extended commands (all persisted when the state is bound to a state file):
   runtime-only and hashed at rest in memory; `POST /api/logout` revokes one and
   `POST /api/password` verifies the old PBKDF2 hash, re-hashes the new password, revokes all of
   that user's sessions and returns a new token. `GET /api/session` reports the caller identity.
-  TLS listeners are not implemented (loopback plain HTTP remains a documented remaining gap).
+  Inbound TLS listeners are not implemented (loopback plain HTTP remains a documented remaining
+  gap; outbound S3 push HTTPS TLS is implemented separately).
 - **Push queue scheduler (`src/push_daemon.rs`)**: `POST /api/push/queue/process`
   (`{"dir","prefix"?,"compress_manifest"?,"now_secs"?,"retry_interval_secs"?}`) drains a directory
   queue through the SigV4 push client using `push_policy` retries (2 local tries in round 1, 1 in
@@ -1031,9 +1135,58 @@ Extended commands (all persisted when the state is bound to a state file):
   tokens and login session tokens require `ApiAccess`; login/logout and `GET /api/auth` remain
   public. The Web GUI signs in through `/api/login` when users exist (falling back to the local
   demo `admin` gate while the store is empty), attaches the token header, logs out through the
-  server, and changes passwords through `/api/password`. Sessions are runtime-only. TLS listeners
-  remain unimplemented and are documented as a remaining gap.
+  server, and changes passwords through `/api/password`. Sessions are runtime-only. Inbound TLS
+  listeners remain unimplemented and are documented as a remaining gap (outbound `https://` S3
+  push uses verified TLS).
 - **Third-party notices**: `THIRD_PARTY_NOTICES.md` and `licenses/` record every Cargo.lock crate
   (versions, license expressions, license texts) and the vendored hls.js 1.7.5 (Apache-2.0) and
   dash.js 5.3.0 (BSD-3-Clause) assets. `Cargo.toml`/`Cargo.lock` add `chrono` 0.4 and
-  `chrono-tz` 0.10 (MIT OR Apache-2.0) plus their lockfile transitive dependencies.
+  `chrono-tz` 0.10 (MIT OR Apache-2.0) plus their lockfile transitive dependencies; the M2 round
+  adds `rustls` 0.23 (Apache-2.0 OR ISC OR MIT, `ring` provider), `rustls-native-certs` 0.8 and
+  `rustls-pemfile` 2.2 (Apache-2.0 OR ISC OR MIT), dev-dependency `rcgen` 0.13 (MIT OR
+  Apache-2.0) and 38 resolved transitive crate packages, all permissively licensed.
+
+## M2 round: HTTPS push TLS, real output packages and live publishing (2026-12-19)
+
+- **HTTPS S3 push**: `http://` endpoints keep the original `TcpStream` client and SigV4 signing
+  byte-for-byte. `https://` endpoints use the same signed request over a `rustls` TLS 1.2/1.3
+  session with certificate-chain and hostname verification against the platform public roots plus
+  an optional extra CA PEM bundle in `OCSTREAM_TLS_CA_FILE`. TLS/hostname failures return clear
+  `TLS ...` transport errors (`502` via the push route); a missing/invalid CA file is a validation
+  error (`400`) before connecting. No verification disable switch or plaintext fallback exists.
+- **Real output materialization**: when `source_file` is configured, ffmpeg now builds real
+  outputs for `transportstream` (`<stem>.ts` always), `mp3` (`<stem>.mp3`, real audio encode with
+  `libmp3lame` and working fallback to `libshine`/`mp3`; `mp3_encoder` override and
+  `audio_bitrate_kbps` supported) and `cmaf` (fragmented MP4 HLS `index.m3u8` + `init.mp4` +
+  `seg*.m4s` and DASH `manifest.mpd` + `init-stream*.m4s` + `chunk-stream*.m4s`), while
+  preserving HLS/DASH/MP4 and variant-ladder transcoding. DASH output files are now written in
+  the package directory (via ffmpeg's working directory) rather than the process CWD.
+- **Live/platform package types**: `rtmp`, `youtubelive`, `facebooklive`, `periscope` and
+  `rtmpazure` never produce fake media files. Without a configured target, materialization writes
+  `descriptor.json` with `kind:"live_publish_destination"`, `media_produced:false`,
+  `requires_live_publish:true` and `publish_endpoint:"/api/live/publish"`; with a configured
+  target it refuses and points to the live publish API.
+- **Bounded live publisher API** (`src/live_publish.rs`, runtime-only `AppState::live_publisher`):
+  `GET/POST /api/live/publish`, `GET /api/live/publish/{id}`,
+  `POST /api/live/publish/{id}/stop` and `POST /api/live/publish/{id}/cancel`. Jobs run ffmpeg
+  with explicit argv (no shell) for `rtmp`/`rtmps` (`-f flv`, H.264/AAC; RTMP targets require an
+  `app/stream` path), `srt`/`rist`/`mpegts`/`udp`/`tcp` (`-f mpegts`) and `rtp`
+  (`-f rtp_mpegts`). Source may be a local `source_file` (optionally looped), a
+  `source_url`/`lavfi:<graph>`. Jobs resolve encoders and acquire capacity permits through the
+  existing `hwaccel` policy (CPU fallback after a hardware init failure unless `force_gpu`),
+  expose pid/status/exit code/args/bounded stderr tail, enforce `OCSTREAM_LIVE_PUBLISH_MAX_JOBS`
+  (default 4, clamp 1..=32), `OCSTREAM_LIVE_PUBLISH_MAX_HISTORY` (default 64, clamp 1..=512) and
+  a hard timeout watchdog (default 3600 s, 1..=86400 s), and kill/reap children on stop, cancel,
+  timeout or drop. Capacity exhaustion maps to `429`.
+- **UI**: the Packages screen adds a **Live Publish** panel with protocol/target/source/timeout/
+  package inputs, Start/Refresh/Stop/Cancel actions, a job list, selected-job detail and stderr
+  view backed by `/api/live/publish`; the outputs hints panel now describes the real HTTP/HTTPS
+  SigV4 transport.
+- **Limitations**: inbound TLS listeners (REST/WebSocket server) remain unimplemented. For
+  outbound live publishing, local loopback peers verify RTMP, SRT, UDP, TCP and RTP; `rtmps` and
+  `rist` command construction/validation is covered by tests but no local TLS-RTMP or RIST
+  listener receiver is exercised, and `rtmps` server-certificate trust is whatever the installed
+  ffmpeg build's protocol stack enforces. All live publisher job state is in memory only and is
+  not part of the persisted state document.
+- **Verification**: run `cargo test -q` with `CARGO_TARGET_DIR` set; the new test files are
+  `tests/tls_push_test.rs`, `tests/media_outputs_test.rs` and `tests/live_publish_test.rs`.

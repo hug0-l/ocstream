@@ -29,7 +29,8 @@
 //! | POST   | `/api/packages/{id}/materialize` | write real minimal files to `data/packages/<id>/` |
 //! | GET    | `/api/outputs/config` | current S3 push/deploy output configuration |
 //! | PUT/POST | `/api/outputs/config` | validate and replace the output configuration |
-//! | POST   | `/api/outputs/push` | SigV4-signed HTTP PUT of one object to the configured S3 endpoint |
+//! | POST   | `/api/outputs/push` | SigV4-signed HTTP(S) PUT of one object to the configured S3 endpoint |
+//! | GET/POST | `/api/live/publish`, `/api/live/publish/{id}`, `/api/live/publish/{id}/{stop\|cancel}` | bounded outbound ffmpeg live publish jobs (RTMP/RTMPS/SRT/RIST/MPEG-TS/UDP/RTP/TCP) |
 //! | POST   | `/api/config/import` | validate and apply configuration sections atomically |
 //! | GET    | `/api/snmp` | current SNMP agent + OID map configuration and validation |
 //! | GET/POST | `/api/snmp/agent`, `/api/snmp/agent/start`, `/api/snmp/agent/stop` | SNMPv2c UDP agent status / start / stop |
@@ -43,11 +44,12 @@
 //! | GET    | `/ui/app.js` | embedded Web GUI script (`text/javascript`) |
 //! | GET    | `/ui/style.css` | embedded Web GUI stylesheet (`text/css`) |
 //!
-//! The server is intentionally dependency-free beyond `serde_json`: one request
-//! per connection, `Content-Length` bodies only, bounded header/body sizes and
-//! `Connection: close` responses. The only outbound network I/O is the
-//! explicit `POST /api/outputs/push` route, which sends one SigV4-signed
-//! plain-HTTP `PUT` to the configured `http://` endpoint.
+//! The HTTP listener itself is plain HTTP/1.1 with one request per connection,
+//! `Content-Length` bodies only, bounded header/body sizes and
+//! `Connection: close` responses. Outbound network I/O is explicit: the
+//! `POST /api/outputs/push` (and push queue) routes send SigV4-signed `PUT`
+//! requests to `http://` or verified-TLS `https://` endpoints, and the
+//! `/api/live/publish` routes start/stop bounded outbound ffmpeg publishers.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -61,6 +63,7 @@ use crate::captions;
 use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelState, ChannelUpdate};
 use crate::encoders::{self, EncoderError, EncoderStore, StreamPatch};
 use crate::identity;
+use crate::live_publish::{self, LivePublishError, LivePublisher};
 use crate::outputs::S3OutputConfig;
 use crate::packages::{
     self, PackageError, PackageStore, PackageType, PackageUpdate,
@@ -136,6 +139,8 @@ pub struct AppState {
     pub sessions: SessionStore,
     /// Runtime push-queue scheduler state (not persisted in the state file).
     pub push_queue: PushDaemon,
+    /// Bounded outbound live publisher jobs (runtime only, not persisted).
+    pub live_publisher: LivePublisher,
     /// State file written after every successful mutating route/command.
     /// `None` keeps the state purely in memory (used by `AppState::new()`).
     state_path: Option<PathBuf>,
@@ -163,6 +168,7 @@ impl Default for AppState {
             auth: AuthSettings::default(),
             sessions: SessionStore::new(),
             push_queue: PushDaemon::new(),
+            live_publisher: LivePublisher::new(),
             state_path: None,
         }
     }
@@ -427,6 +433,7 @@ impl AppState {
             auth,
             sessions: SessionStore::new(),
             push_queue: PushDaemon::new(),
+            live_publisher: LivePublisher::new(),
             state_path: None,
         })
     }
@@ -682,6 +689,9 @@ pub fn route_with_token(
             | ["api", "snmp", "agent", "start"]
             | ["api", "snmp", "agent", "stop"]
             | ["api", "push", "queue", "process"]
+            | ["api", "live", "publish"]
+            | ["api", "live", "publish", _]
+            | ["api", "live", "publish", _, _]
             | ["api", "qr"]
             | ["api", "channels", _, "captions", "export"]
     );
@@ -878,6 +888,12 @@ fn route_inner(
         ("GET", ["api", "session"]) => session_route(state, auth_token),
         ("GET", ["api", "push", "queue"]) => push_queue_status_route(state),
         ("POST", ["api", "push", "queue", "process"]) => push_queue_process_route(state, body),
+        ("GET", ["api", "live", "publish"]) => (200, state.live_publisher.list_json()),
+        ("POST", ["api", "live", "publish"]) => live_publish_start_route(state, body),
+        ("GET", ["api", "live", "publish", id]) => live_publish_status_route(state, id),
+        ("POST", ["api", "live", "publish", id, action]) => {
+            live_publish_control_route(state, id, action)
+        }
         ("POST", ["api", "command"]) => {
             if body.trim().is_empty() {
                 return (400, json!({ "error": "request body is empty" }));
@@ -937,7 +953,16 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "session"]
             | ["api", "push", "queue"]
             | ["api", "push", "queue", "process"]
+            | ["api", "live", "publish"]
             | ["api", "command"]
+    ) || matches!(
+        parts,
+        ["api", "live", "publish", id]
+            if !id.is_empty()
+    ) || matches!(
+        parts,
+        ["api", "live", "publish", id, action]
+            if !id.is_empty() && matches!(*action, "stop" | "cancel")
     ) || matches!(
         parts,
         ["api", "users", id] if !id.is_empty()
@@ -1474,6 +1499,113 @@ fn push_queue_process_route(state: &mut AppState, body: &str) -> (u16, Value) {
         retry_interval_secs,
     );
     (200, report)
+}
+
+/// Map live publisher errors to HTTP status and a JSON error envelope.
+fn live_publish_error_response(err: LivePublishError) -> (u16, Value) {
+    let status = match &err {
+        LivePublishError::Validation(_) => 400,
+        LivePublishError::Capacity(_) => 429,
+        LivePublishError::Spawn(_) => 500,
+        LivePublishError::NotFound(_) => 404,
+    };
+    (status, json!({ "ok": false, "error": err.to_string() }))
+}
+
+fn parse_live_publish_id(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| {
+            (
+                400,
+                json!({ "ok": false, "error": format!("invalid publish job id '{id_text}'") }),
+            )
+        })
+}
+
+/// `POST /api/live/publish`
+///
+/// Body: `{"protocol"?: "rtmp|rtmps|srt|rist|mpegts|udp|rtp|tcp", "target":
+/// "<scheme>://...", "source_file"?: "<path>" | "source_url"?: "<url>|lavfi:<graph>",
+/// "loop"?: bool, "timeout_secs"?: u32, "video_bitrate"?: "2500k",
+/// "audio_bitrate"?: "128k", "keyframe_secs"?: u32, "package_id"?: u32,
+/// "name"?: "...", "encode"?: {...}}`. Starts a bounded outbound ffmpeg
+/// publish job; returns HTTP 201 with the job snapshot (pid, status, args,
+/// stderr). Capacity exhaustion returns 429, validation errors 400.
+fn live_publish_start_route(state: &AppState, body: &str) -> (u16, Value) {
+    if body.trim().is_empty() {
+        return (
+            400,
+            json!({ "ok": false, "error": "request body is empty" }),
+        );
+    }
+    let value: Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(err) => {
+            return (
+                400,
+                json!({ "ok": false, "error": format!("invalid JSON: {err}") }),
+            )
+        }
+    };
+    let request = match live_publish::PublishRequest::from_json(&value) {
+        Ok(request) => request,
+        Err(message) => return (400, json!({ "ok": false, "error": message })),
+    };
+    if let Some(package_id) = request.package_id {
+        if state.packages.get(package_id).is_none() {
+            return (
+                400,
+                json!({
+                    "ok": false,
+                    "error": format!("package {package_id} not found"),
+                }),
+            );
+        }
+    }
+    match state.live_publisher.start(&request) {
+        Ok(job) => (201, json!({ "ok": true, "job": job })),
+        Err(err) => live_publish_error_response(err),
+    }
+}
+
+/// `GET /api/live/publish/{id}` — one job snapshot with live status, pid,
+/// exit code, elapsed time and bounded stderr tail.
+fn live_publish_status_route(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_live_publish_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.live_publisher.status_json(id) {
+        Ok(value) => (200, value),
+        Err(err) => live_publish_error_response(err),
+    }
+}
+
+/// `POST /api/live/publish/{id}/stop` (graceful `q` then kill) or
+/// `POST /api/live/publish/{id}/cancel` (immediate kill). Finished jobs are
+/// reported unchanged with `already_finished: true`.
+fn live_publish_control_route(state: &AppState, id_text: &str, action: &str) -> (u16, Value) {
+    let id = match parse_live_publish_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let outcome = match action {
+        "stop" => state.live_publisher.stop(id),
+        "cancel" => state.live_publisher.cancel(id),
+        _ => {
+            return (
+                405,
+                json!({ "error": format!("unsupported live publish action '{action}'") }),
+            )
+        }
+    };
+    match outcome {
+        Ok(value) => (200, value),
+        Err(err) => live_publish_error_response(err),
+    }
 }
 
 fn snmp_agent_status_route(state: &AppState) -> (u16, Value) {
@@ -3686,11 +3818,57 @@ fn package_file_entry<'a>(files: &'a [Value], name: &str) -> Option<&'a Value> {
         .find(|file| file.get("name").and_then(Value::as_str) == Some(name))
 }
 
-fn package_manifest_name(package_type: packages::PackageType) -> &'static str {
+/// Ordered manifest/file names for one package target, used for status
+/// selection and artifact URL candidates. File packages use the real output
+/// produced by ffmpeg (`<stem>.ts`, `<stem>.mp3`, `<stem>.mp4`) with the
+/// `descriptor.json` placeholder as fallback; CMAF prefers its HLS fMP4
+/// playlist and also recognizes its DASH manifest.
+fn package_manifest_candidates(
+    package_type: packages::PackageType,
+    stem: &str,
+) -> Vec<String> {
     match package_type {
-        packages::PackageType::Hls => "index.m3u8",
-        packages::PackageType::Dash => "manifest.mpd",
-        _ => "descriptor.json",
+        packages::PackageType::Hls => vec!["index.m3u8".into()],
+        packages::PackageType::Dash => vec!["manifest.mpd".into()],
+        packages::PackageType::Cmaf => vec![
+            "index.m3u8".into(),
+            "manifest.mpd".into(),
+            "descriptor.json".into(),
+        ],
+        packages::PackageType::Mp4 => vec![format!("{stem}.mp4"), "descriptor.json".into()],
+        packages::PackageType::TransportStream => {
+            vec![format!("{stem}.ts"), "descriptor.json".into()]
+        }
+        packages::PackageType::Mp3 => vec![format!("{stem}.mp3"), "descriptor.json".into()],
+        _ => vec!["descriptor.json".into()],
+    }
+}
+
+/// Choose the manifest among `candidates` that exists below `prefix` (empty
+/// prefix for the package root), falling back to the first candidate so an
+/// unmaterialized package still reports its expected manifest name.
+fn select_package_manifest(
+    files: &[Value],
+    candidates: &[String],
+    prefix: &str,
+) -> (String, Option<Value>) {
+    let found = candidates.iter().find_map(|name| {
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        package_file_entry(files, &rel).map(|entry| (name.clone(), entry.clone()))
+    });
+    match found {
+        Some((name, entry)) => (name, Some(entry)),
+        None => (
+            candidates
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "descriptor.json".to_string()),
+            None,
+        ),
     }
 }
 
@@ -3702,9 +3880,9 @@ fn package_variant_status(
     files: &[Value],
 ) -> Value {
     let base = format!("variants/{}", variant.id);
-    let manifest_name = package_manifest_name(package.package_type);
-    let manifest_rel = format!("{base}/{manifest_name}");
-    let manifest = package_file_entry(files, &manifest_rel).cloned();
+    let stem = packages::safe_output_stem(&variant.name);
+    let manifest_candidates = package_manifest_candidates(package.package_type, &stem);
+    let (manifest_name, manifest) = select_package_manifest(files, &manifest_candidates, &base);
     let materialized = manifest
         .as_ref()
         .and_then(|entry| entry.get("size"))
@@ -3719,12 +3897,7 @@ fn package_variant_status(
             Some(json!({ "name": stripped, "size": file.get("size").cloned().unwrap_or(json!(0)) }))
         })
         .collect();
-    let mut candidates: Vec<String> = Vec::new();
-    match package.package_type {
-        packages::PackageType::Hls => candidates.push("index.m3u8".into()),
-        packages::PackageType::Dash => candidates.push("manifest.mpd".into()),
-        _ => {}
-    }
+    let mut candidates = manifest_candidates;
     if let Some(mp4) = variant_files.iter().find_map(|file| {
         let name = file.get("name").and_then(Value::as_str)?;
         if name.ends_with(".mp4") {
@@ -3733,9 +3906,13 @@ fn package_variant_status(
             None
         }
     }) {
-        candidates.push(mp4);
+        if !candidates.contains(&mp4) {
+            candidates.push(mp4);
+        }
     }
-    candidates.push("descriptor.json".into());
+    if !candidates.iter().any(|name| name == "descriptor.json") {
+        candidates.push("descriptor.json".into());
+    }
     let stream_url = candidates.into_iter().find_map(|name| {
         let rel = format!("{base}/{name}");
         package_file_entry(files, &rel).map(|_| format!("/packages/{}/{base}/{name}", package.id))
@@ -3744,6 +3921,11 @@ fn package_variant_status(
         (packages::PackageType::Hls, Some(url)) => {
             Some(format!("/preview/hls.html?stream={url}"))
         }
+        (packages::PackageType::Cmaf, Some(url)) => Some(if url.ends_with(".mpd") {
+            format!("/preview/dash.html?stream={url}")
+        } else {
+            format!("/preview/hls.html?stream={url}")
+        }),
         (packages::PackageType::Dash, Some(url)) => {
             Some(format!("/preview/dash.html?stream={url}"))
         }
@@ -3768,20 +3950,16 @@ fn package_variant_status(
 
 pub(crate) fn package_status_json(package: &packages::Package) -> Value {
     let (directory, files) = package_files_on_disk(package.id);
-    let manifest_name = package_manifest_name(package.package_type);
-    let manifest = package_file_entry(&files, manifest_name).cloned();
+    let stem = packages::safe_output_stem(&package.name);
+    let manifest_candidates = package_manifest_candidates(package.package_type, &stem);
+    let (manifest_name, manifest) = select_package_manifest(&files, &manifest_candidates, "");
     let materialized = manifest
         .as_ref()
         .and_then(|entry| entry.get("size"))
         .and_then(Value::as_u64)
         .is_some_and(|size| size > 0);
     // Stream/file URL candidates in preference order.
-    let mut candidates: Vec<String> = Vec::new();
-    match package.package_type {
-        packages::PackageType::Hls => candidates.push("index.m3u8".into()),
-        packages::PackageType::Dash => candidates.push("manifest.mpd".into()),
-        _ => {}
-    }
+    let mut candidates = manifest_candidates;
     if let Some(mp4) = files.iter().find_map(|file| {
         let name = file.get("name").and_then(Value::as_str)?;
         if name.ends_with(".mp4") {
@@ -3790,9 +3968,13 @@ pub(crate) fn package_status_json(package: &packages::Package) -> Value {
             None
         }
     }) {
-        candidates.push(mp4);
+        if !candidates.contains(&mp4) {
+            candidates.push(mp4);
+        }
     }
-    candidates.push("descriptor.json".into());
+    if !candidates.iter().any(|name| name == "descriptor.json") {
+        candidates.push("descriptor.json".into());
+    }
     let stream_url = candidates.into_iter().find_map(|name| {
         package_file_entry(&files, &name)
             .map(|_| format!("/packages/{}/{}", package.id, name))
@@ -3802,6 +3984,17 @@ pub(crate) fn package_status_json(package: &packages::Package) -> Value {
             "/preview/hls.html?stream=/packages/{}/index.m3u8",
             package.id
         )),
+        packages::PackageType::Cmaf => Some(if manifest_name == "manifest.mpd" {
+            format!(
+                "/preview/dash.html?stream=/packages/{}/manifest.mpd",
+                package.id
+            )
+        } else {
+            format!(
+                "/preview/hls.html?stream=/packages/{}/index.m3u8",
+                package.id
+            )
+        }),
         packages::PackageType::Dash => Some(format!(
             "/preview/dash.html?stream=/packages/{}/manifest.mpd",
             package.id
@@ -3899,6 +4092,8 @@ fn read_package_file(id_text: &str, relative: &str) -> Option<(String, Vec<u8>)>
         "video/mp4"
     } else if name.ends_with(".m4s") {
         "video/iso.segment"
+    } else if name.ends_with(".mp3") {
+        "audio/mpeg"
     } else if name.ends_with(".json") {
         "application/json; charset=utf-8"
     } else {

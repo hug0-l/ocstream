@@ -256,15 +256,16 @@ fn push_route_returns_clear_errors_for_https_validation_and_transport_failures()
     let dir = temp_dir("errors");
     let mut state = AppState::new();
 
-    // https endpoint: clear validation-style error, no connection attempted.
-    configure_outputs(&mut state, "https://s3.example.test", "us-east-1");
+    // https endpoint with no reachable TLS listener: a real transport failure
+    // (mapped to 502), not a validation error and never a plaintext fallback.
+    let tls_port = closed_local_port();
+    configure_outputs(&mut state, &format!("https://127.0.0.1:{tls_port}"), "us-east-1");
     let body = json!({"file_name": "a.txt", "content_base64": base64_encode(b"hello")});
     let (status, value) = route(&mut state, "POST", "/api/outputs/push", &body.to_string());
-    assert_eq!(status, 400, "{value}");
+    assert_eq!(status, 502, "{value}");
     assert_eq!(value["ok"], false);
     let error = value["error"].as_str().unwrap();
-    assert!(error.contains("https"), "{error}");
-    assert!(error.contains("not supported"), "{error}");
+    assert!(error.contains("transport"), "{error}");
     assert_eq!(value["push"]["uploaded"].as_array().unwrap().len(), 0);
     assert_eq!(value["push"]["attempts"][0]["file"], "a.txt");
     assert_eq!(value["push"]["attempts"][0]["attempts"], 1);

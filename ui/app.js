@@ -670,6 +670,7 @@
     packageConfigDirty: false,
     packagePreview: { packageId: null, data: null, variantId: '' },
     materialize: { id: null, data: null, error: '', loading: false },
+    livePublish: { jobs: [], selectedId: null, loaded: false, error: '', maxRunning: null, protocols: [] },
     encoders: [],
     encodersLoaded: false,
     encodersError: '',
@@ -1272,7 +1273,7 @@
     try {
       if (!app.identityLoaded) await loadIdentity();
 
-      const [channelsRes, workersRes, outputsRes, snmpRes, sourcesRes, programsRes, assetsRes, schedulesRes, settingsRes, packagesRes, encodersRes] = await Promise.allSettled([
+      const [channelsRes, workersRes, outputsRes, snmpRes, sourcesRes, programsRes, assetsRes, schedulesRes, settingsRes, packagesRes, encodersRes, livePublishRes] = await Promise.allSettled([
         fetchJson('/api/channels'),
         fetchJson('/api/workers'),
         fetchJson('/api/outputs/config'),
@@ -1284,6 +1285,7 @@
         fetchJson('/api/settings'),
         fetchJson('/api/packages'),
         fetchJson('/api/encoders'),
+        fetchJson('/api/live/publish'),
       ]);
 
       if (channelsRes.status === 'fulfilled' && channelsRes.value && Array.isArray(channelsRes.value.channels)) {
@@ -1396,6 +1398,13 @@
         app.encodersError = errorMessage(encodersRes.status === 'rejected' ? encodersRes.reason : null);
       }
 
+      if (livePublishRes.status === 'fulfilled' && livePublishRes.value && Array.isArray(livePublishRes.value.jobs)) {
+        applyLivePublishPayload(livePublishRes.value);
+      } else {
+        app.livePublish.loaded = false;
+        app.livePublish.error = errorMessage(livePublishRes.status === 'rejected' ? livePublishRes.reason : null);
+      }
+
       const snmpAbsent = snmpRes.status === 'rejected' && snmpRes.reason && snmpRes.reason.status === 404;
       const reachable = channelsRes.status === 'fulfilled' || workersRes.status === 'fulfilled' || outputsRes.status === 'fulfilled' || sourcesRes.status === 'fulfilled' || programsRes.status === 'fulfilled' || assetsRes.status === 'fulfilled' || schedulesRes.status === 'fulfilled' || settingsRes.status === 'fulfilled' || packagesRes.status === 'fulfilled' || encodersRes.status === 'fulfilled' || snmpAbsent || snmpRes.status === 'fulfilled';
       app.online = reachable;
@@ -1426,6 +1435,7 @@
     renderWorkers();
     renderOutputs();
     renderPackages();
+    renderLivePublish();
     renderSnmp();
     renderSources();
     renderPrograms();
@@ -6133,6 +6143,167 @@
     }
   }
 
+  /* ---------- Live publish jobs: /api/live/publish ---------- */
+
+  function applyLivePublishPayload(payload) {
+    const state = app.livePublish;
+    state.jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
+    state.loaded = true;
+    state.error = '';
+    state.maxRunning = payload && payload.max_running != null ? payload.max_running : state.maxRunning;
+    if (payload && Array.isArray(payload.protocols) && payload.protocols.length) state.protocols = payload.protocols;
+    if (state.selectedId != null && !state.jobs.some((job) => job && job.id === state.selectedId)) state.selectedId = null;
+  }
+
+  function renderLivePublish() {
+    const list = $('live-publish-jobs');
+    const state = app.livePublish;
+    const jobs = Array.isArray(state.jobs) ? state.jobs : [];
+    const running = jobs.filter((job) => job && job.status === 'running').length;
+    const pill = $('live-publish-pill');
+    if (pill) {
+      if (state.error && !state.loaded) {
+        pill.textContent = 'unavailable';
+        pill.className = 'pill pill-bad';
+      } else if (!state.loaded) {
+        pill.textContent = 'loading…';
+        pill.className = 'pill';
+      } else {
+        pill.textContent = `Live · ${running} running / ${jobs.length} job${jobs.length === 1 ? '' : 's'}${state.maxRunning != null ? ` (max ${state.maxRunning})` : ''}`;
+        pill.className = `pill ${running ? 'pill-ok' : 'pill-quiet'}`;
+      }
+    }
+    if (list) {
+      if (!jobs.length) {
+        list.replaceChildren(el('li', { class: 'kv-muted', text: state.loaded ? 'No live publish jobs yet.' : (state.error || 'Live publish status unavailable.') }));
+      } else {
+        list.replaceChildren(...jobs.map((job) => {
+          const selected = job.id === state.selectedId;
+          const statusPill = job.status === 'running' ? 'pill-ok' : (job.status === 'failed' || job.status === 'timed_out' ? 'pill-bad' : 'pill-quiet');
+          return el('li', {},
+            el('button', {
+              type: 'button',
+              class: `entity-item${selected ? ' is-selected' : ''}`,
+              'data-live-job-id': String(job.id),
+              'aria-pressed': selected ? 'true' : 'false',
+              title: `Select publish job #${job.id}`,
+            },
+            el('span', { class: 'entity-row' },
+              el('span', { class: 'chan-id', text: `#${job.id}` }),
+              el('span', { class: 'entity-name', text: `${job.protocol} → ${job.target}` }),
+              el('span', { class: `pill ${statusPill}`, text: String(job.status ?? '') })),
+            el('span', { class: 'entity-sub', text: `pid ${job.pid ?? '—'} · exit ${job.exit_code ?? '—'} · ${job.elapsed_ms ?? 0} ms · ${job.encoder || '—'}${job.hardware ? ' (hardware)' : ''}` })));
+        }));
+      }
+    }
+    const job = jobs.find((item) => item && item.id === state.selectedId);
+    const detail = $('live-publish-detail');
+    if (detail) {
+      if (!job) {
+        detail.textContent = state.error && !state.loaded ? `Live publish unavailable — ${state.error}` : 'No publish job selected.';
+      } else {
+        detail.textContent = `Job #${job.id} · ${job.protocol}/${job.muxer} → ${job.target} · status ${job.status} · pid ${job.pid ?? '—'} · exit ${job.exit_code ?? '—'} · ${job.elapsed_ms ?? 0} ms · encoder ${job.encoder || '—'}${job.hardware ? ' (hardware)' : ''}${job.name ? ` · ${job.name}` : ''}`;
+      }
+    }
+    const stderr = $('live-publish-stderr');
+    if (stderr) stderr.textContent = job ? String(job.stderr || '') : '';
+    for (const id of ['live-publish-stop', 'live-publish-cancel']) {
+      const button = $(id);
+      if (button) button.disabled = !job;
+    }
+  }
+
+  async function refreshLivePublish(options = {}) {
+    try {
+      const payload = await fetchJson('/api/live/publish');
+      applyLivePublishPayload(payload);
+      renderLivePublish();
+      if (!options.silent) toast('Live publish jobs refreshed.', 'ok');
+    } catch (err) {
+      app.livePublish.loaded = false;
+      app.livePublish.error = err.message;
+      renderLivePublish();
+      if (!options.silent) toast(`Live publish refresh failed — ${err.message}`, 'error');
+    }
+  }
+
+  async function handleLivePublishSubmit(event) {
+    event.preventDefault();
+    const msg = $('live-publish-msg');
+    if (msg) { msg.textContent = ''; msg.className = 'form-msg'; }
+    const target = $('live-publish-target').value.trim();
+    const sourceFile = $('live-publish-source-file').value.trim();
+    const sourceUrl = $('live-publish-source-url').value.trim();
+    const timeoutText = $('live-publish-timeout').value.trim();
+    const packageText = $('live-publish-package-id').value.trim();
+    if (!target) {
+      if (msg) { msg.textContent = 'Target URL is required.'; msg.className = 'form-msg bad'; }
+      return;
+    }
+    if (!sourceFile && !sourceUrl) {
+      if (msg) { msg.textContent = 'Provide either a source file or a source URL.'; msg.className = 'form-msg bad'; }
+      return;
+    }
+    const payload = {
+      protocol: $('live-publish-protocol').value,
+      target,
+      timeout_secs: timeoutText ? Number(timeoutText) : 3600,
+    };
+    if (sourceFile) payload.source_file = sourceFile;
+    if (sourceUrl) payload.source_url = sourceUrl;
+    if (packageText) payload.package_id = Number(packageText);
+    const button = $('live-publish-start');
+    if (button) button.disabled = true;
+    try {
+      const reply = await fetchJson('/api/live/publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (reply && reply.job) {
+        app.livePublish.selectedId = reply.job.id;
+        app.livePublish.jobs = [...app.livePublish.jobs.filter((job) => job && job.id !== reply.job.id), reply.job];
+        app.livePublish.loaded = true;
+        app.livePublish.error = '';
+        if (msg) {
+          msg.textContent = `Started live publish job #${reply.job.id} (pid ${reply.job.pid}).`;
+          msg.className = 'form-msg ok';
+        }
+        toast(`Live publish job #${reply.job.id} started.`, 'ok');
+      }
+      renderLivePublish();
+      await refreshLivePublish({ silent: true });
+    } catch (err) {
+      if (msg) { msg.textContent = `Start failed: ${err.message}`; msg.className = 'form-msg bad'; }
+      toast(`Live publish start failed — ${err.message}`, 'error');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function controlLivePublish(action) {
+    const id = app.livePublish.selectedId;
+    const msg = $('live-publish-msg');
+    if (!Number.isInteger(id)) {
+      if (msg) { msg.textContent = 'Select a publish job first.'; msg.className = 'form-msg bad'; }
+      return;
+    }
+    try {
+      const reply = await fetchJson(`/api/live/publish/${id}/${action}`, { method: 'POST' });
+      const job = reply && reply.job ? reply.job : null;
+      if (job) app.livePublish.jobs = app.livePublish.jobs.map((item) => (item && item.id === job.id ? job : item));
+      if (msg) {
+        msg.textContent = `${action === 'stop' ? 'Stop' : 'Cancel'} requested for job #${id} (${job ? job.status : 'ok'}).`;
+        msg.className = 'form-msg ok';
+      }
+      renderLivePublish();
+      await refreshLivePublish({ silent: true });
+    } catch (err) {
+      if (msg) { msg.textContent = `${action === 'stop' ? 'Stop' : 'Cancel'} failed: ${err.message}`; msg.className = 'form-msg bad'; }
+      toast(`Live publish ${action} failed — ${err.message}`, 'error');
+    }
+  }
+
   function packagePreviewUrl(pkg, data, variantId) {
     if (!pkg || !data) return '';
     const origin = location.origin || '';
@@ -7313,6 +7484,18 @@
     $('package-preview-reload').addEventListener('click', () => { if (Number.isInteger(app.packagePreview.packageId)) loadPackagePreview(app.packagePreview.packageId, app.packagePreview.variantId); });
     $('package-preview-materialize').addEventListener('click', () => {
       if (Number.isInteger(app.packagePreview.packageId)) materializePackageById(app.packagePreview.packageId);
+    });
+
+    // Live publish jobs (Packages screen panel)
+    $('live-publish-form').addEventListener('submit', handleLivePublishSubmit);
+    $('live-publish-refresh').addEventListener('click', () => refreshLivePublish({}));
+    $('live-publish-stop').addEventListener('click', () => controlLivePublish('stop'));
+    $('live-publish-cancel').addEventListener('click', () => controlLivePublish('cancel'));
+    $('live-publish-jobs').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-live-job-id]');
+      if (!item) return;
+      app.livePublish.selectedId = Number(item.dataset.liveJobId);
+      renderLivePublish();
     });
 
     // Schedule + event dialog + language + caption preview screen

@@ -6,14 +6,23 @@
 //! `youtubelive`, `facebooklive`, `transportstream`, `cmaf`, `periscope`,
 //! `rtmpazure`, `mp3`) and evidence numeric values 1..=11.
 //!
-//! [`Package::materialize_in`] writes real minimal output files below
+//! [`Package::materialize_in`] writes output files below
 //! `<base>/<package id>/`:
 //!
-//! | Package type | Files |
-//! |--------------|-------|
-//! | `hls` | `index.m3u8` (complete 1-segment VOD playlist) + `seg000000.ts` placeholder |
-//! | `dash` | `manifest.mpd` (minimal valid static MPD XML) |
-//! | all others | `descriptor.json` (JSON descriptor of the package) |
+//! | Package type | With readable `source_file` (real ffmpeg) | Placeholder fallback |
+//! |--------------|--------------------------------------------|----------------------|
+//! | `hls` | VOD playlist + MPEG-TS segments (+ per-variant ladder + `master.m3u8`) | `index.m3u8` + 188-byte `seg000000.ts` |
+//! | `dash` | real static MPD + template/timeline media segments | minimal static `manifest.mpd` |
+//! | `mp4` | real `<name>.mp4` | `descriptor.json` |
+//! | `transportstream` | real `<name>.ts` (MPEG-TS) | `descriptor.json` |
+//! | `mp3` | real `<name>.mp3` audio (`libmp3lame`, fallback `libshine`/`mp3`) | `descriptor.json` |
+//! | `cmaf` | fragmented MP4 HLS (`index.m3u8`, `init.mp4`, `seg*.m4s`) and DASH (`manifest.mpd`, `init-stream*.m4s`, `chunk-stream*.m4s`) | `descriptor.json` |
+//! | `rtmp`, `youtubelive`, `facebooklive`, `periscope`, `rtmpazure` | never a fake media file: despatch through [`crate::live_publish`] instead | `descriptor.json` naming the live publish destination (no media produced) |
+//!
+//! Live/platform package types are publish destinations, not file packages.
+//! When no publish `target` is configured their materialization emits an
+//! explicit destination descriptor (`"media_produced": false`); when a target
+//! is configured materialization refuses and points to the live publish API.
 
 use std::fmt;
 use std::fs;
@@ -380,6 +389,9 @@ impl Package {
         dir: &Path,
         variant: Option<&PackageVariant>,
     ) -> Result<Vec<PathBuf>, String> {
+        if is_live_platform_type(self.package_type) {
+            return self.materialize_live_platform(dir, variant);
+        }
         if let Some(result) = self.materialize_with_ffmpeg(dir, variant) {
             return result;
         }
@@ -460,10 +472,99 @@ impl Package {
         out
     }
 
-    /// Run ffmpeg to build a real HLS/DASH/MP4 output when a readable
-    /// `source_file` (variant config first, then package config) is set.
-    /// Returns `None` when no usable source is configured, so the caller falls
-    /// back to placeholder files.
+    /// Live/platform package types are outbound publish destinations rather
+    /// than file packages. Without a configured target the materialization is
+    /// an explicit `descriptor.json` documented as producing no media; with a
+    /// target configured it refuses and points at the live publish API.
+    fn materialize_live_platform(
+        &self,
+        dir: &Path,
+        variant: Option<&PackageVariant>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut configs: Vec<&Value> = Vec::new();
+        if let Some(variant) = variant {
+            configs.push(&variant.config);
+        }
+        configs.push(&self.config);
+        if let Some(target) = crate::live_publish::configured_target(&configs) {
+            return Err(format!(
+                "package type '{}' is a live publish destination (target '{}'); no media file is materialized — start an outbound publish with POST /api/live/publish",
+                self.package_type, target
+            ));
+        }
+        let descriptor = dir.join("descriptor.json");
+        let mut payload = match variant {
+            Some(variant) => self.variant_descriptor_json(variant),
+            None => self.descriptor_json(),
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("kind".into(), json!("live_publish_destination"));
+            obj.insert("media_produced".into(), json!(false));
+            obj.insert("requires_live_publish".into(), json!(true));
+            obj.insert("publish_endpoint".into(), json!("/api/live/publish"));
+            obj.insert(
+                "supported_protocols".into(),
+                json!(crate::live_publish::PROTOCOLS),
+            );
+            obj.insert(
+                "descriptor".into(),
+                json!(format!(
+                    "{} live publish destination descriptor (no media file materialized; configure a publish target and use POST /api/live/publish)",
+                    self.package_type
+                )),
+            );
+        }
+        let mut text = serde_json::to_string_pretty(&payload)
+            .map_err(|err| format!("cannot serialize descriptor: {err}"))?;
+        text.push('\n');
+        fs::write(&descriptor, text.as_bytes())
+            .map_err(|err| format!("cannot write {}: {err}", descriptor.display()))?;
+        Ok(vec![descriptor])
+    }
+
+    /// Configured audio bitrate (kbps) for MP3 output: variant config first,
+    /// then package config, clamped to 16..=320, default 192.
+    fn audio_bitrate_kbps(&self, variant: Option<&PackageVariant>) -> u32 {
+        let read = |value: &Value| {
+            value
+                .get("audio_bitrate_kbps")
+                .and_then(Value::as_u64)
+                .filter(|kbps| (16..=320).contains(kbps))
+                .map(|kbps| kbps as u32)
+        };
+        variant
+            .and_then(|variant| read(&variant.config))
+            .or_else(|| read(&self.config))
+            .unwrap_or(192)
+    }
+
+    /// Ordered MP3 encoder candidates: optional configured `mp3_encoder`
+    /// first (variant config then package config), followed by the working
+    /// defaults `libmp3lame`, `libshine` and ffmpeg's native `mp3` encoder.
+    fn mp3_encoder_candidates(&self, variant: Option<&PackageVariant>) -> Vec<String> {
+        let configured = variant
+            .and_then(|variant| variant.config.get("mp3_encoder"))
+            .and_then(Value::as_str)
+            .or_else(|| self.config.get("mp3_encoder").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let mut out: Vec<String> = Vec::new();
+        if let Some(name) = configured {
+            out.push(name.to_string());
+        }
+        for fallback in ["libmp3lame", "libshine", "mp3"] {
+            if !out.iter().any(|existing| existing == fallback) {
+                out.push(fallback.to_string());
+            }
+        }
+        out
+    }
+
+    /// Run ffmpeg to build a real package output when a readable `source_file`
+    /// (variant config first, then package config) is set. Supports HLS, DASH,
+    /// MP4, MPEG-TS, MP3 and CMAF (fragmented MP4 init + media segments and
+    /// HLS/DASH manifests). Returns `None` when no usable source is configured,
+    /// so the caller falls back to placeholder files.
     fn materialize_with_ffmpeg(
         &self,
         dir: &Path,
@@ -487,9 +588,11 @@ impl Package {
 
         // Variants specify their resolution / bitrate / codec in config (or
         // rendition name); when a readable source exists the variant output is
-        // transcoded to that ladder rung instead of being remuxed.
-        let target: Option<(String, &'static str, u32)> = match variant {
-            Some(variant) if !variant_remux_only(variant) => {
+        // transcoded to that ladder rung instead of being remuxed. MP3 is
+        // audio-only, so video ladder targets do not apply to it.
+        let target: Option<(String, &'static str, u32)> = match (self.package_type, variant) {
+            (PackageType::Mp3, _) => None,
+            (_, Some(variant)) if !variant_remux_only(variant) => {
                 let (width, height) = variant_resolution(variant);
                 Some((
                     format!("scale={width}:{height}"),
@@ -504,45 +607,76 @@ impl Package {
             None => "package".to_string(),
         };
         let base_name = variant.map(|v| v.name.as_str()).unwrap_or(self.name.as_str());
-        let safe_stem = {
-            let safe: String = base_name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            if safe.is_empty() {
-                "output".to_string()
-            } else {
-                safe
+        let safe_stem = safe_output_stem(base_name);
+
+        let base_command = || {
+            let mut command = std::process::Command::new(&ffmpeg);
+            command.args(["-hide_banner", "-loglevel", "error", "-y", "-i", src]);
+            if let Some((scale, codec, kbps)) = &target {
+                let bitrate = format!("{kbps}k");
+                command.args([
+                    "-vf",
+                    scale.as_str(),
+                    "-c:v",
+                    variant_ffmpeg_video_encoder(codec),
+                    "-b:v",
+                    bitrate.as_str(),
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                ]);
             }
+            command
         };
 
-        let mut command = std::process::Command::new(&ffmpeg);
-        command.args(["-hide_banner", "-loglevel", "error", "-y", "-i", src]);
-        if let Some((scale, codec, kbps)) = &target {
-            let bitrate = format!("{kbps}k");
-            command.args([
-                "-vf",
-                scale.as_str(),
-                "-c:v",
-                variant_ffmpeg_video_encoder(codec),
-                "-b:v",
-                bitrate.as_str(),
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-            ]);
-        }
         match self.package_type {
+            PackageType::Mp3 => {
+                let kbps = self.audio_bitrate_kbps(variant);
+                let bitrate = format!("{kbps}k");
+                let candidates = self.mp3_encoder_candidates(variant);
+                let out_path = dir.join(format!("{safe_stem}.mp3"));
+                let mut produced = false;
+                let mut last_error = String::new();
+                for (index, encoder) in candidates.iter().enumerate() {
+                    let mut command = base_command();
+                    command.args([
+                        "-vn",
+                        "-c:a",
+                        encoder.as_str(),
+                        "-b:a",
+                        bitrate.as_str(),
+                        "-f",
+                        "mp3",
+                    ]);
+                    command.arg(&out_path);
+                    let output = match command.output() {
+                        Ok(output) => output,
+                        Err(err) => return Some(Err(format!("failed to run ffmpeg: {err}"))),
+                    };
+                    if output.status.success() {
+                        produced = true;
+                        break;
+                    }
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    last_error = stderr.clone();
+                    // Fall back to the next real MP3 encoder only when the
+                    // selected encoder is unavailable in this ffmpeg build.
+                    if is_unknown_encoder_error(&stderr) && index + 1 < candidates.len() {
+                        continue;
+                    }
+                    return Some(Err(format!(
+                        "ffmpeg {label} failed (MP3 encoder '{encoder}'): {stderr}"
+                    )));
+                }
+                if !produced {
+                    return Some(Err(format!("ffmpeg {label} failed: {last_error}")));
+                }
+            }
             PackageType::Hls => {
+                let mut command = base_command();
                 if target.is_none() {
                     command.args(["-c", "copy"]);
                 }
@@ -557,12 +691,19 @@ impl Package {
                     ])
                     .arg(&seg_pattern)
                     .arg(dir.join("index.m3u8"));
+                if let Err(err) = run_ffmpeg_command(command, &label, "") {
+                    return Some(Err(err));
+                }
             }
             PackageType::Dash => {
+                let mut command = base_command();
                 if target.is_none() {
                     command.args(["-c", "copy"]);
                 }
+                // Run inside the package directory so the DASH muxer writes
+                // its init-stream/chunk-stream template files beside the MPD.
                 command
+                    .current_dir(dir)
                     .args([
                         "-f",
                         "dash",
@@ -572,29 +713,81 @@ impl Package {
                         "1",
                         "-use_timeline",
                         "1",
-                    ])
-                    .arg(dir.join("manifest.mpd"));
+                        "manifest.mpd",
+                    ]);
+                if let Err(err) = run_ffmpeg_command(command, &label, "") {
+                    return Some(Err(err));
+                }
             }
             PackageType::Mp4 => {
+                let mut command = base_command();
                 if target.is_none() {
                     command.args(["-c", "copy"]);
                 }
                 command.arg(dir.join(format!("{safe_stem}.mp4")));
+                if let Err(err) = run_ffmpeg_command(command, &label, "") {
+                    return Some(Err(err));
+                }
             }
-            PackageType::TransportStream if target.is_some() => {
+            PackageType::TransportStream => {
+                let mut command = base_command();
+                if target.is_none() {
+                    command.args(["-c", "copy"]);
+                }
                 command
                     .args(["-f", "mpegts"])
                     .arg(dir.join(format!("{safe_stem}.ts")));
+                if let Err(err) = run_ffmpeg_command(command, &label, "") {
+                    return Some(Err(err));
+                }
+            }
+            PackageType::Cmaf => {
+                let copy = target.is_none();
+                // 1) CMAF HLS: fragmented MP4 init (ftyp+moov) and media
+                // segments (styp+moof+mdat) with an fMP4 VOD playlist.
+                let mut hls = base_command();
+                if copy {
+                    hls.args(["-c", "copy"]);
+                }
+                hls.current_dir(dir).args([
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    "2",
+                    "-hls_playlist_type",
+                    "vod",
+                    "-hls_segment_type",
+                    "fmp4",
+                    "-hls_fmp4_init_filename",
+                    "init.mp4",
+                    "-hls_segment_filename",
+                    "seg%06d.m4s",
+                    "index.m3u8",
+                ]);
+                if let Err(err) = run_ffmpeg_command(hls, &label, "CMAF HLS") {
+                    return Some(Err(err));
+                }
+                // 2) CMAF DASH: fragmented MP4 init/chunks + static MPD.
+                let mut dash = base_command();
+                if copy {
+                    dash.args(["-c", "copy"]);
+                }
+                dash.current_dir(dir).args([
+                    "-f",
+                    "dash",
+                    "-seg_duration",
+                    "2",
+                    "-use_template",
+                    "1",
+                    "-use_timeline",
+                    "1",
+                    "manifest.mpd",
+                ]);
+                if let Err(err) = run_ffmpeg_command(dash, &label, "CMAF DASH") {
+                    return Some(Err(err));
+                }
             }
             _ => return None,
-        }
-        let output = match command.output() {
-            Ok(output) => output,
-            Err(err) => return Some(Err(format!("failed to run ffmpeg: {err}"))),
-        };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Some(Err(format!("ffmpeg {label} failed: {}", stderr.trim())));
         }
         let mut files = Vec::new();
         collect_files(dir, &mut files);
@@ -637,6 +830,69 @@ impl Package {
             ),
         })
     }
+}
+
+/// Whether a package type is a live/platform publish destination (RTMP-family
+/// outputs) rather than a file package.
+pub fn is_live_platform_type(package_type: PackageType) -> bool {
+    matches!(
+        package_type,
+        PackageType::Rtmp
+            | PackageType::YouTubeLive
+            | PackageType::FacebookLive
+            | PackageType::Periscope
+            | PackageType::RtmpAzure
+    )
+}
+
+/// Sanitized file stem used for single-file package outputs (`<stem>.mp4`,
+/// `<stem>.ts`, `<stem>.mp3`). Non `[A-Za-z0-9_-]` characters become `_`; an
+/// empty result falls back to `output`.
+pub fn safe_output_stem(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "output".to_string()
+    } else {
+        safe
+    }
+}
+
+/// True when ffmpeg's stderr indicates the requested encoder is not compiled
+/// into this build (the condition that triggers the MP3 encoder fallback).
+pub fn is_unknown_encoder_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unknown encoder")
+        || (lower.contains("encoder")
+            && (lower.contains("not found") || lower.contains("not compiled")))
+}
+
+fn run_ffmpeg_command(
+    mut command: std::process::Command,
+    label: &str,
+    phase: &str,
+) -> Result<(), String> {
+    let output = command
+        .output()
+        .map_err(|err| format!("failed to run ffmpeg: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if phase.is_empty() {
+            format!("ffmpeg {label} failed: {detail}")
+        } else {
+            format!("ffmpeg {label} ({phase}) failed: {detail}")
+        });
+    }
+    Ok(())
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
