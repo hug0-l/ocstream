@@ -578,7 +578,8 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("DELETE", ["api", "assets", name]) => delete_asset_route(name),
         ("GET", ["api", "schedules"]) => (200, schedules_json(state)),
         ("POST", ["api", "schedules"]) => create_schedule(state, body),
-        ("POST", ["api", "schedules", "tick"]) => tick_schedules_route(state, body),
+        ("POST", ["api", "hls", "segment"]) => segment_hls_route(body),
+    ("POST", ["api", "schedules", "tick"]) => tick_schedules_route(state, body),
         ("DELETE", ["api", "schedules", id]) => remove_schedule(state, id),
         ("GET", ["api", "settings"]) => (200, json!({ "settings": state.settings })),
         ("POST", ["api", "settings"]) => update_settings(state, body),
@@ -1477,6 +1478,26 @@ fn remove_package(state: &mut AppState, id_text: &str) -> (u16, Value) {
             json!({ "error": format!("package {missing} not found") }),
         ),
         Err(PackageError::InvalidInput(message)) => (400, json!({ "error": message })),
+    }
+}
+
+fn segment_hls_route(body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let Some(input) = obj.get("input").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return (400, json!({ "error": "input is required" }));
+    };
+    let Some(out_dir) = obj.get("out_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return (400, json!({ "error": "out_dir is required" }));
+    };
+    let segment_secs = obj.get("segment_secs").and_then(Value::as_f64).unwrap_or(2.0);
+    let duration_secs = obj.get("duration_secs").and_then(Value::as_f64);
+    let copy = obj.get("copy").and_then(Value::as_bool).unwrap_or(true);
+    match crate::live_segmenter::segment_hls(input, std::path::Path::new(out_dir), segment_secs, duration_secs, copy) {
+        Ok(report) => (200, report),
+        Err(e) => (400, json!({ "error": e })),
     }
 }
 
