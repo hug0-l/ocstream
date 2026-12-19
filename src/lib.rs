@@ -13,6 +13,7 @@ pub mod channel;
 pub mod http;
 pub mod identity;
 pub mod outputs;
+pub mod protocol;
 pub mod s3push;
 pub mod snmp;
 

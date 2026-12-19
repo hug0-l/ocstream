@@ -361,6 +361,16 @@ impl ChannelManager {
         Ok(id)
     }
 
+    /// Remove a channel by id and return it.
+    pub fn remove(&mut self, id: u32) -> Result<Channel, ChannelError> {
+        let pos = self
+            .channels
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or(ChannelError::NotFound(id))?;
+        Ok(self.channels.remove(pos))
+    }
+
     pub fn start(&mut self, id: u32) -> Result<(), ChannelError> {
         self.get_mut(id)?.start()
     }

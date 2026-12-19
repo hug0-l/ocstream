@@ -237,3 +237,13 @@ This is an independent clean-room reimplementation. It contains no third-party c
 images, fonts, presets, or documentation. Third-party product names, if any appear in nominative
 contexts outside this repository, are used only for identification. Licensed under Apache-2.0;
 see [LICENSE](LICENSE).
+
+## WebSocket command protocol core (2026-12-19)
+
+`src/protocol.rs` — `handle_command(&mut AppState, text_frame) -> Vec<Value>` maps a JSON command
+frame (`{"command","data","context"?,"identifier"}`) to reply frames (`{"command","identifier","data"}`).
+Implemented commands (names from `evidence/livestream-ws-command-fields.tsv`):
+`GetLiveStreamVersion`, `GetLiveSourceVersion`, `Authenticate`, `GetUser`, `GetChannels`,
+`SubscribeChannels`, `GetChannel`, `SyncAndGetChannel`, `AddChannel`, `RemoveChannel`,
+`DescribeChannel`, `RequestChannelPreview`. Own error shape `data: {"Description": "..."}`.
+Transport (WebSocket server) not included yet.
