@@ -688,3 +688,12 @@ WebSocket from the browser.
   `GET /api/push/queue` reports runtime queue state; setting `OCSTREAM_PUSH_QUEUE_DIR` (plus
   optional `OCSTREAM_PUSH_QUEUE_PREFIX`, `OCSTREAM_PUSH_QUEUE_INTERVAL_MS`) also runs the queue
   from the `serve` loop.
+- **Hardware acceleration**: `GET /api/hwaccel` / `GET /api/hwaccel/probe` report the selected
+  encoder and probe results (Intel QSV, AMD AMF, NVIDIA NVENC, Microsoft MF, VAAPI). Channel
+  create/update accepts an optional `encode` object (or top-level `codec`, `prefer`, `force_gpu`,
+  `threads`, `filter_threads`, `bitrate`, `low_priority`; `prefer` = `auto`/`nvidia`/`amd`/`intel`/
+  `microsoft`/`vaapi`/`cpu`). The channel HLS segmenter resolves the encoder with an active probe,
+  fails HTTP 400 on `force_gpu` without usable hardware, and falls back to CPU when a hardware
+  encoder exits during startup; the pipeline snapshot reports `encoder`, `hardware` and `vendor`.
+  Workers pass `-threads`/`-filter_threads` (env `OC_ENCODE_THREADS`/`OC_FILTER_THREADS`) and run
+  at Windows below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`.
