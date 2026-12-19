@@ -1599,14 +1599,43 @@ fn push_output(state: &mut AppState, body: &str) -> (u16, Value) {
         return (400, json!({ "error": format!("outputs: {err}") }));
     }
 
+    let compress_manifest = obj
+        .get("compress_manifest")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut push_state = S3PushState::new(&state.outputs.bucket, &s3_path);
-    let outcome = s3push::push_file(
-        &state.outputs,
-        &mut push_state,
-        &file_name,
-        &object_key,
-        &bytes,
-    );
+    let outcome = if let Some(content_type) = s3push::manifest_content_type(&object_key) {
+        let payload = if compress_manifest {
+            crate::gzip::gzip_stored(&bytes)
+        } else {
+            bytes.clone()
+        };
+        let mut headers: Vec<(&str, &str)> = vec![("content-type", content_type)];
+        if compress_manifest {
+            headers.push(("content-encoding", "gzip"));
+        }
+        match s3push::put_object_with_headers(&state.outputs, &object_key, &payload, &headers) {
+            Ok(result) => {
+                push_state.upload_ok(&file_name);
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    push_state.observe_manifest(&file_name, text);
+                }
+                Ok(result)
+            }
+            Err(err) => {
+                push_state.upload_failed(&file_name);
+                Err(err)
+            }
+        }
+    } else {
+        s3push::push_file(
+            &state.outputs,
+            &mut push_state,
+            &file_name,
+            &object_key,
+            &bytes,
+        )
+    };
     state.last_push = Some(push_state.clone());
     match outcome {
         Ok(result) => (

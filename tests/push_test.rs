@@ -187,9 +187,10 @@ fn push_route_uploads_base64_and_file_path_with_valid_sigv4() {
     assert!(authorization.contains(&format!("Credential={ACCESS_KEY}/")), "{authorization}");
     assert!(authorization.contains("/us-west-2/s3/aws4_request"), "{authorization}");
     assert!(
-        authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"),
+        authorization.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"),
         "{authorization}"
     );
+    assert_eq!(header_value(&head, "Content-Type").unwrap(), "application/vnd.apple.mpegurl");
     assert_eq!(received_body, manifest.as_bytes());
 
     // Independently recompute the SigV4 signature from the captured request.
@@ -197,7 +198,7 @@ fn push_route_uploads_base64_and_file_path_with_valid_sigv4() {
     let amz_date = header_value(&head, "x-amz-date").unwrap();
     let payload_hash = header_value(&head, "x-amz-content-sha256").unwrap();
     assert_eq!(payload_hash, sigv4::hex_encode(&sigv4::sha256(&received_body)));
-    let expected = sigv4::sign_request(&SigningInput::s3_put(
+    let mut expected_input = SigningInput::s3_put(
         host,
         "/push-bucket/live/cam%201/index.m3u8",
         ACCESS_KEY,
@@ -205,7 +206,11 @@ fn push_route_uploads_base64_and_file_path_with_valid_sigv4() {
         "us-west-2",
         payload_hash,
         amz_date,
-    ));
+    );
+    expected_input
+        .extra_headers
+        .push(("content-type".into(), "application/vnd.apple.mpegurl".into()));
+    let expected = sigv4::sign_request(&expected_input);
     assert_eq!(authorization, expected.authorization);
     assert_eq!(value["result"]["authorization"], expected.authorization);
 

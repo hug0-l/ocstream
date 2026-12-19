@@ -353,6 +353,48 @@ pub fn put_object(
     key: &str,
     body: &[u8],
 ) -> Result<HttpPushResult, PushError> {
+    put_object_with_headers(config, key, body, &[])
+}
+
+/// Content-Type used for uploaded manifests.
+pub fn manifest_content_type(key: &str) -> Option<&'static str> {
+    let lower = key.to_ascii_lowercase();
+    if lower.ends_with(".m3u8") {
+        Some("application/vnd.apple.mpegurl")
+    } else if lower.ends_with(".mpd") {
+        Some("application/dash+xml")
+    } else {
+        None
+    }
+}
+
+/// Push a manifest (optionally stored-gzip compressed) with the recovered
+/// `Content-Type` header and `Content-Encoding: gzip`. Both headers participate
+/// in SigV4 signing.
+pub fn put_manifest(
+    config: &S3OutputConfig,
+    key: &str,
+    body: &[u8],
+    compress: bool,
+) -> Result<HttpPushResult, PushError> {
+    let payload = if compress { crate::gzip::gzip_stored(body) } else { body.to_vec() };
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if let Some(ct) = manifest_content_type(key) {
+        extra.push(("content-type", ct));
+    }
+    if compress {
+        extra.push(("content-encoding", "gzip"));
+    }
+    put_object_with_headers(config, key, &payload, &extra)
+}
+
+/// Perform one SigV4-signed path-style `PUT` with additional signed headers.
+pub fn put_object_with_headers(
+    config: &S3OutputConfig,
+    key: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> Result<HttpPushResult, PushError> {
     config
         .validate()
         .map_err(|err| PushError::Validation(err.to_string()))?;
@@ -363,7 +405,7 @@ pub fn put_object(
     let region = config.region.trim().to_string();
     let payload_sha256 = sigv4::hex_encode(&sigv4::sha256(body));
     let (amz_date, _) = sigv4::now_amz_dates();
-    let signing = SigningInput::s3_put(
+    let mut signing = SigningInput::s3_put(
         &host_header,
         &canonical_uri,
         config.access_key.trim(),
@@ -372,12 +414,21 @@ pub fn put_object(
         &payload_sha256,
         &amz_date,
     );
+    for (name, value) in extra_headers {
+        signing
+            .extra_headers
+            .push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
     let signed = sigv4::sign_request(&signing);
+    let extra_lines: String = extra_headers
+        .iter()
+        .map(|(n, v)| format!("{}: {v}\r\n", n.trim()))
+        .collect();
 
     let head = format!(
         "PUT {canonical_uri} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
-         Authorization: {}\r\n\
+         {extra_lines}Authorization: {}\r\n\
          x-amz-content-sha256: {payload_sha256}\r\n\
          x-amz-date: {amz_date}\r\n\
          Content-Length: {}\r\n\

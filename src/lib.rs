@@ -24,6 +24,7 @@ pub mod packages;
 pub mod preview;
 pub mod protocol;
 pub mod push_policy;
+pub mod rtmp;
 pub mod s3push;
 pub mod sigv4;
 pub mod snmp;
