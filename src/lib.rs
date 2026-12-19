@@ -15,6 +15,7 @@
 //! - the embedded Web GUI assets ([`ui`]).
 
 pub mod channel;
+pub mod gzip;
 pub mod http;
 pub mod identity;
 pub mod outputs;

@@ -236,11 +236,17 @@ impl Package {
     }
 
     /// Materialize this package below `<base_dir>/<id>/`, returning the paths
-    /// of every file written (in write order).
+    /// of every file written (in write order). When `config.source_file` names a
+    /// readable media file and `ffmpeg` is installed, HLS/DASH/MP4 packages are
+    /// produced for real with ffmpeg; otherwise the minimal placeholder files are
+    /// written.
     pub fn materialize_in(&self, base_dir: &Path) -> Result<Vec<PathBuf>, String> {
         let dir = base_dir.join(self.id.to_string());
         fs::create_dir_all(&dir)
             .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        if let Some(result) = self.materialize_with_ffmpeg(&dir) {
+            return result;
+        }
         let mut written = Vec::new();
         match self.package_type {
             PackageType::Hls => {
@@ -272,6 +278,54 @@ impl Package {
         Ok(written)
     }
 
+    /// Run ffmpeg to build a real HLS/DASH/MP4 package when `config.source_file`
+    /// points at an existing file. Returns `None` when no usable source is set
+    /// (caller falls back to placeholder files).
+    fn materialize_with_ffmpeg(&self, dir: &Path) -> Option<Result<Vec<PathBuf>, String>> {
+        let src = self.config.get("source_file").and_then(Value::as_str)?.trim();
+        if src.is_empty() || !Path::new(src).is_file() {
+            return None;
+        }
+        let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+        let output = match self.package_type {
+            PackageType::Hls => {
+                let seg_pattern = dir.join("seg%06d.ts");
+                std::process::Command::new(&ffmpeg)
+                    .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_filename"])
+                    .arg(&seg_pattern)
+                    .arg(dir.join("index.m3u8"))
+                    .output()
+            }
+            PackageType::Dash => std::process::Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy", "-f", "dash", "-seg_duration", "2", "-use_template", "1", "-use_timeline", "1"])
+                .arg(dir.join("manifest.mpd"))
+                .output(),
+            PackageType::Mp4 => {
+                let safe: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                std::process::Command::new(&ffmpeg)
+                    .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy"])
+                    .arg(dir.join(format!("{safe}.mp4")))
+                    .output()
+            }
+            _ => return None,
+        };
+        let output = match output {
+            Ok(o) => o,
+            Err(e) => return Some(Err(format!("failed to run ffmpeg: {e}"))),
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Some(Err(format!("ffmpeg package failed: {}", stderr.trim())));
+        }
+        let mut files = Vec::new();
+        collect_files(dir, &mut files);
+        files.sort();
+        if files.is_empty() {
+            return Some(Err("ffmpeg produced no package files".into()));
+        }
+        Some(Ok(files))
+    }
+
     fn descriptor_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -281,6 +335,19 @@ impl Package {
             "config": self.config,
             "descriptor": format!("{} package descriptor (clean-room placeholder)", self.package_type),
         })
+    }
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files(&path, out);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
     }
 }
 
