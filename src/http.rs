@@ -18,8 +18,12 @@
 //! | GET    | `/api/assets`, POST `/api/assets`, DELETE `/api/assets/{name}` | uploaded asset library (`data/assets/`) |
 //! | GET    | `/api/schedules`, POST `/api/schedules`, DELETE `/api/schedules/{id}` | scheduled channel activations |
 //! | GET    | `/api/settings`, POST `/api/settings` | seven-section runtime settings |
+//! | GET/POST | `/api/packages` | list / create output packages |
+//! | GET/PUT/DELETE | `/api/packages/{id}` | read / update / remove one package |
+//! | POST   | `/api/packages/{id}/materialize` | write real minimal files to `data/packages/<id>/` |
 //! | GET    | `/api/outputs/config` | current S3 push/deploy output configuration |
 //! | PUT/POST | `/api/outputs/config` | validate and replace the output configuration |
+//! | POST   | `/api/outputs/push` | SigV4-signed HTTP PUT of one object to the configured S3 endpoint |
 //! | POST   | `/api/config/import` | validate and apply configuration sections atomically |
 //! | GET    | `/api/snmp` | current SNMP agent + OID map configuration and validation |
 //! | GET    | `/` | embedded Web GUI (`text/html`) |
@@ -28,7 +32,9 @@
 //!
 //! The server is intentionally dependency-free beyond `serde_json`: one request
 //! per connection, `Content-Length` bodies only, bounded header/body sizes and
-//! `Connection: close` responses. It performs no outbound network I/O.
+//! `Connection: close` responses. The only outbound network I/O is the
+//! explicit `POST /api/outputs/push` route, which sends one SigV4-signed
+//! plain-HTTP `PUT` to the configured `http://` endpoint.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -41,6 +47,10 @@ use serde_json::{json, Map, Value};
 use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelState, ChannelUpdate};
 use crate::identity;
 use crate::outputs::S3OutputConfig;
+use crate::packages::{
+    self, PackageError, PackageStore, PackageType, PackageUpdate,
+};
+use crate::s3push::{self, PushError, S3PushState};
 use crate::snmp::{OidMap, SnmpAgentConfig};
 use crate::store::{
     self, ProgramPatch, ProgramStore, ScheduledChannel, SourcePatch, SourceStore, StoreError,
@@ -78,6 +88,11 @@ pub struct AppState {
     pub oids: OidMap,
     pub sources: SourceStore,
     pub programs: ProgramStore,
+    /// Output packages (`hls`, `dash`, `rtmp`, ...), persisted in the state file.
+    pub packages: PackageStore,
+    /// Result of the most recent `POST /api/outputs/push` attempt (runtime only,
+    /// not written to the state file).
+    pub last_push: Option<S3PushState>,
     pub schedules: Vec<ScheduledChannel>,
     pub next_schedule_id: u32,
     pub settings: Value,
@@ -95,6 +110,8 @@ impl Default for AppState {
             oids: OidMap::default(),
             sources: SourceStore::new(),
             programs: ProgramStore::new(),
+            packages: PackageStore::new(),
+            last_push: None,
             schedules: Vec::new(),
             next_schedule_id: 1,
             settings: store::default_settings(),
@@ -171,6 +188,7 @@ impl AppState {
             "channels": self.channels.snapshot_json(),
             "sources": self.sources.snapshot_json(),
             "programs": self.programs.snapshot_json(),
+            "packages": self.packages.snapshot_json(),
             "schedules": schedules,
             "next_schedule_id": self.next_schedule_id,
             "settings": self.settings,
@@ -206,6 +224,13 @@ impl AppState {
         let programs = ProgramStore::from_snapshot_json(
             required_section(obj, "programs")?,
         )?;
+        // `packages` is optional on load so state files written before the
+        // package store existed still load (as an empty package collection).
+        let packages = match obj.get("packages") {
+            None | Some(Value::Null) => PackageStore::new(),
+            Some(value) => PackageStore::from_snapshot_json(value)
+                .map_err(|err| format!("packages: {err}"))?,
+        };
 
         let schedule_items = match obj.get("schedules") {
             Some(Value::Array(items)) => items,
@@ -270,6 +295,8 @@ impl AppState {
             oids,
             sources,
             programs,
+            packages,
+            last_push: None,
             schedules,
             next_schedule_id,
             settings,
@@ -390,7 +417,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 ///
 /// When the state is bound to a state file, every successful mutating request
 /// (`POST`/`PUT`/`DELETE`, excluding `/api/command` which persists inside the
-/// protocol handler and asset routes which only touch files) is saved
+/// protocol handler, asset routes, package materialization and outputs push which
+/// do not change persisted state) is saved
 /// atomically. If that save fails, the in-memory state is rolled back to its
 /// pre-request snapshot and the response is `500 {"error": "state save failed: ..."}`.
 pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16, Value) {
@@ -402,7 +430,15 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
     if !is_mutating_method || is_command {
         return route_inner(state, method, path, body);
     }
-    let is_asset_route = matches!(parts.as_slice(), ["api", "assets"] | ["api", "assets", _]);
+    // Routes that never change the persisted JSON state: asset file operations,
+    // package materialization (files only) and S3 push (runtime `last_push` only).
+    let is_file_only_route = matches!(
+        parts.as_slice(),
+        ["api", "assets"]
+            | ["api", "assets", _]
+            | ["api", "packages", _, "materialize"]
+            | ["api", "outputs", "push"]
+    );
     let is_tick = matches!(
         (method_upper.as_str(), parts.as_slice()),
         ("POST", ["api", "schedules", "tick"])
@@ -420,10 +456,13 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
     } else {
         true
     };
-    if success && mutated && !is_asset_route {
+    if success && mutated && !is_file_only_route {
         if let Err(err) = state.save() {
             if let Some(backup) = backup {
                 *state = backup;
+                // Clones share the child-process table; terminate any worker
+                // spawned by the rolled-back request.
+                state.channels.reconcile_processes();
             }
             return (500, json!({ "error": format!("state save failed: {err}") }));
         }
@@ -467,6 +506,12 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("POST", ["api", "programs"]) => create_program(state, body),
         ("PUT", ["api", "programs", id]) => update_program(state, id, body),
         ("DELETE", ["api", "programs", id]) => remove_program(state, id),
+        ("GET", ["api", "packages"]) => (200, packages_json(state)),
+        ("POST", ["api", "packages"]) => create_package(state, body),
+        ("GET", ["api", "packages", id]) => get_package(state, id),
+        ("PUT", ["api", "packages", id]) => update_package(state, id, body),
+        ("DELETE", ["api", "packages", id]) => remove_package(state, id),
+        ("POST", ["api", "packages", id, "materialize"]) => materialize_package(state, id),
         ("GET", ["api", "assets"]) => list_assets_route(),
         ("POST", ["api", "assets"]) => upload_asset(body),
         ("DELETE", ["api", "assets", name]) => delete_asset_route(name),
@@ -482,6 +527,7 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("PUT", ["api", "outputs", "config"]) | ("POST", ["api", "outputs", "config"]) => {
             update_outputs(state, body)
         }
+        ("POST", ["api", "outputs", "push"]) => push_output(state, body),
         ("POST", ["api", "config", "import"]) => import_config(state, body),
         ("GET", ["api", "snmp"]) => (200, snmp_json(state)),
         ("POST", ["api", "command"]) => {
@@ -515,11 +561,13 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "workers"]
             | ["api", "sources"]
             | ["api", "programs"]
+            | ["api", "packages"]
             | ["api", "assets"]
             | ["api", "schedules"]
             | ["api", "schedules", "tick"]
             | ["api", "settings"]
             | ["api", "outputs", "config"]
+            | ["api", "outputs", "push"]
             | ["api", "config", "import"]
             | ["api", "snmp"]
             | ["api", "command"]
@@ -535,6 +583,12 @@ fn known_path(parts: &[&str]) -> bool {
         parts,
         ["api", "sources", id] | ["api", "programs", id] | ["api", "schedules", id]
             if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "packages", id] if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "packages", id, "materialize"] if id.parse::<u32>().is_ok()
     ) || matches!(
         parts,
         ["api", "assets", name] if !name.is_empty()
@@ -1199,10 +1253,16 @@ fn update_outputs(state: &mut AppState, body: &str) -> (u16, Value) {
         }
         None => Value::Object(obj),
     };
-    let config = match S3OutputConfig::from_json(&target) {
+    let mut config = match S3OutputConfig::from_json(&target) {
         Ok(config) => config,
         Err(err) => return (400, json!({ "error": err.to_string() })),
     };
+    // Clients that predate the configurable `region` field (including the
+    // embedded GUI) omit it; keep the currently configured region instead of
+    // silently resetting it to the default.
+    if target.as_object().is_some_and(|obj| !obj.contains_key("region")) {
+        config.region = state.outputs.region.clone();
+    }
     if let Err(err) = config.validate() {
         return (400, json!({ "error": err.to_string() }));
     }
@@ -1211,6 +1271,357 @@ fn update_outputs(state: &mut AppState, body: &str) -> (u16, Value) {
         200,
         json!({ "ok": true, "outputs": state.outputs.to_json() }),
     )
+}
+
+/* ------------------------------------------------------------------------- */
+/* Packages                                                                  */
+/* ------------------------------------------------------------------------- */
+
+fn packages_json(state: &AppState) -> Value {
+    let packages: Vec<Value> = state
+        .packages
+        .list()
+        .iter()
+        .map(|package| package.to_json())
+        .collect();
+    json!({ "packages": packages })
+}
+
+fn create_package(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let (name, package_type, channel_id, config) =
+        match packages::package_from_obj_fields(&obj) {
+            Ok(parsed) => parsed,
+            Err(message) => return (400, json!({ "error": message })),
+        };
+    match state
+        .packages
+        .create(&name, package_type, channel_id, config)
+    {
+        Ok(id) => {
+            let package = state
+                .packages
+                .get(id)
+                .map(|package| package.to_json())
+                .unwrap_or(Value::Null);
+            (201, json!({ "ok": true, "id": id, "package": package }))
+        }
+        Err(PackageError::InvalidInput(message)) => (400, json!({ "error": message })),
+        Err(err) => (400, json!({ "error": err.to_string() })),
+    }
+}
+
+fn parse_package_id(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| (400, json!({ "error": "invalid package id" })))
+}
+
+fn get_package(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.packages.get(id) {
+        Some(package) => (200, json!({ "package": package.to_json() })),
+        None => (404, json!({ "error": format!("package {id} not found") })),
+    }
+}
+
+fn update_package(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let mut update = PackageUpdate::default();
+    match optional_string_field(&obj, "name") {
+        Ok(value) => update.name = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    if let Some(type_value) = obj.get("package_type").or_else(|| obj.get("type")) {
+        match type_value.as_str().and_then(PackageType::parse) {
+            Some(parsed) => update.package_type = Some(parsed),
+            None => {
+                return (
+                    400,
+                    json!({ "error": "field 'package_type' must be one of hls, dash, rtmp, mp4, youtubelive, facebooklive, transportstream, cmaf, periscope, rtmpazure, mp3" }),
+                )
+            }
+        }
+    }
+    if obj.contains_key("channel_id") {
+        match packages::parse_channel_id_value(obj.get("channel_id")) {
+            Ok(value) => update.channel_id = Some(value),
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+    if obj.contains_key("config") {
+        match packages::parse_config_value(obj.get("config")) {
+            Ok(value) => update.config = Some(value),
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+
+    match state.packages.update(id, update) {
+        Ok(()) => match state.packages.get(id) {
+            Some(package) => (200, json!({ "ok": true, "package": package.to_json() })),
+            None => (
+                500,
+                json!({ "error": "package state unavailable after update" }),
+            ),
+        },
+        Err(PackageError::NotFound(missing)) => (
+            404,
+            json!({ "error": format!("package {missing} not found") }),
+        ),
+        Err(PackageError::InvalidInput(message)) => (400, json!({ "error": message })),
+    }
+}
+
+fn remove_package(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    match state.packages.remove(id) {
+        Ok(removed) => (
+            200,
+            json!({ "ok": true, "id": id, "removed": removed.to_json() }),
+        ),
+        Err(PackageError::NotFound(missing)) => (
+            404,
+            json!({ "error": format!("package {missing} not found") }),
+        ),
+        Err(PackageError::InvalidInput(message)) => (400, json!({ "error": message })),
+    }
+}
+
+fn materialize_package(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_package_id(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let Some(package) = state.packages.get(id) else {
+        return (404, json!({ "error": format!("package {id} not found") }));
+    };
+    let base = packages::packages_dir();
+    match package.materialize() {
+        Ok(paths) => {
+            let files: Vec<String> = paths
+                .iter()
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .collect();
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "id": id,
+                    "package_type": package.package_type.as_str(),
+                    "directory": base.join(id.to_string()).to_string_lossy().replace('\\', "/"),
+                    "files": files,
+                    "written": files,
+                    "package": package.to_json(),
+                }),
+            )
+        }
+        Err(message) => (500, json!({ "error": message })),
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* S3-compatible HTTP push (SigV4)                                           */
+/* ------------------------------------------------------------------------- */
+
+/// `POST /api/outputs/push`
+///
+/// Body: `{"file_name": "...", "content_base64": "..." | "path": "...",
+/// "object"?: "key", "s3_path"?: "prefix"}`. Uploads one object with a
+/// SigV4-signed path-style HTTP `PUT` to `endpoint/bucket/key` and records the
+/// attempt/result in [`AppState::last_push`] using [`S3PushState`].
+fn push_output(state: &mut AppState, body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let file_name = match parse_required_string(&obj, "file_name") {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    let file_name = match s3push::validate_object_key(file_name) {
+        Ok(name) => name,
+        Err(message) => return (400, json!({ "error": format!("file_name: {message}") })),
+    };
+    if file_name.len() > 256 {
+        return (
+            400,
+            json!({ "error": "file_name must be at most 256 characters" }),
+        );
+    }
+
+    let s3_path = match obj.get("s3_path").or_else(|| obj.get("s3Path")) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.trim().trim_matches('/').to_string(),
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 's3_path' must be a string" }),
+            )
+        }
+    };
+    if s3_path.chars().any(|ch| ch.is_control() || ch == '\\') || s3_path.contains("..") {
+        return (400, json!({ "error": "field 's3_path' contains invalid characters" }));
+    }
+
+    let object_key = match obj.get("object") {
+        None | Some(Value::Null) => {
+            if s3_path.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{s3_path}/{file_name}")
+            }
+        }
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(_) => {
+            return (400, json!({ "error": "field 'object' must be a string" }));
+        }
+    };
+    let object_key = match s3push::validate_object_key(&object_key) {
+        Ok(key) => key,
+        Err(message) => return (400, json!({ "error": format!("object: {message}") })),
+    };
+
+    let content_base64 = match obj.get("content_base64") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => {
+            return (
+                400,
+                json!({ "error": "field 'content_base64' must be a string" }),
+            )
+        }
+    };
+    let path = match obj.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => {
+            return (400, json!({ "error": "field 'path' must be a string" }));
+        }
+    };
+    let bytes: Vec<u8> = match (content_base64, path) {
+        (Some(_), Some(_)) => {
+            return (
+                400,
+                json!({ "error": "provide exactly one of 'content_base64' or 'path', not both" }),
+            )
+        }
+        (None, None) => {
+            return (
+                400,
+                json!({ "error": "one of 'content_base64' or 'path' is required" }),
+            )
+        }
+        (Some(encoded), None) => match store::decode_base64(encoded) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                return (
+                    400,
+                    json!({ "error": format!("invalid base64: {message}") }),
+                )
+            }
+        },
+        (None, Some(path_text)) => {
+            let path_text = path_text.trim();
+            if path_text.is_empty() || path_text.chars().any(|ch| ch == '\0') {
+                return (400, json!({ "error": "field 'path' must not be empty" }));
+            }
+            let metadata = match fs::metadata(path_text) {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    return (
+                        400,
+                        json!({ "error": format!("cannot read push source '{path_text}': {err}") }),
+                    )
+                }
+            };
+            if !metadata.is_file() {
+                return (
+                    400,
+                    json!({ "error": format!("push source '{path_text}' is not a regular file") }),
+                );
+            }
+            if metadata.len() > s3push::MAX_PUSH_FILE_BYTES {
+                return (
+                    413,
+                    json!({
+                        "error": format!(
+                            "push source exceeds the maximum size of {} bytes",
+                            s3push::MAX_PUSH_FILE_BYTES
+                        )
+                    }),
+                );
+            }
+            match fs::read(path_text) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return (
+                        400,
+                        json!({ "error": format!("cannot read push source '{path_text}': {err}") }),
+                    )
+                }
+            }
+        }
+    };
+
+    if let Err(err) = state.outputs.validate() {
+        return (400, json!({ "error": format!("outputs: {err}") }));
+    }
+
+    let mut push_state = S3PushState::new(&state.outputs.bucket, &s3_path);
+    let outcome = s3push::push_file(
+        &state.outputs,
+        &mut push_state,
+        &file_name,
+        &object_key,
+        &bytes,
+    );
+    state.last_push = Some(push_state.clone());
+    match outcome {
+        Ok(result) => (
+            200,
+            json!({
+                "ok": true,
+                "file_name": file_name,
+                "push": push_state.to_json(),
+                "result": result.to_json(),
+            }),
+        ),
+        Err(err) => {
+            let status = match &err {
+                PushError::Validation(_) | PushError::UnsupportedScheme(_) => 400,
+                PushError::Transport(_) | PushError::Protocol(_) | PushError::HttpStatus { .. } => {
+                    502
+                }
+            };
+            (
+                status,
+                json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "file_name": file_name,
+                    "push": push_state.to_json(),
+                }),
+            )
+        }
+    }
 }
 
 fn import_config(state: &mut AppState, body: &str) -> (u16, Value) {
@@ -1397,14 +1808,20 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
 
     match result {
         Ok(()) => match state.channels.get(id) {
-            Some(channel) => (
-                200,
-                json!({
-                    "ok": true,
-                    "state": channel.state.as_str(),
-                    "channel": channel.to_json(),
-                }),
-            ),
+            Some(channel) => {
+                // Channel JSON stays unchanged; live worker rows (including
+                // each worker PID) are returned alongside it.
+                let workers = state.channels.workers_for_channel_json(id);
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "state": channel.state.as_str(),
+                        "channel": channel.to_json(),
+                        "workers": workers,
+                    }),
+                )
+            }
             None => (
                 500,
                 json!({ "error": "channel state unavailable after transition" }),
@@ -1418,6 +1835,10 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
         Err(err @ ChannelError::IllegalTransition { .. }) => {
             (409, json!({ "error": err.to_string() }))
         }
+        Err(ChannelError::WorkerSpawn(message)) => (
+            500,
+            json!({ "error": format!("worker spawn failed: {message}") }),
+        ),
     }
 }
 
@@ -1643,6 +2064,7 @@ fn reason_phrase(status: u16) -> &'static str {
         409 => "Conflict",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "Unknown",
     }
 }

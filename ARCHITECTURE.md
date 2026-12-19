@@ -3,9 +3,11 @@
 ## 1. Purpose and boundaries
 
 OpenCapture Stream is the `stream` product of the OpenCapture suite. This crate (`ocstream`) is a
-self-contained initial product slice built only on the Rust standard library and `serde_json`.
-It provides an own-brand identity, a channel/worker model, pure configuration validation, a
-std-only HTTP/1.1 control API with an embedded Web GUI dashboard, and a CLI.
+self-contained product slice built only on the Rust standard library and `serde_json`.
+It provides an own-brand identity, a channel/worker model with real worker child processes, an
+output package model with manifest materialization, pure configuration validation, a pure-std
+SHA-256/HMAC-SHA256/AWS SigV4 signer, a std-only HTTP/1.1 control API with an embedded Web GUI
+dashboard, a WebSocket command server, and a CLI.
 
 Design boundaries for this slice:
 
@@ -13,14 +15,25 @@ Design boundaries for this slice:
   endpoints are defined by OpenCapture. No third-party marks, binaries, SDKs, endpoints or MIB
   object numbers are referenced.
 - **No hidden side effects in validation.** Output and SNMP validation only inspect strings.
-- **No outbound network.** The HTTP server listens on a caller-supplied `TcpListener`; the CLI binds
-  loopback. Nothing in the crate connects to S3 or sends SNMP packets.
-- **JSON state file + on-disk assets.** Channels, sources, programs, schedules, settings, outputs
-  and SNMP/OID configuration live in `AppState` and are persisted as one JSON document
-  (`./data/ocstream-state.json` by default, overridable with `OCSTREAM_STATE_PATH`) with atomic
-  temp-file + rename saves after successful mutations. Uploaded assets are stored separately as
-  files under `data/assets/` and asset bytes are not part of the state document. There is no
-  Windows service host yet, and `serve` does not import the `gen-config` document.
+- **Explicit, bounded network I/O only.** The HTTP/WebSocket servers listen on a caller-supplied
+  `TcpListener`; the CLI binds loopback. No SNMP packets are sent. The only outbound network I/O is
+  the explicit `POST /api/outputs/push` route, which sends one plain-HTTP/1.1 `PUT` over a
+  `TcpStream` client to the configured `http://` S3-compatible endpoint, signed with AWS SigV4.
+  TLS is not implemented: `https://` push endpoints are rejected with a clear error before any
+  socket is opened.
+- **Real local child processes.** `ChannelManager::start` spawns three `ocstream worker` child
+  processes (`program`, `encode`, `preview`) through `Command::new(current_exe)`; the manager
+  stores their `Child` handles, PIDs and stdin pipes, kills them on `stop`/`complete`/`fail`/
+  `remove`/drop, and the children self-exit on stdin EOF if the parent disappears. The worker loop
+  performs the ready-line / 500 ms heartbeat / exit lifecycle; it does not capture or encode media.
+- **JSON state file + on-disk assets/packages.** Channels, sources, programs, packages, schedules,
+  settings, outputs (incl. `region`) and SNMP/OID configuration live in `AppState` and are
+  persisted as one JSON document (`./data/ocstream-state.json` by default, overridable with
+  `OCSTREAM_STATE_PATH`) with atomic temp-file + rename saves after successful mutations.
+  Uploaded assets are stored separately as files under `data/assets/`; materialized package files
+  are written to `data/packages/<id>/` (override `OCSTREAM_PACKAGE_DIR`); neither is part of the
+  state document. There is no Windows service host yet, and `serve` does not import the
+  `gen-config` document.
 
 ## 2. Module map
 
@@ -28,17 +41,24 @@ Design boundaries for this slice:
 |---|---|---|
 | `src/lib.rs` | Crate root and re-exports | modules + common types |
 | `src/identity.rs` | Product/service/install/spec identity and shared persistence role | `PRODUCT_INFO`, `info()`, `version_string()`, `version_json()`, `PERSISTENCE_SERVICE` |
-| `src/channel.rs` | State machine, worker flags, channel operations/metadata, in-memory manager, worker snapshot, JSON restore/snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelDetails`, `ChannelUpdate`, `ChannelManager`, `ChannelError`, `Channel::from_json`, `ChannelManager::snapshot_json`, `ChannelManager::from_snapshot_json` |
-| `src/outputs.rs` | S3-compatible push/deploy output config shape and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError` |
+| `src/channel.rs` | State machine, worker flags, channel operations/metadata, manager with real worker child-process table (`Command::new(current_exe)`), PID-aware worker snapshot, JSON restore/snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelDetails`, `ChannelUpdate`, `ChannelManager` (`with_worker_exe`, `worker_pid`, `reconcile_processes`, `workers_for_channel_json`), `ChannelError` (incl. `WorkerSpawn`), `Channel::from_json`, `ChannelManager::snapshot_json`, `ChannelManager::from_snapshot_json` |
+| `src/worker.rs` | Hidden `ocstream worker` child loop: JSON ready line, 500 ms heartbeats, stdin-EOF/broken-pipe/kill exit | `parse_kind()`, `run_worker()`, `HEARTBEAT_INTERVAL` |
+| `src/packages.rs` | `PackageType` vocabulary, `Package`, in-memory `PackageStore`, JSON snapshot, minimal HLS/DASH/descriptor materialization under `data/packages/<id>/` | `PackageType`, `Package`, `PackageError`, `PackageStore`, `PackageUpdate`, `PACKAGE_DIR`, `packages_dir()`, `hls_playlist()`, `dash_manifest()`, `Package::materialize()`, `Package::materialize_in()` |
+| `src/outputs.rs` | S3-compatible push/deploy output config shape (incl. configurable `region`, default `us-east-1`) and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError`, `DEFAULT_REGION` |
+| `src/sigv4.rs` | Pure-std SHA-256, HMAC-SHA256, AWS URI encoding, AMZ timestamps and AWS Signature Version 4 request signing | `sha256()`, `hmac_sha256()`, `hex_encode()`, `uri_encode()`, `format_amz_date()`, `SigningInput`, `SignedRequest`, `sign_request()`, `signing_key()` |
+| `src/s3push.rs` | `S3PushState` push model + built-in path-style SigV4 HTTP `PUT` client over `TcpStream` (http only) and retry/failure recording | `S3PushState`, `PushError`, `HttpPushResult`, `put_object()`, `push_file()`, `validate_object_key()`, `build_canonical_uri()`, `MAX_PUSH_FILE_BYTES` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
 | `src/store.rs` | Source/program stores, schedule model, seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
-| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels, sources, programs, assets, schedules + tick, settings, outputs, import, command), schedule executor, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `default_state_path()`, `now_epoch_ms()` |
-| `src/protocol.rs` | Command protocol handlers for channels, sources, programs, schedules, settings/version/auth; save + rollback after mutating commands | `handle_command()`, `MUTATING_COMMANDS` |
+| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels, sources, programs, packages + materialize, assets, schedules + tick, settings, outputs config + push, import, command), schedule executor, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState` (incl. `packages`, `last_push`), `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `default_state_path()`, `now_epoch_ms()` |
+| `src/protocol.rs` | Command protocol handlers for channels, sources, programs, packages, schedules, settings/version/auth; save + rollback after mutating commands | `handle_command()`, `MUTATING_COMMANDS` (14 commands incl. `AddPackage`/`UpdatePackage`/`RemovePackage`) |
 | `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
 | `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
-| `src/main.rs` | CLI entry point | `version`, `serve <port>`, `gen-config <path>` |
+| `src/main.rs` | CLI entry point | `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, hidden `worker --kind program\|encode\|preview --channel <id> [--id <guid>]` |
 | `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room SPA markup, vanilla JS and CSS aligned with the reference Live Stream screen structure (no external assets) | – |
 | `tests/cli.rs` | Binary-level CLI integration tests | – |
+| `tests/workers_test.rs` | Real worker child-process, `serve` and `serve-ws` CLI integration tests | - |
+| `tests/packages_test.rs` | Package routes/CRUD/materialization/persistence/protocol integration tests | - |
+| `tests/push_test.rs` | SigV4 HTTP push route integration tests against a local mock S3 TCP server | - |
 
 Dependency graph (all arrows point from higher-level modules to lower-level ones):
 
@@ -53,12 +73,15 @@ main.rs ──> http.rs ──> channel.rs
    └──────────────────> identity.rs, outputs.rs, snmp.rs, ws.rs (──> http.rs)
 ```
 
-There is no runtime I/O in `identity`, `channel`, `outputs`, `snmp` or `ui`; `ui.rs` only embeds
-static text at compile time. File and socket I/O live in `main.rs`, `http.rs` and the asset helpers
-in `store.rs` (`data/assets/`). Runtime state (channels, sources, programs, schedules incl. `fired`,
-`next_schedule_id`, settings, outputs, SNMP and OID configuration) is persisted by `http.rs` to a
-JSON state file; asset bytes are stored separately under `data/assets/` and are never embedded in
-the state document.
+There is no runtime I/O in `identity`, `outputs`, `sigv4`, `snmp` or `ui`; `ui.rs` only embeds
+static text at compile time. File, socket and process I/O live in `main.rs`, `http.rs`,
+`s3push.rs` (outbound HTTP `PUT` only), `store.rs` (assets under `data/assets/`), `packages.rs`
+(materialization under `data/packages/`) and `channel.rs` (spawning/killing real `ocstream worker`
+children via `std::process::Command`). Runtime state (channels, sources, programs, packages,
+schedules incl. `fired`, `next_schedule_id`, settings, outputs incl. `region`, SNMP and OID
+configuration) is persisted by `http.rs` to a JSON state file; asset bytes and materialized
+package files are stored separately under `data/assets/` and `data/packages/`, and the transient
+`last_push` result is runtime-only, so none of those are embedded in the state document.
 
 ## 3. Identity (LV-ID-01, LV-SVC-01)
 
@@ -125,12 +148,51 @@ synchronous, so `Queued` is a modeled intermediate state inside `start` rather t
 observable REST state. `Channel::fail` exists for the model and manager; there is no HTTP fail
 route in this slice.
 
-`ChannelManager` wraps a `Vec<Channel>` and a monotonically increasing `next_id` starting at 1. It
-exposes `create`, `create_with_details`, `update`, `list`, `get`, `start`, `stop`, `complete`,
-`fail`, and `workers_json`. Missing ids produce `ChannelError::NotFound(id)`. `update` validates
-name/source before mutating and leaves the channel untouched on invalid input. `workers_json` emits
-one row per channel and `WorkerKind` (`program`, `encode`, `preview`) regardless of running state,
-plus `active` and `total` counts.
+`Channel` itself remains a pure state/flag model (its methods update state and flags only).
+`ChannelManager` wraps a `Vec<Channel>`, a monotonically increasing `next_id` starting at 1, a
+shared `Arc<ProcessTable>` and an optional worker-executable override. It exposes `create`,
+`create_with_details`, `update`, `list`, `get`, `start`, `stop`, `complete`, `fail`, `remove`,
+`reconcile_processes`, `worker_pid`, `with_worker_exe`, `set_worker_exe`, and `workers_json`.
+Missing ids produce `ChannelError::NotFound(id)`. `update` validates name/source before mutating
+and leaves the channel untouched on invalid input.
+
+### 4.3 Real worker child processes (LV-Q-04)
+
+- **Spawn (`ChannelManager::start`):** after verifying the `Waiting -> Queued` transition is legal,
+  the manager spawns three real children with `Command::new(&exe)` where `exe` is
+  `std::env::current_exe()` by default (or the path set through `with_worker_exe`, used by tests to
+  point at the built `ocstream` binary). Arguments are
+  `worker --kind <program|encode|preview> --channel <id> --id <guid-shaped session id>`, with
+  stdin piped and stdout/stderr null. Each `WorkerProc` stores the `Child` handle, `pid = child.id()`
+  and the piped `ChildStdin`; entries are keyed by `(channel id, WorkerKind)` in the shared
+  `ProcessTable`. Only then does `channel.start()` flip flags and enter `Recording`.
+- **Spawn failure:** if any child fails to spawn, children already spawned for that attempt are
+  killed and reaped, the channel transitions `Waiting -> Queued -> Failed` with no workers running,
+  and `ChannelError::WorkerSpawn(message)` is returned (HTTP `500`).
+- **Lifecycle kills:** `stop` calls `channel.stop()` then kills/reaps the `program` and `preview`
+  children, leaving `encode` alive; `complete` kills/reaps `encode`; `fail` and `remove` kill every
+  child of the channel. Kill is idempotent (`Child::kill` + `Child::wait`).
+- **Drop / no orphans:** the process table is shared across clones and its `Drop` kills and reaps
+  every remaining child when the last clone is dropped. Because children hold a piped stdin whose
+  write end lives only in the parent, a crashed or hard-killed parent closes the pipe; the worker's
+  stdin reader thread observes EOF and the worker exits within one 25 ms poll slice. `serve` CLI
+  tests hard-kill the server process and verify all worker OS PIDs disappear.
+- **Rollback reconciliation:** `route()` and `protocol::handle_command` clone `AppState` before a
+  state-file save. The clone shares the process table, so after a failed save rolls back to the
+  backup snapshot, `reconcile_processes()` kills any child whose channel worker flag is not
+  `true` in the restored state.
+- **Worker loop (`src/worker.rs`):** prints one JSON `ready` line (`event`, `pid`, `kind`,
+  `channel`, `id`, `ts_ms`) and flushes stdout, then emits one JSON `heartbeat` line every 500 ms
+  (`seq` increments from 1). It exits with code 0 and an `exit` line (`"reason":"stdin_eof"`) when
+  the stdin reader sees EOF, exits immediately if writing stdout fails (broken pipe), and is
+  terminated by the OS default action on SIGTERM / `Child::kill`. Malformed CLI arguments exit 64;
+  the command is intentionally hidden from `--help`/usage.
+- **Visibility:** `workers_json()` emits one row per channel and `WorkerKind` (`program`, `encode`,
+  `preview`) regardless of running state: `{"channel_id","channel_name","kind","running","pid"}`.
+  `pid` is the OS process id while the worker is running and alive; a running flag whose child has
+  exited on its own is reaped and reported with `pid: null`. `active` and `total` counts are
+  unchanged. Channel JSON objects stay unchanged; channel `start`/`stop`/`complete` replies include
+  a top-level `"workers"` array of these rows (`workers_for_channel_json`) alongside `channel`.
 
 ## 5. HTTP server and routing
 
@@ -142,7 +204,10 @@ plus `active` and `total` counts.
 - `outputs: S3OutputConfig` (`Default`: localhost placeholder, mode `push`);
 - `snmp: SnmpAgentConfig` (`Default`: disabled, community `opencapture`, no trap destination);
 - `oids: OidMap` (`Default`: clean-room placeholder);
-- `sources: SourceStore`, `programs: ProgramStore` (empty, monotonic ids from 1);
+- `sources: SourceStore`, `programs: ProgramStore`, `packages: PackageStore` (empty, monotonic ids
+  from 1);
+- `last_push: Option<S3PushState>` (runtime-only record of the most recent
+  `POST /api/outputs/push` attempt; `None` initially and after state reload);
 - `schedules: Vec<ScheduledChannel>` plus `next_schedule_id`;
 - `settings: Value` initialized with `store::default_settings()`;
 - `state_path: Option<PathBuf>` — `None` for an in-memory-only `AppState::new()`/`default()`;
@@ -170,12 +235,16 @@ is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
   otherwise `./data/ocstream-state.json` relative to the working directory (`DEFAULT_STATE_PATH`).
 - **Document:** `to_persist_json()` emits `format_version` (`1`), `channels`
   (`{"next_id","items"}`), `sources` (`{"next_id","items"}`), `programs` (`{"next_id","items"}`),
+  `packages` (`{"next_id","items"}`, each item `{"id","name","package_type","channel_id","config"}`),
   `schedules` (`id`, `channel_id`, `start_ms`, `note`, `fired`), `next_schedule_id`, `settings`,
-  `outputs`, `snmp` and `oids`. It contains no asset bytes. `from_persist_json()` validates every
-  section: channels/stores parse their saved ids, states, workers and next ids (next id is at least
+  `outputs` (incl. `region`), `snmp` and `oids`. It contains no asset bytes, materialized package
+  files or transient push state. `from_persist_json()` validates every section: channels and
+  stores parse their saved ids, states, workers, package types and next ids (next id is at least
   max existing id + 1 / max schedule id + 1); duplicate ids, schedules pointing at missing
-  channels, invalid settings, invalid outputs and unsupported `format_version` are rejected. Unknown
-  fields at any object level are ignored; a missing schedule `fired` defaults to `false`.
+  channels, invalid settings, invalid outputs, unknown package types and unsupported
+  `format_version` are rejected. Unknown fields at any object level are ignored; a missing
+  schedule `fired` defaults to `false`. For backward compatibility a missing `packages` section
+  loads as an empty package store and a missing `outputs.region` defaults to `us-east-1`.
 - **Load:** `AppState::load_or_new(path)` returns defaults bound to `path` when the file does not
   exist. An existing file is read and parsed; read errors, malformed JSON or invalid state return
   `Err(String)` and the file is never modified. `serve`/`serve-ws` call this before binding and
@@ -184,10 +253,11 @@ is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
   directories, writes a sibling temp file `.<name>.tmp-<pid>-<nanos>`, calls `sync_all`, and
   renames it over the target (retrying `PermissionDenied` briefly on Windows). On failure the temp
   file is removed and any previous target file remains intact. `None` state path is a no-op `Ok(())`.
-- **Mutation coverage:** channel create/update/start/stop/complete, source/program/schedule CRUD,
-  settings, outputs, config import, schedule tick that started a channel, and successful mutating
-  protocol commands (`MUTATING_COMMANDS` in `protocol.rs`: Add/Update/Remove for Channel, Source,
-  Program, Schedule). Protocol commands persist through `protocol::handle_command`, which clones a
+- **Mutation coverage:** channel create/update/start/stop/complete, source/program/package/schedule
+  CRUD, settings, outputs, config import, schedule tick that started a channel, and successful
+  mutating protocol commands (`MUTATING_COMMANDS` in `protocol.rs`: Add/Update/Remove for Channel,
+  Source, Program, Package, Schedule; 14 names). Package materialization, asset uploads/deletes,
+  GET routes and `POST /api/outputs/push` (runtime `last_push` only) do not rewrite the state file. Protocol commands persist through `protocol::handle_command`, which clones a
   backup when a path is bound, saves on success (reply without `data.Description`) and on failure
   rolls back and returns an error envelope with `data.Description: "state save failed: ..."`.
   This applies to `POST /api/command` and both WebSocket server modes.
@@ -220,16 +290,19 @@ current epoch milliseconds) and returns `{"ok":true,"now_ms":N,"started":[channe
 | `GET /api/channels` | Channel JSON array in creation order | 200 |
 | `POST /api/channels` | Parse JSON object; require string `name` and `source`, accept optional metadata (`description`, `program`, `video_stream`, `audio_stream`, `captioning`, `package`, `outputs`); trim and create | 201; 400 on bad input |
 | `PUT /api/channels/{id}` | Partial update of channel fields; validates before mutating | 200; 400 bad id/field; 404 missing |
-| `POST /api/channels/{id}/start\|stop\|complete` | Parse u32 id; apply matching manager operation; return `{"ok":true,"state":...,"channel":...}` | 200; 400 bad id; 404 missing channel; 409 illegal transition |
-| `GET /api/workers` | `ChannelManager::workers_json()` | 200 |
+| `POST /api/channels/{id}/start\|stop\|complete` | Parse u32 id; apply matching manager operation (real worker child spawn/kill); return `{"ok":true,"state":...,"channel":...,"workers":[{kind,running,pid}...]}` | 200; 400 bad id; 404 missing channel; 409 illegal transition; 500 worker spawn failure |
+| `GET /api/workers` | `ChannelManager::workers_json()` (rows include live `pid` or `null`) | 200 |
 | `GET/POST /api/sources`, `PUT/DELETE /api/sources/{id}` | Source CRUD; kinds `SDI/TS/RTMP/SRT/NDI/ST2110`; `url`/`config` optional | 200/201; 400 bad input; 404 missing |
 | `GET/POST /api/programs`, `PUT/DELETE /api/programs/{id}` | Program CRUD; `description` string, `renditions` JSON array | 200/201; 400 bad input; 404 missing |
+| `GET/POST /api/packages`, `GET/PUT/DELETE /api/packages/{id}` | Package CRUD; `name` non-empty, `package_type` one of the 11 lowercase strings, optional `channel_id` (positive int or null), `config` JSON object; JSON `{"id","name","package_type","channel_id","config"}` | 200/201; 400 bad input; 404 missing; 405 wrong method |
+| `POST /api/packages/{id}/materialize` | Write minimal real files under `packages_dir()/<id>/`: HLS `index.m3u8` + 188-byte `seg000000.ts`, DASH `manifest.mpd`, other types `descriptor.json`; returns `{"ok","id","package_type","directory","files","written","package"}` | 200; 400 bad id; 404 missing; 500 write error |
+| `POST /api/outputs/push` | Validate `file_name`, optional `object`/`s3_path`, exactly one of `content_base64`/`path`; validate outputs; run `s3push::push_file` (SigV4 path-style HTTP `PUT` from `TcpStream` to `http://endpoint/bucket/key`); record `S3PushState` in `AppState.last_push`; return `{"ok":true,"file_name","push","result"}` | 200; 400 validation or `https://` endpoint; 413 path file > 64 MiB; 502 transport/protocol/non-2xx error |
 | `GET/POST /api/assets`, `DELETE /api/assets/{name}` | List `data/assets/`, decode standard base64 and write validated name (decoded cap 5 MiB), delete by name | 200/201; 400 bad name/base64; 404 missing; 413 too large |
 | `GET/POST /api/schedules`, `DELETE /api/schedules/{id}` | List/create/delete scheduled activations; `channel_id` must exist, `start_ms` non-negative integer, `note` optional string; objects include `fired` (new schedules `false`) | 200/201; 400 bad input; 404 missing channel/schedule |
 | `POST /api/schedules/tick` | Run `AppState::tick_schedules(now_ms)`; optional `{"now_ms": N}` (empty body/`null`/omitted = current epoch ms); returns `{"ok":true,"now_ms":N,"started":[channel ids]}` | 200; 400 invalid body/`now_ms`; 405 non-POST |
 | `GET/POST /api/settings` | Return seven-section settings; merge partial patch (direct or wrapped in `settings`) and validate; invalid patches leave state unchanged | 200; 400 invalid patch |
 | `GET /api/outputs/config` | `{"outputs": state.outputs.to_json()}` | 200 |
-| `PUT/POST /api/outputs/config` | Parse outputs object (or `{"outputs":...}`), validate via `S3OutputConfig::from_json` + `validate`, store on `AppState.outputs` | 200; 400 invalid config |
+| `PUT/POST /api/outputs/config` | Parse outputs object (or `{"outputs":...}`), validate via `S3OutputConfig::from_json` + `validate`, store on `AppState.outputs`; a missing `region` key keeps the current region, missing `region` in imports/legacy docs defaults to `us-east-1` | 200; 400 invalid config |
 | `POST /api/config/import` | Clone state, validate/apply `outputs`, `settings`, `sources`, `programs`, `schedules` (sources/programs/schedules replace with sequential ids; settings merge), commit only if all succeed | 200; 400 invalid/empty |
 | `POST /api/command` | Run `protocol::handle_command` on the body (see protocol module) | 200; 400 empty body |
 | `GET /api/snmp` | `{"snmp","snmp_oids","valid","error"}` from `AppState` with combined validation | 200 |
@@ -361,18 +434,21 @@ response headers/bodies.
 
 ### 6.1 S3-compatible outputs (`outputs.rs`)
 
-`S3OutputConfig` holds `endpoint`, `bucket`, `access_key`, `secret_key`, and `mode`
-(`push`/`deploy`). `validate()` enforces:
+`S3OutputConfig` holds `endpoint`, `bucket`, `access_key`, `secret_key`, `mode`
+(`push`/`deploy`) and `region` (SigV4 signing region, default `us-east-1`). `validate()` enforces:
 
 - endpoint starts with lowercase `http://` or `https://`, has a non-empty authority not beginning
   with `:`, and contains no whitespace or control characters;
 - bucket, access key and secret key are non-empty after trimming;
+- `region` is non-empty and contains only ASCII alphanumerics, `-` or `_`
+  (`EmptyRegion`/`InvalidRegion`);
 - mode was parsed from exactly `push` or `deploy` (`OutputMode::parse`).
 
-`from_json` performs structural parsing only (required strings, object shape, exact mode value);
-callers call `validate()` to enforce semantic constraints. `Default` is a valid localhost
-placeholder (`http://127.0.0.1:9000`, bucket `opencapture-stream`, secret `change-me-before-use`,
-mode `push`) and performs no I/O.
+`from_json` performs structural parsing (required strings, object shape, exact mode value, optional
+`region` defaulting to `us-east-1` when absent/null); callers call `validate()` to enforce semantic
+constraints. `Default` is a valid localhost placeholder (`http://127.0.0.1:9000`, bucket
+`opencapture-stream`, secret `change-me-before-use`, mode `push`, region `us-east-1`) and performs
+no I/O.
 
 ### 6.2 SNMP agent and OID map (`snmp.rs`)
 
@@ -441,6 +517,66 @@ rejected). `write_asset()` creates the directory, writes the file and returns `{
 reports whether a file was removed. No asset content is returned by the API and no external
 storage is contacted.
 
+### 6.5 Output packages (`packages.rs`)
+
+- **Vocabulary:** `PackageType` mirrors the evidence `Telestream.Soa.Live.Vocabulary.PackageType`
+  enum (LV-Q-05): `Hls` (1, `hls`), `Dash` (2, `dash`), `Rtmp` (3, `rtmp`), `Mp4` (4, `mp4`),
+  `YouTubeLive` (5, `youtubelive`), `FacebookLive` (6, `facebooklive`), `TransportStream` (7,
+  `transportstream`), `Cmaf` (8, `cmaf`), `Periscope` (9, `periscope`), `RtmpAzure` (10,
+  `rtmpazure`), `Mp3` (11, `mp3`). `as_str()` returns the lowercase string; `parse()` trims and
+  matches case-insensitively; `numeric()`/`from_numeric()` expose the evidence values.
+- **Model/store:** `Package { id, name, package_type, channel_id: Option<u32>, config: Value }`.
+  `PackageStore` keeps insertion order and monotonic numeric ids starting at 1, validates names
+  (non-empty after trim), `channel_id` (positive or absent/null), and `config` (JSON object,
+  default `{}`), supports partial updates via `PackageUpdate` (`channel_id: Some(None)` clears),
+  and snapshots to `{"next_id","items"}`. `AppState.packages` embeds the store; the snapshot is
+  written as the `packages` section of the state file.
+- **Materialization:** `Package::materialize()` uses `packages_dir()` (`OCSTREAM_PACKAGE_DIR`
+  override or `data/packages`) and writes real files to `<base>/<id>/`:
+  - `hls` -> `index.m3u8` containing `#EXTM3U`, `#EXT-X-VERSION:3`, `#EXT-X-TARGETDURATION:2`,
+    `#EXTINF:2.0,`, `seg000000.ts`, `#EXT-X-ENDLIST`, plus a 188-byte placeholder
+    `seg000000.ts` whose first byte is the MPEG-TS sync byte `0x47` (rest zero);
+  - `dash` -> `manifest.mpd`, a minimal well-formed static MPD XML (XML declaration, `<MPD
+    xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" ...>` with one `<Period id="1"
+    start="PT0S"/>` and closing `</MPD>`);
+  - every other type -> `descriptor.json` with `id`, `name`, `package_type`, `channel_id`,
+    `config` and a `descriptor` note.
+  Written paths are returned in order (`files` and `written` in the HTTP reply).
+
+### 6.6 SigV4 and S3-compatible HTTP push (`sigv4.rs`, `s3push.rs`)
+
+- **Primitives (`sigv4.rs`):** pure-std SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), lowercase
+  hex, AWS URI percent-encoding (unreserved `A-Za-z0-9-_.~` kept, `/` optionally kept, `%XX`
+  uppercase), UTC AMZ date formatting (`YYYYMMDDTHHMMSSZ`, `YYYYMMDD`) and the SigV4 signing key
+  chain `HMAC("AWS4"+secret, date) -> region -> service -> "aws4_request"`.
+- **Signing (`sigv4::sign_request`):** builds the canonical request
+  `METHOD\nURI\nQUERY\ncanonical-headers\nsigned-headers\npayload-hash`, hashes it, builds the
+  `AWS4-HMAC-SHA256` string to sign with scope `<date>/<region>/<service>/aws4_request`, and emits
+  `Authorization: AWS4-HMAC-SHA256 Credential=<ak>/<scope>, SignedHeaders=<...>, Signature=<hex>`.
+  `SigningInput::s3_put` signs `host`, `x-amz-content-sha256` and `x-amz-date` for `service = s3`.
+  Unit tests pin SHA-256 and RFC 4231 HMAC vectors, the AWS S3 `GET Object` documented signature
+  vector and a path-style `PUT Object` canonical request/string-to-sign/signature vector.
+- **Transport (`s3push::put_object` / `push_file`):** validates the outputs config and key, builds
+  path-style canonical URI `<prefix>/<bucket>/<key>` with encoded segments (rejecting leading `/`,
+  `\`, control bytes and empty/`.`/`..` segments, and `/` inside the bucket), signs with the
+  configured credentials and region, then connects with `TcpStream::connect_timeout` (10 s
+  timeouts) and writes one `PUT <uri> HTTP/1.1` request carrying `Host`, `Authorization`,
+  `x-amz-content-sha256`, `x-amz-date`, `Content-Length` and `Connection: close`. Non-2xx responses
+  become `PushError::HttpStatus`; DNS/connect/timeout/I/O failures become `Transport`; malformed
+  responses become `Protocol`. `https://` endpoints return `PushError::UnsupportedScheme` with a
+  clear "not supported" message before any socket is opened. `push_file` records `upload_ok` or
+  `upload_failed` on `S3PushState` and observes manifest completion text for `.m3u8`/`.mpd`.
+- **HTTP route (`POST /api/outputs/push`):** requires `file_name` (validated relative key),
+  optional `object` (exact key) or `s3_path` (prefix; key becomes `s3_path + "/" + file_name`), and
+  exactly one content source: `content_base64` (std base64 decoder) or `path` (existing regular
+  file, at most 64 MiB). Outputs validation runs before connecting. On success the reply contains
+  `push` (the `S3PushState` JSON: `bucket`, `s3Path`, `maxAttempts`, `uploaded`, `attempts`,
+  `failed`, `manifestComplete`) and `result` (status, region, key, url, host, canonical_uri,
+  bytes_sent, payload_sha256, amz_date, authorization, etag, response_body). Errors return
+  `{"ok":false,"error":...,"file_name":...,"push":{...}}` with status 400 for validation /
+  unsupported scheme and 502 for transport, protocol or non-2xx target responses. The latest
+  `S3PushState` is kept in `AppState.last_push` (runtime only).
+
 ## 7. CLI
 
 `src/main.rs` matches `args.as_slice()`:
@@ -452,6 +588,7 @@ storage is contacted.
 | `serve <port>` | Parse nonzero u16; load state from `default_state_path()` via `AppState::load_or_new` (exit 1 on corrupt/invalid file, left untouched); bind `127.0.0.1:<port>`; print listening line including the state file path to stderr; run `http::serve(state, listener)` | 0 on clean end; 1 load error or server error; 64 bad port; 6 bind failure |
 | `serve-ws <port>` | Parse nonzero u16; load the same state file (exit 1 on error); bind `127.0.0.1:<port>`; print listening line with state path; run `ws::serve_shared`; successful mutating protocol commands are saved | 0 on clean end; 1 load/server error; 64 bad port; 6 bind failure |
 | `gen-config <path>` | Unchanged: serialize `{"product","outputs","snmp","snmp_oids"}` pretty JSON with trailing newline; write file | 0; 74 write failure |
+| `worker --kind program\|encode\|preview --channel <id> [--id <guid>]` (hidden; absent from usage/help) | Parse flags in any order; require valid kind and positive channel; run `worker::run_worker` loop: JSON `ready` line with PID/kind/channel/id, JSON `heartbeat` every 500 ms with `seq`, exit 0 with JSON `exit` line on stdin EOF or broken stdout pipe, OS-default termination on SIGTERM/`Child::kill` | 0 on EOF/broken pipe; 64 malformed arguments |
 | anything else | Print usage to stderr | 64 |
 
 `gen-config` writes the same defaults as `AppState::new()`; `serve` and `serve-ws` load the JSON
@@ -528,3 +665,15 @@ Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
 | `src/http.rs` | `schedules_tick_route_accepts_optional_now_ms_and_is_listed_as_known_path` | `POST /api/schedules/tick` numeric/string/omitted `now_ms`, started ids, repeat tick, 400 invalid bodies, 405 GET, and `fired` in schedule JSON |
 | `src/http.rs` | `serve_loop_fires_due_schedules_without_blocking_http` | Real `serve()` non-blocking loop fires a due schedule while continuing to answer HTTP requests (channel observed `Recording` with workers running) |
 | `tests/cli.rs` | `cli_serve_rejects_corrupt_state_file_without_overwriting_it` | `serve` with `OCSTREAM_STATE_PATH` exits 1, prints the load error/path, and leaves malformed/invalid state files unchanged |
+| `src/worker.rs` | `parse_kind_accepts_the_three_worker_kinds`, `heartbeat_interval_is_500ms` | Worker kind parsing and 500 ms heartbeat constant |
+| `src/sigv4.rs` | `sha256_known_vectors`, `hmac_sha256_rfc4231_vectors`, `date_formatting_matches_known_utc_timestamps`, `uri_encode_follows_aws_rules` | FIPS SHA-256, RFC 4231 HMAC-SHA256, AMZ date formatting and AWS URI encoding |
+| `src/sigv4.rs` | `sigv4_matches_aws_s3_get_object_documented_vector`, `sigv4_path_style_put_vector`, `signing_key_is_deterministic_and_sensitive_to_region` | AWS S3 documented `GET Object` signature, pinned path-style `PUT Object` canonical request/string-to-sign/signature, signing-key derivation |
+| `src/s3push.rs` | `put_object_sends_sigv4_signed_request_and_records_state`, `put_object_honors_configured_region_and_endpoint_path_prefix`, `non_2xx_is_recorded_as_failed_attempt` | Local TCP mock S3 server: path-style PUT, `Authorization: AWS4-HMAC-SHA256`, region scope, payload hash, body received, prefix/encoded key, `S3PushState` recording, non-2xx failure |
+| `src/s3push.rs` | `https_endpoint_returns_clear_error_without_connecting`, `connection_refused_is_a_transport_error_and_records_failure`, `object_key_validation_rejects_unsafe_values`, `canonical_uri_is_path_style_and_percent_encoded` | https clear error, transport error recording, unsafe key rejection, canonical URI encoding |
+| `src/packages.rs` | `package_type_strings_parse_and_numeric_values_match_evidence`, `hls_materialization_writes_playlist_and_placeholder_segment`, `dash_materialization_writes_minimal_valid_mpd_xml`, `non_manifest_package_types_write_json_descriptor`, `store_crud_snapshot_and_validation` | All 11 `PackageType` strings/numbers, HLS/DASH/descriptor manifest content, store CRUD/snapshot validation |
+| `src/outputs.rs` | `region_defaults_to_us_east_1_and_is_validated` | Region default, legacy JSON default, invalid region rejection |
+| `src/http.rs` / `tests/packages_test.rs` | `packages_routes_crud_and_materialize_every_package_type`, `packages_persist_in_state_snapshot_and_load_back`, `protocol_package_commands_cover_crud_and_validation` | Package REST CRUD/validation/405s, materialization for every type into real files, state snapshot persistence/legacy/corrupt loads, protocol package commands |
+| `tests/push_test.rs` | `push_route_uploads_base64_and_file_path_with_valid_sigv4`, `push_route_returns_clear_errors_for_https_validation_and_transport_failures`, `outputs_region_is_configurable_defaults_and_survives_regionless_updates` | `POST /api/outputs/push` with mock server, independent SigV4 recomputation, S3PushState recorded, https/validation/502 errors, region config behavior |
+| `tests/workers_test.rs` | `worker_cli_prints_ready_heartbeats_and_exits_on_stdin_eof`, `worker_cli_is_hidden_and_rejects_malformed_arguments` | Hidden worker CLI ready/PID/kind line, 500 ms heartbeat cadence/seq, clean stdin-EOF exit line, exit 64 bad args, hidden help |
+| `tests/workers_test.rs` | `manager_spawns_real_worker_processes_and_lifecycle_kills_them`, `http_routes_report_worker_pids_and_drop_kills_all_children`, `spawn_failure_fails_channel_without_leaking_workers`, `removing_a_recording_channel_kills_its_workers` | Real child processes spawn with live OS PIDs, stop kills program/preview while encode drains, complete kills encode, drop/remove cleanup, spawn failure without leaks |
+| `tests/workers_test.rs` | `serve_cli_spawns_real_workers_and_killing_server_leaves_no_orphans`, `serve_ws_cli_accepts_websocket_commands` | CLI `serve` health/GUI/channel start real workers then hard-kill leaves no orphans; CLI `serve-ws` handshake, version, package commands persisted |

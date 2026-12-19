@@ -1,0 +1,782 @@
+//! Output package model, store and materialization.
+//!
+//! Clean-room model of the Live Stream output package vocabulary
+//! (`Telestream.Soa.Live.Vocabulary.PackageType`, LV-Q-05): eleven package
+//! types with lowercase string forms (`hls`, `dash`, `rtmp`, `mp4`,
+//! `youtubelive`, `facebooklive`, `transportstream`, `cmaf`, `periscope`,
+//! `rtmpazure`, `mp3`) and evidence numeric values 1..=11.
+//!
+//! [`Package::materialize_in`] writes real minimal output files below
+//! `<base>/<package id>/`:
+//!
+//! | Package type | Files |
+//! |--------------|-------|
+//! | `hls` | `index.m3u8` (complete 1-segment VOD playlist) + `seg000000.ts` placeholder |
+//! | `dash` | `manifest.mpd` (minimal valid static MPD XML) |
+//! | all others | `descriptor.json` (JSON descriptor of the package) |
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+/// Directory (relative to the process working directory) holding materialized
+/// package outputs: `data/packages/<id>/`.
+pub const PACKAGE_DIR: &str = "data/packages";
+/// Environment variable overriding [`PACKAGE_DIR`] (used by tests to keep
+/// materialized files in a temporary directory).
+pub const PACKAGE_DIR_ENV: &str = "OCSTREAM_PACKAGE_DIR";
+
+/// Base directory for materialized packages: `OCSTREAM_PACKAGE_DIR` when set
+/// and non-empty, otherwise `./data/packages`.
+pub fn packages_dir() -> PathBuf {
+    match std::env::var_os(PACKAGE_DIR_ENV) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from(PACKAGE_DIR),
+    }
+}
+
+/// Placeholder byte written as the first byte of the HLS segment file
+/// (MPEG-TS packet sync byte).
+pub const TS_SYNC_BYTE: u8 = 0x47;
+/// Size of one MPEG-TS packet in bytes.
+pub const TS_PACKET_BYTES: usize = 188;
+
+/// Output package type (lowercase string form per the evidence XML enum values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackageType {
+    Hls,
+    Dash,
+    Rtmp,
+    Mp4,
+    YouTubeLive,
+    FacebookLive,
+    TransportStream,
+    Cmaf,
+    Periscope,
+    RtmpAzure,
+    Mp3,
+}
+
+impl PackageType {
+    pub const ALL: [PackageType; 11] = [
+        PackageType::Hls,
+        PackageType::Dash,
+        PackageType::Rtmp,
+        PackageType::Mp4,
+        PackageType::YouTubeLive,
+        PackageType::FacebookLive,
+        PackageType::TransportStream,
+        PackageType::Cmaf,
+        PackageType::Periscope,
+        PackageType::RtmpAzure,
+        PackageType::Mp3,
+    ];
+
+    /// Lowercase string form (`hls`, `dash`, ..., `mp3`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PackageType::Hls => "hls",
+            PackageType::Dash => "dash",
+            PackageType::Rtmp => "rtmp",
+            PackageType::Mp4 => "mp4",
+            PackageType::YouTubeLive => "youtubelive",
+            PackageType::FacebookLive => "facebooklive",
+            PackageType::TransportStream => "transportstream",
+            PackageType::Cmaf => "cmaf",
+            PackageType::Periscope => "periscope",
+            PackageType::RtmpAzure => "rtmpazure",
+            PackageType::Mp3 => "mp3",
+        }
+    }
+
+    /// Evidence numeric value (1..=11) of `PackageType`.
+    pub fn numeric(&self) -> u8 {
+        match self {
+            PackageType::Hls => 1,
+            PackageType::Dash => 2,
+            PackageType::Rtmp => 3,
+            PackageType::Mp4 => 4,
+            PackageType::YouTubeLive => 5,
+            PackageType::FacebookLive => 6,
+            PackageType::TransportStream => 7,
+            PackageType::Cmaf => 8,
+            PackageType::Periscope => 9,
+            PackageType::RtmpAzure => 10,
+            PackageType::Mp3 => 11,
+        }
+    }
+
+    /// Parse a package type string. Surrounding whitespace is ignored and
+    /// matching is ASCII case-insensitive over the lowercase enum strings.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "hls" => Some(PackageType::Hls),
+            "dash" => Some(PackageType::Dash),
+            "rtmp" => Some(PackageType::Rtmp),
+            "mp4" => Some(PackageType::Mp4),
+            "youtubelive" => Some(PackageType::YouTubeLive),
+            "facebooklive" => Some(PackageType::FacebookLive),
+            "transportstream" => Some(PackageType::TransportStream),
+            "cmaf" => Some(PackageType::Cmaf),
+            "periscope" => Some(PackageType::Periscope),
+            "rtmpazure" => Some(PackageType::RtmpAzure),
+            "mp3" => Some(PackageType::Mp3),
+            _ => None,
+        }
+    }
+
+    /// Map the evidence numeric value (1..=11) back to a package type.
+    pub fn from_numeric(value: u8) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.numeric() == value)
+    }
+}
+
+impl fmt::Display for PackageType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageError {
+    NotFound(u32),
+    InvalidInput(String),
+}
+
+impl fmt::Display for PackageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PackageError::NotFound(id) => write!(f, "package {id} not found"),
+            PackageError::InvalidInput(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PackageError {}
+
+/// One configured output package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Package {
+    pub id: u32,
+    pub name: String,
+    pub package_type: PackageType,
+    pub channel_id: Option<u32>,
+    pub config: Value,
+}
+
+impl Package {
+    /// JSON view: `{id, name, package_type, channel_id, config}`.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "package_type": self.package_type.as_str(),
+            "channel_id": self.channel_id,
+            "config": self.config,
+        })
+    }
+
+    /// Parse the JSON shape produced by [`Self::to_json`].
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "package must be a JSON object".to_string())?;
+        let id = match obj.get("id") {
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| "package.id must be a positive integer".to_string())?,
+            None => return Err("package.id is required".into()),
+        };
+        let name = match obj.get("name") {
+            Some(Value::String(text)) => text.trim().to_string(),
+            Some(_) => return Err("package.name must be a string".into()),
+            None => return Err("package.name is required".into()),
+        };
+        if name.is_empty() {
+            return Err("package.name must not be empty".into());
+        }
+        let type_text = match obj.get("package_type") {
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => return Err("package.package_type must be a string".into()),
+            None => return Err("package.package_type is required".into()),
+        };
+        let package_type = PackageType::parse(&type_text)
+            .ok_or_else(|| format!("package.package_type is not recognized: '{type_text}'"))?;
+        let channel_id = match obj.get("channel_id") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| "package.channel_id must be a positive integer or null".to_string())?,
+            ),
+        };
+        let config = match obj.get("config") {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::Object(_)) => obj.get("config").cloned().unwrap_or_else(|| json!({})),
+            Some(_) => return Err("package.config must be a JSON object".into()),
+        };
+        Ok(Self {
+            id,
+            name,
+            package_type,
+            channel_id,
+            config,
+        })
+    }
+
+    /// Materialize this package below the default `data/packages/<id>/` directory
+    /// (or `OCSTREAM_PACKAGE_DIR/<id>/` when that environment override is set).
+    pub fn materialize(&self) -> Result<Vec<PathBuf>, String> {
+        self.materialize_in(&packages_dir())
+    }
+
+    /// Materialize this package below `<base_dir>/<id>/`, returning the paths
+    /// of every file written (in write order).
+    pub fn materialize_in(&self, base_dir: &Path) -> Result<Vec<PathBuf>, String> {
+        let dir = base_dir.join(self.id.to_string());
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        let mut written = Vec::new();
+        match self.package_type {
+            PackageType::Hls => {
+                let playlist = dir.join("index.m3u8");
+                fs::write(&playlist, hls_playlist().as_bytes())
+                    .map_err(|err| format!("cannot write {}: {err}", playlist.display()))?;
+                written.push(playlist);
+                let segment = dir.join("seg000000.ts");
+                fs::write(&segment, hls_placeholder_segment())
+                    .map_err(|err| format!("cannot write {}: {err}", segment.display()))?;
+                written.push(segment);
+            }
+            PackageType::Dash => {
+                let manifest = dir.join("manifest.mpd");
+                fs::write(&manifest, dash_manifest().as_bytes())
+                    .map_err(|err| format!("cannot write {}: {err}", manifest.display()))?;
+                written.push(manifest);
+            }
+            _ => {
+                let descriptor = dir.join("descriptor.json");
+                let mut text = serde_json::to_string_pretty(&self.descriptor_json())
+                    .map_err(|err| format!("cannot serialize descriptor: {err}"))?;
+                text.push('\n');
+                fs::write(&descriptor, text.as_bytes())
+                    .map_err(|err| format!("cannot write {}: {err}", descriptor.display()))?;
+                written.push(descriptor);
+            }
+        }
+        Ok(written)
+    }
+
+    fn descriptor_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "package_type": self.package_type.as_str(),
+            "channel_id": self.channel_id,
+            "config": self.config,
+            "descriptor": format!("{} package descriptor (clean-room placeholder)", self.package_type),
+        })
+    }
+}
+
+/// Minimal complete HLS media playlist: one 2-second segment and `#EXT-X-ENDLIST`.
+pub fn hls_playlist() -> &'static str {
+    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg000000.ts\n#EXT-X-ENDLIST\n"
+}
+
+/// Placeholder MPEG-TS segment bytes: one 188-byte packet starting with the
+/// TS sync byte `0x47`, zero-filled afterwards.
+pub fn hls_placeholder_segment() -> Vec<u8> {
+    let mut packet = vec![0u8; TS_PACKET_BYTES];
+    packet[0] = TS_SYNC_BYTE;
+    packet
+}
+
+/// Minimal valid static DASH MPD XML (one empty Period).
+pub fn dash_manifest() -> &'static str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT0S\" minBufferTime=\"PT2S\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\">\n\
+       <Period id=\"1\" start=\"PT0S\"/>\n\
+     </MPD>\n"
+}
+
+/// Partial update for an existing package. `None` leaves a field unchanged;
+/// `channel_id: Some(None)` clears the channel association.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PackageUpdate {
+    pub name: Option<String>,
+    pub package_type: Option<PackageType>,
+    pub channel_id: Option<Option<u32>>,
+    pub config: Option<Value>,
+}
+
+/// In-memory ordered collection of packages with monotonically increasing
+/// numeric ids (starting at 1) and JSON snapshot support.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PackageStore {
+    items: Vec<Package>,
+    next_id: u32,
+}
+
+impl PackageStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn list(&self) -> &[Package] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Package> {
+        self.items.iter().find(|package| package.id == id)
+    }
+
+    fn get_mut(&mut self, id: u32) -> Result<&mut Package, PackageError> {
+        self.items
+            .iter_mut()
+            .find(|package| package.id == id)
+            .ok_or(PackageError::NotFound(id))
+    }
+
+    fn validate_name(name: &str) -> Result<String, PackageError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(PackageError::InvalidInput(
+                "package name must not be empty".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn validate_channel_id(channel_id: Option<u32>) -> Result<Option<u32>, PackageError> {
+        match channel_id {
+            Some(0) => Err(PackageError::InvalidInput(
+                "package channel_id must be a positive integer".into(),
+            )),
+            other => Ok(other),
+        }
+    }
+
+    fn validate_config(config: Value) -> Result<Value, PackageError> {
+        match config {
+            Value::Null => Ok(json!({})),
+            Value::Object(_) => Ok(config),
+            _ => Err(PackageError::InvalidInput(
+                "package config must be a JSON object".into(),
+            )),
+        }
+    }
+
+    /// Create a package; returns its new numeric id.
+    pub fn create(
+        &mut self,
+        name: &str,
+        package_type: PackageType,
+        channel_id: Option<u32>,
+        config: Value,
+    ) -> Result<u32, PackageError> {
+        let name = Self::validate_name(name)?;
+        let channel_id = Self::validate_channel_id(channel_id)?;
+        let config = Self::validate_config(config)?;
+        let id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| PackageError::InvalidInput("package id space is exhausted".into()))?;
+        self.next_id = id;
+        self.items.push(Package {
+            id,
+            name,
+            package_type,
+            channel_id,
+            config,
+        });
+        Ok(id)
+    }
+
+    /// Apply a partial update; validates before mutating so failures leave the
+    /// package untouched.
+    pub fn update(&mut self, id: u32, update: PackageUpdate) -> Result<(), PackageError> {
+        let name = match update.name {
+            Some(name) => Some(Self::validate_name(&name)?),
+            None => None,
+        };
+        let channel_id = match update.channel_id {
+            Some(value) => Some(Self::validate_channel_id(value)?),
+            None => None,
+        };
+        let config = match update.config {
+            Some(value) => Some(Self::validate_config(value)?),
+            None => None,
+        };
+        let package = self.get_mut(id)?;
+        if let Some(name) = name {
+            package.name = name;
+        }
+        if let Some(package_type) = update.package_type {
+            package.package_type = package_type;
+        }
+        if let Some(channel_id) = channel_id {
+            package.channel_id = channel_id;
+        }
+        if let Some(config) = config {
+            package.config = config;
+        }
+        Ok(())
+    }
+
+    /// Remove a package by id and return it.
+    pub fn remove(&mut self, id: u32) -> Result<Package, PackageError> {
+        let pos = self
+            .items
+            .iter()
+            .position(|package| package.id == id)
+            .ok_or(PackageError::NotFound(id))?;
+        Ok(self.items.remove(pos))
+    }
+
+    /// Persistable snapshot: `{"next_id": N, "items": [package...]}` where
+    /// `next_id` is the last allocated id (0 before the first package).
+    pub fn snapshot_json(&self) -> Value {
+        let items: Vec<Value> = self.items.iter().map(Package::to_json).collect();
+        json!({
+            "next_id": self.next_id,
+            "items": items,
+        })
+    }
+
+    /// Restore a store from the shape produced by [`Self::snapshot_json`].
+    pub fn from_snapshot_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "packages must be a JSON object".to_string())?;
+        let items = match obj.get("items") {
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("packages.items must be an array".into()),
+            None => return Err("packages.items is required".into()),
+        };
+        let mut packages: Vec<Package> = Vec::with_capacity(items.len());
+        let mut max_id: u32 = 0;
+        for (index, item) in items.iter().enumerate() {
+            let package =
+                Package::from_json(item).map_err(|err| format!("packages.items[{index}]: {err}"))?;
+            if packages.iter().any(|existing| existing.id == package.id) {
+                return Err(format!(
+                    "packages.items[{index}]: duplicate package id {}",
+                    package.id
+                ));
+            }
+            max_id = max_id.max(package.id);
+            packages.push(package);
+        }
+        let declared = match obj.get("next_id") {
+            None | Some(Value::Null) => max_id,
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "packages.next_id must be a non-negative integer".to_string())?,
+        };
+        Ok(Self {
+            items: packages,
+            next_id: declared.max(max_id),
+        })
+    }
+}
+
+/// Parse an optional `channel_id` JSON value: absent/null -> `None`, positive
+/// integer -> `Some(id)`, anything else is an error.
+pub fn parse_channel_id_value(value: Option<&Value>) -> Result<Option<u32>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| "field 'channel_id' must be a positive integer or null".to_string()),
+    }
+}
+
+/// Parse an optional `config` JSON value: absent/null -> empty object, object
+/// -> object, anything else is an error.
+pub fn parse_config_value(value: Option<&Value>) -> Result<Value, String> {
+    match value {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::Object(_)) => Ok(value.cloned().unwrap_or_else(|| json!({}))),
+        Some(_) => Err("field 'config' must be a JSON object".to_string()),
+    }
+}
+
+/// Helper for JSON-object inputs used by the HTTP and protocol handlers.
+pub fn package_from_obj_fields(
+    obj: &Map<String, Value>,
+) -> Result<(String, PackageType, Option<u32>, Value), String> {
+    let name = match obj.get("name") {
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err("field 'name' must be a string".into()),
+        None => return Err("field 'name' is required".into()),
+    };
+    let type_value = obj
+        .get("package_type")
+        .or_else(|| obj.get("type"))
+        .ok_or_else(|| "field 'package_type' is required".to_string())?;
+    let type_text = type_value
+        .as_str()
+        .ok_or_else(|| "field 'package_type' must be a string".to_string())?;
+    let package_type = PackageType::parse(type_text).ok_or_else(|| {
+        format!(
+            "field 'package_type' is not recognized: '{type_text}' (expected one of hls, dash, rtmp, mp4, youtubelive, facebooklive, transportstream, cmaf, periscope, rtmpazure, mp3)"
+        )
+    })?;
+    let channel_id = parse_channel_id_value(obj.get("channel_id"))?;
+    let config = parse_config_value(obj.get("config"))?;
+    Ok((name, package_type, channel_id, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ocstream-pkg-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn package_type_strings_parse_and_numeric_values_match_evidence() {
+        let expected = [
+            (PackageType::Hls, "hls", 1u8),
+            (PackageType::Dash, "dash", 2),
+            (PackageType::Rtmp, "rtmp", 3),
+            (PackageType::Mp4, "mp4", 4),
+            (PackageType::YouTubeLive, "youtubelive", 5),
+            (PackageType::FacebookLive, "facebooklive", 6),
+            (PackageType::TransportStream, "transportstream", 7),
+            (PackageType::Cmaf, "cmaf", 8),
+            (PackageType::Periscope, "periscope", 9),
+            (PackageType::RtmpAzure, "rtmpazure", 10),
+            (PackageType::Mp3, "mp3", 11),
+        ];
+        assert_eq!(PackageType::ALL.len(), expected.len());
+        for (kind, text, numeric) in expected {
+            assert!(PackageType::ALL.contains(&kind));
+            assert_eq!(kind.as_str(), text);
+            assert_eq!(kind.to_string(), text);
+            assert_eq!(kind.numeric(), numeric);
+            assert_eq!(PackageType::parse(text), Some(kind));
+            assert_eq!(PackageType::parse(&format!("  {}  ", text.to_ascii_uppercase())), Some(kind));
+            assert_eq!(PackageType::from_numeric(numeric), Some(kind));
+        }
+        assert_eq!(PackageType::from_numeric(0), None);
+        assert_eq!(PackageType::from_numeric(12), None);
+        for bad in ["", " ", "HLS2", "youtube", "facebook", "ts", "webm", "m3u8", "dash "] {
+            if bad.trim() == "dash" {
+                continue;
+            }
+            assert_eq!(PackageType::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hls_materialization_writes_playlist_and_placeholder_segment() {
+        let base = temp_dir("hls");
+        let package = Package {
+            id: 3,
+            name: "HLS output".into(),
+            package_type: PackageType::Hls,
+            channel_id: Some(1),
+            config: json!({}),
+        };
+        let written = package.materialize_in(&base).unwrap();
+        assert_eq!(
+            written,
+            vec![
+                base.join("3").join("index.m3u8"),
+                base.join("3").join("seg000000.ts")
+            ]
+        );
+        let playlist = fs::read_to_string(base.join("3").join("index.m3u8")).unwrap();
+        assert_eq!(
+            playlist,
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg000000.ts\n#EXT-X-ENDLIST\n"
+        );
+        let lines: Vec<&str> = playlist.lines().collect();
+        assert_eq!(lines[0], "#EXTM3U");
+        assert_eq!(lines[1], "#EXT-X-VERSION:3");
+        assert_eq!(lines[2], "#EXT-X-TARGETDURATION:2");
+        assert_eq!(lines[3], "#EXTINF:2.0,");
+        assert_eq!(lines[4], "seg000000.ts");
+        assert_eq!(lines[5], "#EXT-X-ENDLIST");
+        let segment = fs::read(base.join("3").join("seg000000.ts")).unwrap();
+        assert_eq!(segment.len(), 188);
+        assert_eq!(segment[0], 0x47);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dash_materialization_writes_minimal_valid_mpd_xml() {
+        let base = temp_dir("dash");
+        let package = Package {
+            id: 4,
+            name: "DASH output".into(),
+            package_type: PackageType::Dash,
+            channel_id: None,
+            config: json!({"segment_duration": 2}),
+        };
+        let written = package.materialize_in(&base).unwrap();
+        assert_eq!(written, vec![base.join("4").join("manifest.mpd")]);
+        let manifest = fs::read_to_string(base.join("4").join("manifest.mpd")).unwrap();
+        assert!(manifest.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(manifest.contains("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\""));
+        assert!(manifest.contains("type=\"static\""));
+        assert!(manifest.contains("<Period id=\"1\" start=\"PT0S\"/>"));
+        assert!(manifest.trim_end().ends_with("</MPD>"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_manifest_package_types_write_json_descriptor() {
+        for kind in [
+            PackageType::Rtmp,
+            PackageType::Mp4,
+            PackageType::YouTubeLive,
+            PackageType::FacebookLive,
+            PackageType::TransportStream,
+            PackageType::Cmaf,
+            PackageType::Periscope,
+            PackageType::RtmpAzure,
+            PackageType::Mp3,
+        ] {
+            let base = temp_dir(kind.as_str());
+            let package = Package {
+                id: 9,
+                name: format!("{} output", kind.as_str()),
+                package_type: kind,
+                channel_id: Some(2),
+                config: json!({"destination": "example"}),
+            };
+            let written = package.materialize_in(&base).unwrap();
+            assert_eq!(written, vec![base.join("9").join("descriptor.json")]);
+            let text = fs::read_to_string(base.join("9").join("descriptor.json")).unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["id"], 9);
+            assert_eq!(value["package_type"], kind.as_str());
+            assert_eq!(value["channel_id"], 2);
+            assert_eq!(value["config"]["destination"], "example");
+            assert!(value["descriptor"].is_string());
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn store_crud_snapshot_and_validation() {
+        let mut store = PackageStore::new();
+        assert!(store.is_empty());
+        assert_eq!(store.get(1), None);
+        assert!(matches!(
+            store.create("  ", PackageType::Hls, None, json!({})),
+            Err(PackageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.create("Bad", PackageType::Hls, Some(0), json!({})),
+            Err(PackageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.create("Bad", PackageType::Hls, None, json!("nope")),
+            Err(PackageError::InvalidInput(_))
+        ));
+        assert!(store.is_empty());
+
+        let id1 = store
+            .create(" HLS ", PackageType::Hls, Some(1), json!({"variants": ["720p"]}))
+            .unwrap();
+        let id2 = store
+            .create("RTMP", PackageType::Rtmp, None, Value::Null)
+            .unwrap();
+        assert_eq!((id1, id2), (1, 2));
+        assert_eq!(store.get(1).unwrap().name, "HLS");
+        assert_eq!(store.get(2).unwrap().config, json!({}));
+
+        store
+            .update(
+                1,
+                PackageUpdate {
+                    name: Some("HLS 720p".into()),
+                    package_type: Some(PackageType::Cmaf),
+                    channel_id: Some(None),
+                    config: Some(json!({"dvr": true})),
+                },
+            )
+            .unwrap();
+        let updated = store.get(1).unwrap();
+        assert_eq!(updated.name, "HLS 720p");
+        assert_eq!(updated.package_type, PackageType::Cmaf);
+        assert_eq!(updated.channel_id, None);
+        assert_eq!(updated.config["dvr"], true);
+
+        // Rejected update leaves the package untouched.
+        assert!(store
+            .update(
+                2,
+                PackageUpdate {
+                    name: Some(" ".into()),
+                    ..PackageUpdate::default()
+                },
+            )
+            .is_err());
+        assert_eq!(store.get(2).unwrap().name, "RTMP");
+        assert_eq!(
+            store.update(99, PackageUpdate::default()),
+            Err(PackageError::NotFound(99))
+        );
+
+        let snapshot = store.snapshot_json();
+        assert_eq!(snapshot["next_id"], 2);
+        assert_eq!(snapshot["items"][0]["package_type"], "cmaf");
+        let mut restored = PackageStore::from_snapshot_json(&snapshot).unwrap();
+        assert_eq!(restored, store);
+        let id3 = restored.create("MP3", PackageType::Mp3, Some(2), json!({})).unwrap();
+        assert_eq!(id3, 3);
+
+        let removed = store.remove(1).unwrap();
+        assert_eq!(removed.id, 1);
+        assert_eq!(store.remove(1), Err(PackageError::NotFound(1)));
+        assert_eq!(store.list().len(), 1);
+
+        // Malformed snapshots are rejected.
+        assert!(PackageStore::from_snapshot_json(&json!([])).is_err());
+        assert!(PackageStore::from_snapshot_json(&json!({"items": "no"})).is_err());
+        assert!(PackageStore::from_snapshot_json(&json!({
+            "items": [
+                {"id": 1, "name": "A", "package_type": "hls"},
+                {"id": 1, "name": "B", "package_type": "dash"}
+            ]
+        }))
+        .is_err());
+        assert!(PackageStore::from_snapshot_json(&json!({
+            "items": [{"id": 1, "name": "A", "package_type": "bogus"}]
+        }))
+        .is_err());
+    }
+}

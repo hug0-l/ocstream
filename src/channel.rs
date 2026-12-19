@@ -2,8 +2,11 @@
 //! (LV-SVC-02).
 //!
 //! Each channel owns three worker slots mirroring the per-channel process model:
-//! `program`, `encode`, and `preview`. The in-memory [`ChannelManager`] is
-//! transport-agnostic; HTTP routes in [`crate::http`] call the same methods.
+//! `program`, `encode`, and `preview`. [`Channel`] is a pure state/flag model;
+//! [`ChannelManager`] drives it and manages real `ocstream worker` child
+//! processes (`Command::new(current_exe)` by default), killing them on
+//! `stop`/`complete`/`fail`/`remove`/drop. HTTP routes in [`crate::http`] call
+//! the same manager methods.
 //!
 //! Lifecycle (all other transitions are illegal):
 //!
@@ -24,7 +27,12 @@
 //! | Complete   | false   | false  | false   |
 //! | Failed     | false   | false  | false   |
 
+use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -125,6 +133,8 @@ pub enum ChannelError {
         from: ChannelState,
         to: ChannelState,
     },
+    /// Spawning a real worker child process failed; no worker remains running.
+    WorkerSpawn(String),
 }
 
 impl fmt::Display for ChannelError {
@@ -135,6 +145,7 @@ impl fmt::Display for ChannelError {
             ChannelError::IllegalTransition { from, to } => {
                 write!(f, "illegal channel transition: {from} -> {to}")
             }
+            ChannelError::WorkerSpawn(message) => write!(f, "worker spawn failed: {message}"),
         }
     }
 }
@@ -446,17 +457,179 @@ fn optional_bool(obj: &Map<String, Value>, key: &str, context: &str) -> Result<b
     }
 }
 
+/// One live worker child process. The piped stdin handle is kept open for the
+/// lifetime of the process; if the parent exits or crashes, the operating
+/// system closes the pipe and the worker observes stdin EOF and exits on its
+/// own (no orphan processes).
+#[derive(Debug)]
+struct WorkerProc {
+    child: Child,
+    pid: u32,
+    /// Held only to keep the child's stdin pipe open until we terminate it.
+    _stdin: Option<ChildStdin>,
+}
+
+impl WorkerProc {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Kill the child (idempotent) and reap it so no zombie/handle leaks.
+    fn terminate(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Shared child-process table keyed by `(channel id, worker kind)`.
+///
+/// `ChannelManager` clones share the same table (so rollback snapshots and WS
+/// shared state observe the same live PIDs). When the last clone is dropped,
+/// [`ProcessTable::drop`] terminates every remaining child.
+#[derive(Debug, Default)]
+struct ProcessTable {
+    inner: Mutex<HashMap<(u32, WorkerKind), WorkerProc>>,
+}
+
+impl ProcessTable {
+    fn lock(&self) -> MutexGuard<'_, HashMap<(u32, WorkerKind), WorkerProc>> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn kill(&self, channel_id: u32, kind: WorkerKind) {
+        let proc = self.lock().remove(&(channel_id, kind));
+        if let Some(mut proc) = proc {
+            proc.terminate();
+        }
+    }
+
+    fn kill_channel(&self, channel_id: u32) {
+        let keys: Vec<(u32, WorkerKind)> = self
+            .lock()
+            .keys()
+            .filter(|(id, _)| *id == channel_id)
+            .copied()
+            .collect();
+        for key in keys {
+            self.kill(key.0, key.1);
+        }
+    }
+
+    /// PID of a still-alive worker; reaps and forgets workers that exited on
+    /// their own and returns `None` for them.
+    fn pid_if_alive(&self, channel_id: u32, kind: WorkerKind) -> Option<u32> {
+        let mut map = self.lock();
+        let alive = map
+            .get_mut(&(channel_id, kind))
+            .is_some_and(|proc| proc.is_alive());
+        if alive {
+            map.get(&(channel_id, kind)).map(|proc| proc.pid)
+        } else {
+            map.remove(&(channel_id, kind));
+            None
+        }
+    }
+}
+
+impl Drop for ProcessTable {
+    fn drop(&mut self) {
+        let map = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, mut proc) in map.drain() {
+            proc.terminate();
+        }
+    }
+}
+
+/// Build a GUID-shaped worker session id without external RNG crates.
+fn pseudo_guid(channel_id: u32, kind: WorkerKind) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let pid = u128::from(std::process::id());
+    let kind_bits: u128 = match kind {
+        WorkerKind::Program => 1,
+        WorkerKind::Encode => 2,
+        WorkerKind::Preview => 3,
+    };
+    let mixed = nanos ^ (pid << 64) ^ (u128::from(channel_id) << 32) ^ kind_bits;
+    let a = (mixed & 0xffff_ffff) as u32;
+    let b = ((mixed >> 32) & 0xffff) as u16;
+    let c = (((mixed >> 48) & 0x0fff) as u16) | 0x4000;
+    let d = (((mixed >> 60) & 0x3fff) as u16) | 0x8000;
+    let e = ((mixed >> 74) & 0xffff_ffff_ffff) as u64;
+    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
+}
+
 /// In-memory channel collection providing `create`, `list`, `start`, `stop`,
 /// `complete`, `fail` and a worker snapshot for the HTTP API.
+///
+/// `start` spawns three real child processes (`ocstream worker --kind ...`)
+/// via [`std::process::Command::new`] using the current executable (or the
+/// override installed with [`Self::with_worker_exe`]). `stop` kills the
+/// `program` and `preview` children while `encode` keeps draining; `complete`
+/// kills `encode`; `fail` and `remove` kill every child of the channel.
 #[derive(Debug, Clone, Default)]
 pub struct ChannelManager {
     channels: Vec<Channel>,
     next_id: u32,
+    procs: Arc<ProcessTable>,
+    worker_exe: Option<PathBuf>,
 }
 
 impl ChannelManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override the executable used to spawn worker processes. When unset
+    /// (the default) `std::env::current_exe()` is used at spawn time.
+    pub fn with_worker_exe(mut self, exe: impl Into<PathBuf>) -> Self {
+        self.worker_exe = Some(exe.into());
+        self
+    }
+
+    /// Set or clear (`None`) the worker executable override.
+    pub fn set_worker_exe(&mut self, exe: Option<PathBuf>) {
+        self.worker_exe = exe;
+    }
+
+    fn spawn_worker(&self, channel_id: u32, kind: WorkerKind) -> Result<WorkerProc, String> {
+        let exe = match &self.worker_exe {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .map_err(|err| format!("cannot resolve current executable: {err}"))?,
+        };
+        let worker_id = pseudo_guid(channel_id, kind);
+        let mut child = Command::new(&exe)
+            .arg("worker")
+            .arg("--kind")
+            .arg(kind.as_str())
+            .arg("--channel")
+            .arg(channel_id.to_string())
+            .arg("--id")
+            .arg(&worker_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                format!(
+                    "cannot spawn {} worker via {}: {err}",
+                    kind.as_str(),
+                    exe.display()
+                )
+            })?;
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        Ok(WorkerProc {
+            child,
+            pid,
+            _stdin: stdin,
+        })
     }
 
     /// List all channels in creation order.
@@ -569,30 +742,129 @@ impl ChannelManager {
         Ok(())
     }
 
-    /// Remove a channel by id and return it.
+    /// Remove a channel by id, terminating any worker children it still owns,
+    /// and return the removed channel.
     pub fn remove(&mut self, id: u32) -> Result<Channel, ChannelError> {
         let pos = self
             .channels
             .iter()
             .position(|c| c.id == id)
             .ok_or(ChannelError::NotFound(id))?;
+        self.procs.kill_channel(id);
         Ok(self.channels.remove(pos))
     }
 
+    /// Start a `Waiting` channel: spawn real `program`, `encode` and `preview`
+    /// child processes, then transition `Waiting -> Queued -> Recording`.
+    ///
+    /// If any child fails to spawn, already-spawned children of this attempt
+    /// are terminated, the channel transitions to `Failed` with no workers
+    /// running, and `WorkerSpawn` is returned. Illegal transitions never spawn.
     pub fn start(&mut self, id: u32) -> Result<(), ChannelError> {
-        self.get_mut(id)?.start()
+        {
+            let channel = self
+                .channels
+                .iter()
+                .find(|channel| channel.id == id)
+                .ok_or(ChannelError::NotFound(id))?;
+            if !channel.state.can_transition_to(ChannelState::Queued) {
+                return Err(ChannelError::IllegalTransition {
+                    from: channel.state,
+                    to: ChannelState::Queued,
+                });
+            }
+        }
+
+        let mut spawned: Vec<(WorkerKind, WorkerProc)> = Vec::new();
+        for kind in WorkerKind::ALL {
+            match self.spawn_worker(id, kind) {
+                Ok(proc) => spawned.push((kind, proc)),
+                Err(message) => {
+                    for (_, mut proc) in spawned {
+                        proc.terminate();
+                    }
+                    self.procs.kill_channel(id);
+                    if let Some(channel) =
+                        self.channels.iter_mut().find(|channel| channel.id == id)
+                    {
+                        if channel.state.can_transition_to(ChannelState::Queued) {
+                            let _ = channel.state.transition(ChannelState::Queued);
+                            let _ = channel.state.transition(ChannelState::Failed);
+                        }
+                        channel.workers.exit_all();
+                    }
+                    return Err(ChannelError::WorkerSpawn(message));
+                }
+            }
+        }
+
+        // Defensive: no stale children may survive for a channel being started.
+        self.procs.kill_channel(id);
+        {
+            let mut map = self.procs.lock();
+            for (kind, proc) in spawned {
+                map.insert((id, kind), proc);
+            }
+        }
+        let result = match self.channels.iter_mut().find(|channel| channel.id == id) {
+            Some(channel) => channel.start(),
+            None => Err(ChannelError::NotFound(id)),
+        };
+        if let Err(err) = result {
+            self.procs.kill_channel(id);
+            return Err(err);
+        }
+        Ok(())
     }
 
+    /// Stop a `Recording` channel: `Recording -> Pending`. The program and
+    /// preview child processes are killed and reaped; the encode child stays
+    /// alive to drain and finalize the pending output.
     pub fn stop(&mut self, id: u32) -> Result<(), ChannelError> {
-        self.get_mut(id)?.stop()
+        let channel = self.get_mut(id)?;
+        channel.stop()?;
+        self.procs.kill(id, WorkerKind::Program);
+        self.procs.kill(id, WorkerKind::Preview);
+        Ok(())
     }
 
+    /// Complete a `Pending` channel: `Pending -> Complete`. The draining
+    /// encode child process is killed and reaped.
     pub fn complete(&mut self, id: u32) -> Result<(), ChannelError> {
-        self.get_mut(id)?.complete()
+        let channel = self.get_mut(id)?;
+        channel.complete()?;
+        self.procs.kill(id, WorkerKind::Encode);
+        Ok(())
     }
 
+    /// Fail any non-terminal channel and kill every child process it owns.
     pub fn fail(&mut self, id: u32) -> Result<(), ChannelError> {
-        self.get_mut(id)?.fail()
+        let channel = self.get_mut(id)?;
+        channel.fail()?;
+        self.procs.kill_channel(id);
+        Ok(())
+    }
+
+    /// Kill child processes that no longer correspond to a running worker flag
+    /// (used after an in-memory rollback restores an older channel snapshot
+    /// while sharing the process table).
+    pub fn reconcile_processes(&self) {
+        let keys: Vec<(u32, WorkerKind)> = self.procs.lock().keys().copied().collect();
+        for (channel_id, kind) in keys {
+            let expected = self
+                .channels
+                .iter()
+                .find(|channel| channel.id == channel_id)
+                .is_some_and(|channel| channel.workers.is_running(kind));
+            if !expected {
+                self.procs.kill(channel_id, kind);
+            }
+        }
+    }
+
+    /// PID of a currently alive worker process, when this manager owns one.
+    pub fn worker_pid(&self, channel_id: u32, kind: WorkerKind) -> Option<u32> {
+        self.procs.pid_if_alive(channel_id, kind)
     }
 
     /// Persistable snapshot of the manager: `{"next_id": N, "items": [channel...]}`.
@@ -640,20 +912,53 @@ impl ChannelManager {
         Ok(Self {
             channels,
             next_id: declared.max(max_id),
+            procs: Arc::new(ProcessTable::default()),
+            worker_exe: None,
         })
     }
 
-    /// Worker snapshot for `GET /api/workers`: one row per channel and worker
-    /// kind, plus running and total counts.
-    pub fn workers_json(&self) -> Value {
+    /// Worker snapshot rows for one channel (`kind`, `running`, `pid`).
+    pub fn workers_for_channel_json(&self, channel_id: u32) -> Value {
         let mut rows = Vec::new();
-        for channel in &self.channels {
+        if let Some(channel) = self.channels.iter().find(|c| c.id == channel_id) {
             for kind in WorkerKind::ALL {
+                let running = channel.workers.is_running(kind);
+                let pid = if running {
+                    self.procs.pid_if_alive(channel.id, kind)
+                } else {
+                    None
+                };
                 rows.push(json!({
                     "channel_id": channel.id,
                     "channel_name": channel.name,
                     "kind": kind.as_str(),
-                    "running": channel.workers.is_running(kind),
+                    "running": running,
+                    "pid": pid,
+                }));
+            }
+        }
+        Value::Array(rows)
+    }
+
+    /// Worker snapshot for `GET /api/workers`: one row per channel and worker
+    /// kind (including the live worker `pid` when running), plus running and
+    /// total counts.
+    pub fn workers_json(&self) -> Value {
+        let mut rows = Vec::new();
+        for channel in &self.channels {
+            for kind in WorkerKind::ALL {
+                let running = channel.workers.is_running(kind);
+                let pid = if running {
+                    self.procs.pid_if_alive(channel.id, kind)
+                } else {
+                    None
+                };
+                rows.push(json!({
+                    "channel_id": channel.id,
+                    "channel_name": channel.name,
+                    "kind": kind.as_str(),
+                    "running": running,
+                    "pid": pid,
                 }));
             }
         }

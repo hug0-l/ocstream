@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::channel::{ChannelDetails, ChannelUpdate};
 use crate::http::AppState;
+use crate::packages::{self, PackageType, PackageUpdate};
 use crate::store::{self, ProgramPatch, ScheduledChannel, SourcePatch};
 
 /// Deterministic own user id (not a vendor value).
@@ -41,6 +42,26 @@ fn entity_id(data: &Value) -> Option<u32> {
         "SourceId",
         "source_id",
     ] {
+        if let Some(v) = data.get(key) {
+            if let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                return Some(n);
+            }
+            if let Some(s) = v.as_str().and_then(|s| s.parse::<u32>().ok()) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Entity id for package commands. Unlike [`entity_id`] this does not treat
+/// `ChannelId` as the entity id, because packages carry a separate optional
+/// `ChannelId` field that UpdatePackage may change on its own.
+fn package_id(data: &Value) -> Option<u32> {
+    if let Some(id) = value_id(data) {
+        return Some(id);
+    }
+    for key in ["Id", "id", "PackageId", "package_id"] {
         if let Some(v) = data.get(key) {
             if let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
                 return Some(n);
@@ -88,7 +109,7 @@ fn optional_data_bool(data: &Value, keys: &[&str]) -> Result<Option<bool>, Strin
 
 /// Protocol commands that change `AppState` and therefore trigger a state-file
 /// save (when the state is bound to a state file).
-pub const MUTATING_COMMANDS: [&str; 11] = [
+pub const MUTATING_COMMANDS: [&str; 14] = [
     "AddChannel",
     "UpdateChannel",
     "RemoveChannel",
@@ -98,6 +119,9 @@ pub const MUTATING_COMMANDS: [&str; 11] = [
     "AddProgram",
     "UpdateProgram",
     "RemoveProgram",
+    "AddPackage",
+    "UpdatePackage",
+    "RemovePackage",
     "AddSchedule",
     "RemoveSchedule",
 ];
@@ -136,6 +160,7 @@ pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
             if let Err(err) = state.save() {
                 if let Some(backup) = backup {
                     *state = backup;
+                    state.channels.reconcile_processes();
                 }
                 return vec![error_reply(
                     &command,
@@ -442,6 +467,158 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                         json!({ "value": program.id.to_string() }),
                     )]
                 }
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "GetPackages" => {
+            let packages: Vec<Value> = state
+                .packages
+                .list()
+                .iter()
+                .map(|package| package.to_json())
+                .collect();
+            vec![reply(c, &identifier, json!({ "Packages": packages }))]
+        }
+
+        "AddPackage" => {
+            let name = str_field(&data, &["Name", "name"]).unwrap_or("");
+            let type_text = str_field(&data, &["PackageType", "package_type", "Type", "type"])
+                .unwrap_or("");
+            let Some(package_type) = PackageType::parse(type_text) else {
+                return vec![error_reply(
+                    c,
+                    &identifier,
+                    &format!("package_type is not recognized: '{type_text}'"),
+                )];
+            };
+            let channel_id = match data
+                .get("ChannelId")
+                .or_else(|| data.get("channel_id"))
+                .or_else(|| data.get("channelId"))
+            {
+                None | Some(Value::Null) => None,
+                Some(v) => match v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
+                    .filter(|n| *n > 0)
+                {
+                    Some(id) => Some(id),
+                    None => {
+                        return vec![error_reply(
+                            c,
+                            &identifier,
+                            "field 'ChannelId' must be a positive integer or null",
+                        )]
+                    }
+                },
+            };
+            let config = match packages::parse_config_value(
+                data.get("Config").or_else(|| data.get("config")),
+            ) {
+                Ok(config) => config,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            };
+            match state.packages.create(name, package_type, channel_id, config) {
+                Ok(id) => {
+                    let package = state
+                        .packages
+                        .get(id)
+                        .map(|package| package.to_json())
+                        .unwrap_or(Value::Null);
+                    vec![reply(
+                        c,
+                        &identifier,
+                        json!({ "value": id.to_string(), "package": package }),
+                    )]
+                }
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "UpdatePackage" => {
+            let Some(id) = package_id(&data) else {
+                return vec![error_reply(c, &identifier, "package id is required")];
+            };
+            let mut update = PackageUpdate::default();
+            if data.is_object() {
+                match optional_data_string(&data, &["Name", "name"]) {
+                    Ok(value) => update.name = value,
+                    Err(message) => return vec![error_reply(c, &identifier, &message)],
+                }
+                if let Some(type_value) = ["PackageType", "package_type", "Type", "type"]
+                    .iter()
+                    .find_map(|key| data.get(*key))
+                {
+                    match type_value.as_str().and_then(PackageType::parse) {
+                        Some(parsed) => update.package_type = Some(parsed),
+                        None => {
+                            return vec![error_reply(
+                                c,
+                                &identifier,
+                                "field 'PackageType' must be a recognized package type string",
+                            )]
+                        }
+                    }
+                }
+                if let Some(channel_value) = ["ChannelId", "channel_id", "channelId"]
+                    .iter()
+                    .find_map(|key| data.get(*key))
+                {
+                    match channel_value {
+                        Value::Null => update.channel_id = Some(None),
+                        other => {
+                            let parsed = other
+                                .as_u64()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .or_else(|| other.as_str().and_then(|s| s.parse::<u32>().ok()))
+                                .filter(|n| *n > 0);
+                            match parsed {
+                                Some(channel_id) => update.channel_id = Some(Some(channel_id)),
+                                None => {
+                                    return vec![error_reply(
+                                        c,
+                                        &identifier,
+                                        "field 'ChannelId' must be a positive integer or null",
+                                    )]
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(config_value) =
+                    data.get("Config").or_else(|| data.get("config"))
+                {
+                    match packages::parse_config_value(Some(config_value)) {
+                        Ok(config) => update.config = Some(config),
+                        Err(message) => return vec![error_reply(c, &identifier, &message)],
+                    }
+                }
+            }
+            match state.packages.update(id, update) {
+                Ok(()) => match state.packages.get(id) {
+                    Some(package) => vec![reply(
+                        c,
+                        &identifier,
+                        json!({ "value": id.to_string(), "package": package.to_json() }),
+                    )],
+                    None => vec![error_reply(c, &identifier, "package not found")],
+                },
+                Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
+            }
+        }
+
+        "RemovePackage" => {
+            let Some(id) = package_id(&data) else {
+                return vec![error_reply(c, &identifier, "package id is required")];
+            };
+            match state.packages.remove(id) {
+                Ok(package) => vec![reply(
+                    c,
+                    &identifier,
+                    json!({ "value": package.id.to_string() }),
+                )],
                 Err(e) => vec![error_reply(c, &identifier, &e.to_string())],
             }
         }

@@ -1,24 +1,31 @@
 //! OpenCapture Stream — clean-room live streaming channel service.
 //!
 //! This crate is the standalone product library for OpenCapture suite bundle id
-//! `stream`. It currently provides:
+//! `stream`. It provides:
 //!
 //! - product, service, install and specification identity ([`identity`]);
-//! - the channel/worker state machine and in-memory manager ([`channel`]);
-//! - S3-compatible push/deploy output configuration validation ([`outputs`]);
+//! - the channel/worker state machine, real worker child-process management
+//!   and in-memory manager ([`channel`], [`worker`]);
+//! - the output package model, store and materialization ([`packages`]);
+//! - S3-compatible push/deploy output configuration validation ([`outputs`]),
+//!   SigV4 signing ([`sigv4`]) and the HTTP push state machine/client ([`s3push`]);
 //! - SNMP agent configuration and a configurable placeholder OID map ([`snmp`]);
-//! - a std-only HTTP/1.1 JSON server and routing table ([`http`]);
+//! - a std-only HTTP/1.1 JSON server and routing table ([`http`]) plus the
+//!   WebSocket command protocol ([`protocol`], [`ws`]);
 //! - the embedded Web GUI assets ([`ui`]).
 
 pub mod channel;
 pub mod http;
 pub mod identity;
 pub mod outputs;
+pub mod packages;
 pub mod protocol;
 pub mod s3push;
+pub mod sigv4;
 pub mod snmp;
 pub mod store;
 pub mod ui;
+pub mod worker;
 pub mod ws;
 
 pub use channel::{
@@ -26,7 +33,8 @@ pub use channel::{
 };
 pub use http::{route, route_http, serve, AppState, HttpResponse, ResponseBody};
 pub use identity::{ProductInfo, PRODUCT_INFO};
-pub use outputs::{OutputConfigError, OutputMode, S3OutputConfig};
+pub use outputs::{OutputConfigError, OutputMode, S3OutputConfig, DEFAULT_REGION};
+pub use packages::{Package, PackageError, PackageStore, PackageType, PackageUpdate};
 pub use snmp::{OidMap, SnmpAgentConfig, SnmpConfigError};
 pub use store::{
     AssetInfo, Program, ProgramStore, ScheduledChannel, Source, SourceStore, StoreError,

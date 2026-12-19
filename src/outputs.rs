@@ -48,6 +48,8 @@ pub enum OutputConfigError {
     EmptyBucket,
     EmptyAccessKey,
     EmptySecretKey,
+    EmptyRegion,
+    InvalidRegion(String),
 }
 
 impl fmt::Display for OutputConfigError {
@@ -75,6 +77,11 @@ impl fmt::Display for OutputConfigError {
             OutputConfigError::EmptySecretKey => {
                 f.write_str("outputs.secret_key must not be empty")
             }
+            OutputConfigError::EmptyRegion => f.write_str("outputs.region must not be empty"),
+            OutputConfigError::InvalidRegion(region) => write!(
+                f,
+                "outputs.region must contain only ASCII letters, digits, '-' or '_' (got '{region}')"
+            ),
         }
     }
 }
@@ -92,7 +99,13 @@ pub struct S3OutputConfig {
     pub access_key: String,
     pub secret_key: String,
     pub mode: OutputMode,
+    /// AWS region used for SigV4 signing. Defaults to `us-east-1`; older JSON
+    /// documents that omit `region` load with the default.
+    pub region: String,
 }
+
+/// Default AWS region for SigV4 signing of S3-compatible push requests.
+pub const DEFAULT_REGION: &str = "us-east-1";
 
 impl Default for S3OutputConfig {
     fn default() -> Self {
@@ -102,12 +115,14 @@ impl Default for S3OutputConfig {
             access_key: "opencapture".into(),
             secret_key: "change-me-before-use".into(),
             mode: OutputMode::Push,
+            region: DEFAULT_REGION.into(),
         }
     }
 }
 
 impl S3OutputConfig {
-    /// Validate the endpoint, bucket, credentials and mode without any network access.
+    /// Validate the endpoint, bucket, credentials, region and mode without any
+    /// network access.
     pub fn validate(&self) -> Result<(), OutputConfigError> {
         if !is_valid_endpoint(&self.endpoint) {
             return Err(OutputConfigError::InvalidEndpoint(self.endpoint.clone()));
@@ -121,6 +136,16 @@ impl S3OutputConfig {
         if self.secret_key.trim().is_empty() {
             return Err(OutputConfigError::EmptySecretKey);
         }
+        if self.region.trim().is_empty() {
+            return Err(OutputConfigError::EmptyRegion);
+        }
+        if !self
+            .region
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(OutputConfigError::InvalidRegion(self.region.clone()));
+        }
         Ok(())
     }
 
@@ -131,10 +156,12 @@ impl S3OutputConfig {
             "access_key": self.access_key,
             "secret_key": self.secret_key,
             "mode": self.mode.as_str(),
+            "region": self.region,
         })
     }
 
     /// Parse the JSON shape without validating it; call [`Self::validate`] afterwards.
+    /// A missing/null `region` defaults to `us-east-1` so pre-region documents load.
     pub fn from_json(value: &Value) -> Result<Self, OutputConfigError> {
         let obj = value.as_object().ok_or(OutputConfigError::NotAnObject)?;
         let endpoint = required_string(obj, "endpoint")?.to_string();
@@ -142,12 +169,18 @@ impl S3OutputConfig {
         let access_key = required_string(obj, "access_key")?.to_string();
         let secret_key = required_string(obj, "secret_key")?.to_string();
         let mode = OutputMode::parse(required_string(obj, "mode")?)?;
+        let region = match obj.get("region") {
+            None | Some(Value::Null) => DEFAULT_REGION.to_string(),
+            Some(Value::String(value)) => value.clone(),
+            Some(_) => return Err(OutputConfigError::InvalidFieldType("region")),
+        };
         Ok(Self {
             endpoint,
             bucket,
             access_key,
             secret_key,
             mode,
+            region,
         })
     }
 }
@@ -284,9 +317,11 @@ mod tests {
             access_key: "access".into(),
             secret_key: "secret".into(),
             mode: OutputMode::Deploy,
+            region: "eu-west-1".into(),
         };
         let value = cfg.to_json();
         assert_eq!(value["mode"], "deploy");
+        assert_eq!(value["region"], "eu-west-1");
         let parsed = S3OutputConfig::from_json(&value).unwrap();
         assert_eq!(parsed, cfg);
         assert!(parsed.validate().is_ok());
@@ -326,5 +361,52 @@ mod tests {
         empty_bucket["bucket"] = json!("");
         let parsed = S3OutputConfig::from_json(&empty_bucket).unwrap();
         assert_eq!(parsed.validate(), Err(OutputConfigError::EmptyBucket));
+    }
+
+    #[test]
+    fn region_defaults_to_us_east_1_and_is_validated() {
+        let default = S3OutputConfig::default();
+        assert_eq!(default.region, "us-east-1");
+        assert_eq!(default.to_json()["region"], "us-east-1");
+
+        // Documents written before `region` existed still load with the default.
+        let mut legacy = default.to_json();
+        legacy.as_object_mut().unwrap().remove("region");
+        let parsed = S3OutputConfig::from_json(&legacy).unwrap();
+        assert_eq!(parsed.region, "us-east-1");
+        assert!(parsed.validate().is_ok());
+
+        // Explicit regions round-trip through JSON.
+        for region in ["us-west-2", "eu-central-1", "ap-southeast-2", "us-gov-west-1"] {
+            let mut doc = default.to_json();
+            doc["region"] = json!(region);
+            let parsed = S3OutputConfig::from_json(&doc).unwrap();
+            assert_eq!(parsed.region, region);
+            assert!(parsed.validate().is_ok(), "region {region}");
+        }
+
+        // Wrong type, blank and hostile region values are rejected.
+        let mut wrong_type = default.to_json();
+        wrong_type["region"] = json!(7);
+        assert_eq!(
+            S3OutputConfig::from_json(&wrong_type),
+            Err(OutputConfigError::InvalidFieldType("region"))
+        );
+        let blank = S3OutputConfig {
+            region: "  ".into(),
+            ..S3OutputConfig::default()
+        };
+        assert_eq!(blank.validate(), Err(OutputConfigError::EmptyRegion));
+        for bad in ["us east 1", "us-east-1\r\nX-Injected: 1", "us/east", "us-east-1?"] {
+            let cfg = S3OutputConfig {
+                region: bad.into(),
+                ..S3OutputConfig::default()
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(OutputConfigError::InvalidRegion(bad.into())),
+                "region {bad:?}"
+            );
+        }
     }
 }
