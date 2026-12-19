@@ -35,6 +35,7 @@ pub mod store;
 pub mod ui;
 pub mod worker;
 pub mod ws;
+pub mod ws_commands;
 
 pub use channel::{
     Channel, ChannelDetails, ChannelError, ChannelManager, ChannelState, WorkerKind, Workers,

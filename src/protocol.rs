@@ -764,11 +764,26 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
 
         "RequestChannelPreview" => vec![reply(c, &identifier, json!({ "ok": true }))],
 
-        _ => vec![error_reply(
-            c,
-            &identifier,
-            &format!("unknown command '{command}'"),
-        )],
+        _ => {
+            if crate::ws_commands::is_known(&command) {
+                vec![reply(
+                    c,
+                    &identifier,
+                    json!({
+                        "ok": true,
+                        "acknowledged": true,
+                        "command": command,
+                        "note": "known command accepted with generic acknowledgement",
+                    }),
+                )]
+            } else {
+                vec![error_reply(
+                    c,
+                    &identifier,
+                    &format!("unknown command '{command}'"),
+                )]
+            }
+        }
     }
 }
 
