@@ -121,6 +121,320 @@ impl StreamFanout {
     }
 }
 
+/// AMF0 value per the Adobe AMF 0 specification (markers 0x00..0x0C subset used
+/// by RTMP command/data messages).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Amf0Value {
+    Number(f64),
+    Boolean(bool),
+    String(String),
+    Object(Vec<(String, Amf0Value)>),
+    Null,
+    Undefined,
+    EcmaArray(Vec<(String, Amf0Value)>),
+    StrictArray(Vec<Amf0Value>),
+    Date(f64),
+    LongString(String),
+}
+
+impl Amf0Value {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Amf0Value::String(s) | Amf0Value::LongString(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Amf0Value> {
+        match self {
+            Amf0Value::Object(v) | Amf0Value::EcmaArray(v) => v.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Amf0Value::Number(n) => {
+                out.push(0x00);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            Amf0Value::Boolean(b) => {
+                out.push(0x01);
+                out.push(if *b { 1 } else { 0 });
+            }
+            Amf0Value::String(s) => {
+                out.push(0x02);
+                let bytes = s.as_bytes();
+                let len = bytes.len().min(u16::MAX as usize);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+                out.extend_from_slice(&bytes[..len]);
+            }
+            Amf0Value::Object(entries) => {
+                out.push(0x03);
+                encode_amf0_entries(entries, out);
+            }
+            Amf0Value::Null => out.push(0x05),
+            Amf0Value::Undefined => out.push(0x06),
+            Amf0Value::EcmaArray(entries) => {
+                out.push(0x08);
+                out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                encode_amf0_entries(entries, out);
+            }
+            Amf0Value::StrictArray(items) => {
+                out.push(0x0A);
+                out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+                for item in items {
+                    item.encode(out);
+                }
+            }
+            Amf0Value::Date(ms) => {
+                out.push(0x0B);
+                out.extend_from_slice(&ms.to_be_bytes());
+                out.extend_from_slice(&[0, 0]);
+            }
+            Amf0Value::LongString(s) => {
+                out.push(0x0C);
+                let bytes = s.as_bytes();
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+}
+
+fn encode_amf0_entries(entries: &[(String, Amf0Value)], out: &mut Vec<u8>) {
+    for (key, value) in entries {
+        let bytes = key.as_bytes();
+        let len = bytes.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&bytes[..len]);
+        value.encode(out);
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x09]);
+}
+
+/// Decode one AMF0 value from `data` starting at `pos`; returns the value and
+/// the new offset.
+pub fn decode_amf0(data: &[u8], pos: usize) -> Result<(Amf0Value, usize), String> {
+    let marker = *data.get(pos).ok_or("unexpected end of AMF0 data")?;
+    let mut p = pos + 1;
+    let read_u16 = |p: &mut usize| -> Result<usize, String> {
+        let b = data.get(*p..*p + 2).ok_or("short AMF0 u16")?;
+        *p += 2;
+        Ok(u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    let read_u32 = |p: &mut usize| -> Result<u32, String> {
+        let b = data.get(*p..*p + 4).ok_or("short AMF0 u32")?;
+        *p += 4;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let read_string = |p: &mut usize| -> Result<String, String> {
+        let len = read_u16(p)?;
+        let b = data.get(*p..*p + len).ok_or("short AMF0 string")?;
+        *p += len;
+        Ok(String::from_utf8_lossy(b).into_owned())
+    };
+    match marker {
+        0x00 => {
+            let b = data.get(p..p + 8).ok_or("short AMF0 number")?;
+            let n = f64::from_be_bytes(b.try_into().unwrap());
+            Ok((Amf0Value::Number(n), p + 8))
+        }
+        0x01 => {
+            let b = *data.get(p).ok_or("short AMF0 bool")?;
+            Ok((Amf0Value::Boolean(b != 0), p + 1))
+        }
+        0x02 => {
+            let s = read_string(&mut p)?;
+            Ok((Amf0Value::String(s), p))
+        }
+        0x03 | 0x08 => {
+            if marker == 0x08 {
+                let _ = read_u32(&mut p)?;
+            }
+            let mut entries = Vec::new();
+            loop {
+                let key = read_string(&mut p)?;
+                if key.is_empty() {
+                    let end = *data.get(p).ok_or("missing AMF0 object end marker")?;
+                    if end == 0x09 {
+                        p += 1;
+                        break;
+                    }
+                }
+                let (v, np) = decode_amf0(data, p)?;
+                p = np;
+                entries.push((key, v));
+            }
+            if marker == 0x08 {
+                Ok((Amf0Value::EcmaArray(entries), p))
+            } else {
+                Ok((Amf0Value::Object(entries), p))
+            }
+        }
+        0x05 => Ok((Amf0Value::Null, p)),
+        0x06 => Ok((Amf0Value::Undefined, p)),
+        0x0A => {
+            let count = read_u32(&mut p)? as usize;
+            let mut items = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                let (v, np) = decode_amf0(data, p)?;
+                p = np;
+                items.push(v);
+            }
+            Ok((Amf0Value::StrictArray(items), p))
+        }
+        0x0B => {
+            let b = data.get(p..p + 8).ok_or("short AMF0 date")?;
+            let ms = f64::from_be_bytes(b.try_into().unwrap());
+            Ok((Amf0Value::Date(ms), p + 10))
+        }
+        0x0C => {
+            let len = read_u32(&mut p)? as usize;
+            let b = data.get(p..p + len).ok_or("short AMF0 long string")?;
+            Ok((Amf0Value::LongString(String::from_utf8_lossy(b).into_owned()), p + len))
+        }
+        other => Err(format!("unsupported AMF0 marker 0x{other:02x}")),
+    }
+}
+
+/// RTMP command message body: AMF0 string name + AMF0 number transaction id +
+/// remaining argument values in wire order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RtmpCommand {
+    pub name: String,
+    pub transaction_id: f64,
+    pub arguments: Vec<Amf0Value>,
+}
+
+impl RtmpCommand {
+    pub fn parse(payload: &[u8]) -> Result<Self, String> {
+        let (name_val, p1) = decode_amf0(payload, 0)?;
+        let name = name_val.as_str().ok_or("command name is not a string")?.to_string();
+        let (tx_val, mut p) = decode_amf0(payload, p1)?;
+        let transaction_id = match tx_val {
+            Amf0Value::Number(n) => n,
+            _ => return Err("command transaction id is not a number".into()),
+        };
+        let mut arguments = Vec::new();
+        while p < payload.len() {
+            let (v, np) = decode_amf0(payload, p)?;
+            p = np;
+            arguments.push(v);
+        }
+        Ok(Self { name, transaction_id, arguments })
+    }
+
+    pub fn to_body(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        Amf0Value::String(self.name.clone()).encode(&mut out);
+        Amf0Value::Number(self.transaction_id).encode(&mut out);
+        for arg in &self.arguments {
+            arg.encode(&mut out);
+        }
+        out
+    }
+}
+
+/// Write one RTMP message as chunk stream 3 (`fmt0`, plus `fmt3` continuation
+/// chunks when larger than `chunk_size`).
+pub fn write_chunk_message<W: Write>(w: &mut W, chunk_size: usize, msg: &RtmpMessage) -> io::Result<()> {
+    let chunk_size = chunk_size.max(1);
+    let csid = 3u8;
+    let len = msg.payload.len() as u32;
+    // fmt0 basic + message header.
+    let mut head = Vec::with_capacity(12);
+    head.push(csid); // fmt=0, csid=3
+    let ts = if msg.timestamp >= 0xFF_FFFF { 0xFF_FFFF } else { msg.timestamp };
+    head.extend_from_slice(&[(ts >> 16) as u8, (ts >> 8) as u8, ts as u8]);
+    head.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    head.push(msg.type_id);
+    head.extend_from_slice(&(msg.stream_id & 0x7FFF_FFFF).to_le_bytes());
+    if msg.timestamp >= 0xFF_FFFF {
+        head.extend_from_slice(&msg.timestamp.to_be_bytes());
+    }
+    let first = msg.payload.len().min(chunk_size);
+    w.write_all(&head)?;
+    w.write_all(&msg.payload[..first])?;
+    let mut offset = first;
+    while offset < msg.payload.len() {
+        // fmt3 continuation, csid 3.
+        w.write_all(&[0xC0 | csid])?;
+        if msg.timestamp >= 0xFF_FFFF {
+            w.write_all(&msg.timestamp.to_be_bytes())?;
+        }
+        let end = (offset + chunk_size).min(msg.payload.len());
+        w.write_all(&msg.payload[offset..end])?;
+        offset = end;
+    }
+    w.flush()
+}
+
+/// Minimal RTMP publish-control handler: processes AMF0 command messages and
+/// returns the response messages (`connect` → `_result` success, `createStream`
+/// → `_result` stream id 1, `publish` → `onStatus` Publish.Start).
+pub fn handle_control_message(msg: &RtmpMessage, chunk_size: usize) -> Vec<RtmpMessage> {
+    if msg.type_id != 20 {
+        return Vec::new();
+    }
+    let Ok(cmd) = RtmpCommand::parse(&msg.payload) else {
+        return Vec::new();
+    };
+    let mut replies = Vec::new();
+    let mut reply = |command: RtmpCommand| {
+        let mut out = Vec::new();
+        let _ = write_chunk_message(&mut out, chunk_size, &RtmpMessage {
+            timestamp: 0,
+            type_id: 20,
+            stream_id: 0,
+            payload: command.to_body(),
+        });
+        replies.push(RtmpMessage { timestamp: 0, type_id: 20, stream_id: 0, payload: command.to_body() });
+    };
+    match cmd.name.as_str() {
+        "connect" => {
+            reply(RtmpCommand {
+                name: "_result".into(),
+                transaction_id: cmd.transaction_id,
+                arguments: vec![
+                    Amf0Value::Object(vec![
+                        ("fmsVer".into(), Amf0Value::String("FMS/3,0,1,123".into())),
+                        ("capabilities".into(), Amf0Value::Number(31.0)),
+                    ]),
+                    Amf0Value::Object(vec![
+                        ("level".into(), Amf0Value::String("status".into())),
+                        ("code".into(), Amf0Value::String("NetConnection.Connect.Success".into())),
+                        ("description".into(), Amf0Value::String("Connection succeeded.".into())),
+                    ]),
+                ],
+            });
+        }
+        "createStream" => {
+            reply(RtmpCommand {
+                name: "_result".into(),
+                transaction_id: cmd.transaction_id,
+                arguments: vec![Amf0Value::Null, Amf0Value::Number(1.0)],
+            });
+        }
+        "publish" | "publishStream" => {
+            reply(RtmpCommand {
+                name: "onStatus".into(),
+                transaction_id: 0.0,
+                arguments: vec![
+                    Amf0Value::Null,
+                    Amf0Value::Object(vec![
+                        ("level".into(), Amf0Value::String("status".into())),
+                        ("code".into(), Amf0Value::String("NetStream.Publish.Start".into())),
+                        ("description".into(), Amf0Value::String("Start publishing".into())),
+                    ]),
+                ],
+            });
+        }
+        _ => {}
+    }
+    replies
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtmpMessage {
     pub timestamp: u32,
@@ -380,6 +694,66 @@ mod tests {
         assert_eq!(m4.payload.len(), 100);
         assert_eq!(m4.payload[..64], vec![b'C'; 64][..]);
         assert_eq!(m4.payload[64..], vec![b'D'; 36][..]);
+    }
+
+    #[test]
+    fn amf0_roundtrip_and_rtmp_publish_control_flow() {
+        let mut buf = Vec::new();
+        let obj = Amf0Value::Object(vec![
+            ("app".into(), Amf0Value::String("live".into())),
+            ("fpad".into(), Amf0Value::Boolean(false)),
+            ("capabilities".into(), Amf0Value::Number(239.0)),
+            ("nested".into(), Amf0Value::Object(vec![("x".into(), Amf0Value::Null)])),
+        ]);
+        obj.encode(&mut buf);
+        let (decoded, next) = decode_amf0(&buf, 0).unwrap();
+        assert_eq!(next, buf.len());
+        assert_eq!(decoded, obj);
+        assert_eq!(decoded.get("app").and_then(|v| v.as_str()), Some("live"));
+        assert_eq!(decoded.get("capabilities"), Some(&Amf0Value::Number(239.0)));
+        for value in [
+            Amf0Value::EcmaArray(vec![("k".into(), Amf0Value::Number(1.5))]),
+            Amf0Value::StrictArray(vec![Amf0Value::Boolean(true), Amf0Value::Undefined]),
+            Amf0Value::Date(1_700_000_000_000.0),
+            Amf0Value::LongString("long".into()),
+        ] {
+            let mut b = Vec::new();
+            value.encode(&mut b);
+            let (d, n) = decode_amf0(&b, 0).unwrap();
+            assert_eq!(n, b.len());
+            match (&value, &d) {
+                (Amf0Value::Date(a), Amf0Value::Date(b)) => assert_eq!(a, b),
+                _ => assert_eq!(value, d),
+            }
+        }
+        assert!(decode_amf0(&[0x04], 0).is_err());
+
+        let mk = |cmd: RtmpCommand| RtmpMessage { timestamp: 0, type_id: 20, stream_id: 0, payload: cmd.to_body() };
+        let replies = handle_control_message(&mk(RtmpCommand {
+            name: "connect".into(), transaction_id: 1.0,
+            arguments: vec![obj],
+        }), 128);
+        assert_eq!(replies.len(), 1);
+        let connect_res = RtmpCommand::parse(&replies[0].payload).unwrap();
+        assert_eq!(connect_res.name, "_result");
+        assert_eq!(connect_res.transaction_id, 1.0);
+        assert_eq!(connect_res.arguments[1].get("code").and_then(|v| v.as_str()), Some("NetConnection.Connect.Success"));
+
+        let replies = handle_control_message(&mk(RtmpCommand {
+            name: "createStream".into(), transaction_id: 2.0, arguments: vec![Amf0Value::Null],
+        }), 128);
+        let cs = RtmpCommand::parse(&replies[0].payload).unwrap();
+        assert_eq!(cs.arguments[1], Amf0Value::Number(1.0));
+
+        let replies = handle_control_message(&mk(RtmpCommand {
+            name: "publish".into(), transaction_id: 3.0,
+            arguments: vec![Amf0Value::Null, Amf0Value::String("streamkey".into()), Amf0Value::String("live".into())],
+        }), 128);
+        let pubres = RtmpCommand::parse(&replies[0].payload).unwrap();
+        assert_eq!(pubres.name, "onStatus");
+        assert_eq!(pubres.arguments[1].get("code").and_then(|v| v.as_str()), Some("NetStream.Publish.Start"));
+        // Non-command messages are ignored.
+        assert!(handle_control_message(&RtmpMessage { timestamp: 0, type_id: 8, stream_id: 1, payload: vec![1, 2] }, 128).is_empty());
     }
 
     #[test]
