@@ -308,13 +308,17 @@ impl EncodeOptions {
         Ok(opts)
     }
 
-    /// Global ffmpeg args placed before `-i`.
+    /// Global ffmpeg args placed before `-i`. `-filter_threads` caps simple
+    /// filtergraphs and `-filter_complex_threads` caps `-filter_complex` graphs.
     pub fn global_args(&self) -> Vec<String> {
+        let f = self.filter_threads.max(1).to_string();
         vec![
             "-threads".into(),
             self.threads.max(1).to_string(),
             "-filter_threads".into(),
-            self.filter_threads.max(1).to_string(),
+            f.clone(),
+            "-filter_complex_threads".into(),
+            f,
         ]
     }
 
@@ -324,10 +328,19 @@ impl EncodeOptions {
             return Ok(Vec::new());
         };
         if encoder.ends_with("_nvenc") {
-            Ok(vec!["-gpu".into(), device.clone()])
+            if device.eq_ignore_ascii_case("any") {
+                return Ok(vec!["-gpu".into(), "-1".into()]);
+            }
+            let idx: i32 = device
+                .parse()
+                .map_err(|_| "NVENC device must be an integer index (0..) or 'any'".to_string())?;
+            if idx < -1 {
+                return Err("NVENC device index must be >= 0 (or 'any')".into());
+            }
+            Ok(vec!["-gpu".into(), idx.to_string()])
         } else {
             Err(format!(
-                "device selection ('{device}') is not supported by encoder '{encoder}' (only NVENC encoders accept -gpu)"
+                "device selection ('{device}') is not supported by encoder '{encoder}' (only NVENC encoders accept -gpu; QSV/AMF require -init_hw_device and are not wired)"
             ))
         }
     }
@@ -388,6 +401,9 @@ fn select_explicit_encoder(codec: &str, name: &str) -> Result<Option<(String, bo
     if vendor == "cpu" {
         return Err(format!("unknown encoder '{n}'"));
     }
+    if !n.starts_with(&format!("{codec}_")) {
+        return Err(format!("encoder '{n}' does not match codec '{codec}'"));
+    }
     let listed = parse_encoders();
     if listed.iter().any(|l| l == n) && probe_encoder(n) {
         return Ok(Some((n.to_string(), true, vendor.to_string())));
@@ -406,26 +422,22 @@ pub fn resolve_encoder(codec: &str, opts: &EncodeOptions) -> Result<(String, boo
         return Err("force_gpu is set but prefer is cpu".into());
     }
     if let Some(explicit) = &opts.encoder {
-        if let Some(choice) = select_explicit_encoder(codec, explicit)? {
-            if choice.1 && opts.device.is_some() && !choice.0.ends_with("_nvenc") {
+        match select_explicit_encoder(codec, explicit)? {
+            Some(choice) => {
+                if opts.device.is_some() {
+                    opts.encoder_args(&choice.0)?;
+                }
+                if !choice.1 && opts.force_gpu {
+                    return Err(format!("force_gpu is set but explicit encoder '{}' is CPU", choice.0));
+                }
+                return Ok(choice);
+            }
+            None => {
                 return Err(format!(
-                    "device selection is not supported by encoder '{}' (only NVENC encoders accept -gpu)",
-                    choice.0
+                    "explicit encoder '{explicit}' is not usable for {codec} on this machine"
                 ));
             }
-            if !choice.1 && opts.device.is_some() {
-                return Err("device selection requires a hardware NVENC encoder".into());
-            }
-            if !choice.1 && opts.force_gpu {
-                return Err(format!("force_gpu is set but explicit encoder '{}' is CPU", choice.0));
-            }
-            return Ok(choice);
         }
-        if opts.force_gpu {
-            return Err(format!("forced encoder '{explicit}' is not usable for {codec} on this machine"));
-        }
-        // Explicit encoder unavailable and GPU not forced: fall through to the
-        // normal preference/cpu fallback chain.
     }
     let tokens: Vec<&str> = opts.prefer.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
     let listed = parse_encoders();
@@ -457,10 +469,8 @@ pub fn resolve_encoder(codec: &str, opts: &EncodeOptions) -> Result<(String, boo
         break;
     }
     if let Some((enc, hw, vendor)) = chosen {
-        if opts.device.is_some() && !enc.ends_with("_nvenc") {
-            return Err(format!(
-                "device selection is not supported by encoder '{enc}' (only NVENC encoders accept -gpu)"
-            ));
+        if opts.device.is_some() {
+            opts.encoder_args(&enc)?;
         }
         return Ok((enc, hw, vendor));
     }
@@ -807,29 +817,424 @@ struct TrackerState {
     by_encoder: HashMap<String, u32>,
 }
 
-fn tracker() -> &'static Mutex<TrackerState> {
-    static TRACKER: OnceLock<Mutex<TrackerState>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(TrackerState::default()))
+#[derive(Debug, Default)]
+struct LocalEntries {
+    next_slot: u64,
+    entries: Vec<(u64, String, u32)>,
+}
+
+fn local_tracker() -> &'static Mutex<LocalEntries> {
+    static LOCAL: OnceLock<Mutex<LocalEntries>> = OnceLock::new();
+    LOCAL.get_or_init(|| Mutex::new(LocalEntries { next_slot: 1, entries: Vec::new() }))
+}
+
+fn local_snapshot_from(st: &LocalEntries) -> TrackerState {
+    let mut ts = TrackerState::default();
+    for (_, enc, threads) in &st.entries {
+        ts.active += 1;
+        ts.active_threads = ts.active_threads.saturating_add(*threads);
+        *ts.by_encoder.entry(enc.clone()).or_insert(0) += 1;
+    }
+    ts
+}
+
+fn local_snapshot() -> TrackerState {
+    let st = local_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    local_snapshot_from(&st)
+}
+
+fn local_try_acquire(
+    encoder: &str,
+    threads: u32,
+    policy: &CapacityPolicy,
+    sys: &SystemResources,
+    gpus: &[GpuMetric],
+) -> Result<u64, (TrackerState, Vec<String>)> {
+    let mut st = local_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    let ts = local_snapshot_from(&st);
+    let reasons = capacity_reasons(Some(encoder), threads, policy, &ts, sys, gpus);
+    if !reasons.is_empty() {
+        return Err((ts, reasons));
+    }
+    let slot = st.next_slot;
+    st.next_slot = st.next_slot.wrapping_add(1);
+    st.entries.push((slot, encoder.to_string(), threads));
+    Ok(slot)
+}
+
+fn local_release(slot: u64) {
+    let mut st = local_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = st.entries.iter().position(|(s, _, _)| *s == slot) {
+        st.entries.remove(pos);
+    }
+}
+
+fn local_force_add(encoder: &str, threads: u32, limit: u32) -> Option<u64> {
+    let mut st = local_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    if st.entries.len() as u32 >= limit.max(1) {
+        return None;
+    }
+    let slot = st.next_slot;
+    st.next_slot = st.next_slot.wrapping_add(1);
+    st.entries.push((slot, encoder.to_string(), threads.max(1)));
+    Some(slot)
+}
+
+/// Cross-process capacity table backed by a named shared-memory mapping and a
+/// named mutex, so all product processes on the same Windows session share the
+/// active job/thread/encoder counts. If mapping setup fails it falls back to the
+/// process-local table. Stale entries from crashed processes are removed by
+/// checking PID liveness under the mutex.
+#[cfg(windows)]
+mod shared_capacity {
+    use super::{
+        local_force_add, local_release, local_snapshot, local_try_acquire, CapacityPolicy,
+        GpuMetric, SystemResources, TrackerState,
+    };
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    type Handle = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    const PAGE_READWRITE: u32 = 0x04;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const MAX_ENTRIES: usize = 64;
+    const ENC_LEN: usize = 32;
+    const MAGIC: u32 = 0x4F43_4857; // "OCHW"
+    const VERSION: u32 = 1;
+    const MAP_NAME: &str = "Local\\OpenCaptureHwCapacityV1";
+    const MUTEX_NAME: &str = "Local\\OpenCaptureHwCapacityMutexV1";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Entry {
+        pid: u32,
+        threads: u32,
+        slot: u64,
+        in_use: u32,
+        _pad: u32,
+        encoder: [u8; ENC_LEN],
+    }
+
+    impl Default for Entry {
+        fn default() -> Self {
+            Self { pid: 0, threads: 0, slot: 0, in_use: 0, _pad: 0, encoder: [0; ENC_LEN] }
+        }
+    }
+
+    #[repr(C)]
+    struct Header {
+        magic: u32,
+        version: u32,
+        next_slot: u64,
+        entries: [Entry; MAX_ENTRIES],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileMappingW(
+            hFile: Handle,
+            lpAttributes: *mut c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> Handle;
+        fn MapViewOfFile(
+            hFileMappingObject: Handle,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+        fn CreateMutexW(lpMutexAttributes: *mut c_void, bInitialOwner: i32, lpName: *const u16) -> Handle;
+        fn WaitForSingleObject(hHandle: Handle, dwMilliseconds: u32) -> u32;
+        fn ReleaseMutex(hMutex: Handle) -> i32;
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> Handle;
+        fn GetExitCodeProcess(hProcess: Handle, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: Handle) -> i32;
+    }
+
+    struct Backend {
+        view: *mut Header,
+        mutex: Handle,
+        local: Mutex<()>,
+    }
+
+    unsafe impl Send for Backend {}
+    unsafe impl Sync for Backend {}
+
+    impl Backend {
+        fn with_locked<R>(&self, f: impl FnOnce(&mut Header) -> R) -> R {
+            let _local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let wait = unsafe { WaitForSingleObject(self.mutex, 0xFFFF_FFFF) };
+            let result = unsafe { f(&mut *self.view) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                unsafe {
+                    ReleaseMutex(self.mutex);
+                }
+            }
+            result
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return true;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+
+    fn encoder_of(e: &Entry) -> String {
+        let end = e.encoder.iter().position(|&b| b == 0).unwrap_or(ENC_LEN);
+        String::from_utf8_lossy(&e.encoder[..end]).into_owned()
+    }
+
+    fn cleanup(h: &mut Header) {
+        for e in h.entries.iter_mut() {
+            if e.in_use != 0 && !pid_alive(e.pid) {
+                *e = Entry::default();
+            }
+        }
+    }
+
+    fn state_locked(h: &Header) -> TrackerState {
+        let mut ts = TrackerState::default();
+        for e in h.entries.iter() {
+            if e.in_use != 0 {
+                ts.active += 1;
+                ts.active_threads = ts.active_threads.saturating_add(e.threads);
+                *ts.by_encoder.entry(encoder_of(e)).or_insert(0) += 1;
+            }
+        }
+        ts
+    }
+
+    fn add_entry(h: &mut Header, encoder: &str, threads: u32) -> Option<u64> {
+        for e in h.entries.iter_mut() {
+            if e.in_use == 0 {
+                let slot = h.next_slot;
+                h.next_slot = h.next_slot.wrapping_add(1);
+                *e = Entry::default();
+                e.pid = std::process::id();
+                e.threads = threads.max(1);
+                e.slot = slot;
+                e.in_use = 1;
+                let bytes = encoder.as_bytes();
+                let n = bytes.len().min(ENC_LEN);
+                e.encoder[..n].copy_from_slice(&bytes[..n]);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn backend() -> Option<&'static Backend> {
+        static SHARED: OnceLock<Option<Backend>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| unsafe {
+                let size = std::mem::size_of::<Header>();
+                let name = wide(MAP_NAME);
+                let mapping = CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null_mut(),
+                    PAGE_READWRITE,
+                    0,
+                    size as u32,
+                    name.as_ptr(),
+                );
+                if mapping.is_null() || mapping == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
+                if view.is_null() {
+                    CloseHandle(mapping);
+                    return None;
+                }
+                let mname = wide(MUTEX_NAME);
+                let mutex = CreateMutexW(std::ptr::null_mut(), 0, mname.as_ptr());
+                if mutex.is_null() {
+                    return None;
+                }
+                let b = Backend { view: view as *mut Header, mutex, local: Mutex::new(()) };
+                let ok = b.with_locked(|h| {
+                    if h.magic == 0 {
+                        h.magic = MAGIC;
+                        h.version = VERSION;
+                        h.next_slot = 1;
+                        for e in h.entries.iter_mut() {
+                            *e = Entry::default();
+                        }
+                        true
+                    } else {
+                        h.magic == MAGIC && h.version == VERSION
+                    }
+                });
+                if !ok {
+                    CloseHandle(mutex);
+                    return None;
+                }
+                Some(b)
+            })
+            .as_ref()
+    }
+
+    pub fn enabled() -> bool {
+        backend().is_some()
+    }
+
+    pub fn snapshot() -> TrackerState {
+        match backend() {
+            Some(b) => b.with_locked(|h| {
+                cleanup(h);
+                state_locked(h)
+            }),
+            None => local_snapshot(),
+        }
+    }
+
+    pub fn try_acquire(
+        encoder: &str,
+        threads: u32,
+        policy: &CapacityPolicy,
+        sys: &SystemResources,
+        gpus: &[GpuMetric],
+    ) -> Result<u64, (TrackerState, Vec<String>)> {
+        let Some(b) = backend() else {
+            return local_try_acquire(encoder, threads, policy, sys, gpus);
+        };
+        b.with_locked(|h| {
+            cleanup(h);
+            let st = state_locked(h);
+            let reasons = super::capacity_reasons(Some(encoder), threads, policy, &st, sys, gpus);
+            if !reasons.is_empty() {
+                return Err((st, reasons));
+            }
+            match add_entry(h, encoder, threads) {
+                Some(slot) => Ok(slot),
+                None => Err((st, vec!["capacity slots exhausted".into()])),
+            }
+        })
+    }
+
+    pub fn release(slot: u64) {
+        match backend() {
+            Some(b) => b.with_locked(|h| {
+                for e in h.entries.iter_mut() {
+                    if e.in_use != 0 && e.slot == slot {
+                        *e = Entry::default();
+                        break;
+                    }
+                }
+            }),
+            None => local_release(slot),
+        }
+    }
+
+    pub fn force_add(encoder: &str, threads: u32, limit: u32) -> Option<u64> {
+        let Some(b) = backend() else {
+            return local_force_add(encoder, threads, limit);
+        };
+        b.with_locked(|h| {
+            cleanup(h);
+            if state_locked(h).active >= limit.max(1) {
+                return None;
+            }
+            add_entry(h, encoder, threads)
+        })
+    }
+}
+
+fn backend_scope() -> &'static str {
+    #[cfg(windows)]
+    {
+        if shared_capacity::enabled() {
+            return "system-shared";
+        }
+    }
+    "process-local"
+}
+
+fn backend_snapshot() -> TrackerState {
+    #[cfg(windows)]
+    {
+        return shared_capacity::snapshot();
+    }
+    #[cfg(not(windows))]
+    {
+        local_snapshot()
+    }
+}
+
+fn backend_try_acquire(
+    encoder: &str,
+    threads: u32,
+    policy: &CapacityPolicy,
+    sys: &SystemResources,
+    gpus: &[GpuMetric],
+) -> Result<u64, (TrackerState, Vec<String>)> {
+    #[cfg(windows)]
+    {
+        return shared_capacity::try_acquire(encoder, threads, policy, sys, gpus);
+    }
+    #[cfg(not(windows))]
+    {
+        local_try_acquire(encoder, threads, policy, sys, gpus)
+    }
+}
+
+fn backend_release(slot: u64) {
+    #[cfg(windows)]
+    {
+        shared_capacity::release(slot);
+    }
+    #[cfg(not(windows))]
+    {
+        local_release(slot);
+    }
+}
+
+fn backend_force_add(encoder: &str, threads: u32, limit: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        return shared_capacity::force_add(encoder, threads, limit);
+    }
+    #[cfg(not(windows))]
+    {
+        local_force_add(encoder, threads, limit)
+    }
 }
 
 /// RAII job permit; dropping it releases the capacity slot.
 #[derive(Debug)]
 pub struct JobPermit {
-    encoder: String,
-    threads: u32,
+    slot: u64,
 }
 
 impl Drop for JobPermit {
     fn drop(&mut self) {
-        let mut st = tracker().lock().unwrap_or_else(|e| e.into_inner());
-        st.active = st.active.saturating_sub(1);
-        st.active_threads = st.active_threads.saturating_sub(self.threads);
-        if let Some(n) = st.by_encoder.get_mut(&self.encoder) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                st.by_encoder.remove(&self.encoder);
-            }
-        }
+        backend_release(self.slot);
     }
 }
 
@@ -921,32 +1326,26 @@ pub fn acquire_job_with_policy(
     loop {
         let sys = system_resources();
         let gpus = detect_gpus();
-        {
-            let mut st = tracker().lock().unwrap_or_else(|e| e.into_inner());
-            let reasons = capacity_reasons(Some(encoder), threads, policy, &st, &sys, &gpus);
-            if reasons.is_empty() {
-                st.active += 1;
-                st.active_threads += threads;
-                *st.by_encoder.entry(encoder.to_string()).or_insert(0) += 1;
-                return Ok(JobPermit { encoder: encoder.to_string(), threads });
+        match backend_try_acquire(encoder, threads, policy, &sys, &gpus) {
+            Ok(slot) => return Ok(JobPermit { slot }),
+            Err((st, reasons)) => {
+                let elapsed = start.elapsed().as_millis() as u64;
+                if elapsed >= wait {
+                    return Err(format!(
+                        "capacity: {} (active jobs {}/{}, threads {}/{}, encoder '{}' active {}/{})",
+                        reasons.join("; "),
+                        st.active,
+                        policy.max_jobs,
+                        st.active_threads,
+                        policy.thread_budget,
+                        encoder,
+                        st.by_encoder.get(encoder).copied().unwrap_or(0),
+                        encoder_limit(policy, encoder)
+                    ));
+                }
+                let remain = wait.saturating_sub(elapsed).min(100);
+                std::thread::sleep(Duration::from_millis(remain));
             }
-            let elapsed = start.elapsed().as_millis() as u64;
-            if elapsed >= wait {
-                return Err(format!(
-                    "capacity: {} (active jobs {}/{}, threads {}/{}, encoder '{}' active {}/{})",
-                    reasons.join("; "),
-                    st.active,
-                    policy.max_jobs,
-                    st.active_threads,
-                    policy.thread_budget,
-                    encoder,
-                    st.by_encoder.get(encoder).copied().unwrap_or(0),
-                    encoder_limit(policy, encoder)
-                ));
-            }
-            let remain = wait.saturating_sub(elapsed).min(100);
-            drop(st);
-            std::thread::sleep(Duration::from_millis(remain));
         }
     }
 }
@@ -960,14 +1359,9 @@ pub fn acquire_job(encoder: &str, threads: u32, wait_ms: Option<u64>) -> Result<
 pub fn acquire_job_slot(limit: u32) -> JobPermit {
     let limit = limit.max(1);
     loop {
-        let mut st = tracker().lock().unwrap_or_else(|e| e.into_inner());
-        if st.active < limit {
-            st.active += 1;
-            st.active_threads += 1;
-            *st.by_encoder.entry("__legacy".into()).or_insert(0) += 1;
-            return JobPermit { encoder: "__legacy".into(), threads: 1 };
+        if let Some(slot) = backend_force_add("__legacy", 1, limit) {
+            return JobPermit { slot };
         }
-        drop(st);
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -981,7 +1375,7 @@ pub fn capacity_json() -> Value {
     let policy = capacity_policy();
     let sys = system_resources();
     let gpus = detect_gpus();
-    let st = tracker().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let st = backend_snapshot();
     let reasons = capacity_reasons(None, 0, &policy, &st, &sys, &gpus);
     let mut active_map = serde_json::Map::new();
     let mut ks: Vec<&String> = st.by_encoder.keys().collect();
@@ -1003,6 +1397,7 @@ pub fn capacity_json() -> Value {
     json!({
         "allowed": reasons.is_empty(),
         "reasons": reasons,
+        "scope": backend_scope(),
         "active_jobs": st.active,
         "max_jobs": policy.max_jobs,
         "active_threads": st.active_threads,
@@ -1036,15 +1431,21 @@ pub fn capacity_json() -> Value {
 /// Capability report for `GET /api/hwaccel`.
 pub fn capabilities_json(probe: bool) -> Value {
     let listed = parse_encoders();
+    // Always resolve the complete usable set (results cached) so `choices` and
+    // the non-probe endpoint never expose a partial hardware list.
+    let mut probed: HashMap<String, bool> = HashMap::new();
+    for codec in CODECS {
+        for cand in encoder_candidates(codec) {
+            if listed.iter().any(|l| l == cand) {
+                probed.insert(cand.to_string(), probe_encoder(cand));
+            }
+        }
+    }
     let mut encoders = Vec::new();
     for codec in CODECS {
         for cand in encoder_candidates(codec) {
             if listed.iter().any(|l| l == cand) {
-                let usable = if probe { Some(probe_encoder(cand)) } else {
-                    // Resolve/selected probing below still caches usability; report
-                    // cached/None without extra probes when probe=false.
-                    probe_cache().lock().unwrap_or_else(|e| e.into_inner()).get(cand).copied()
-                };
+                let usable = probed.get(cand).copied();
                 encoders.push(json!({
                     "name": cand,
                     "codec": codec,
@@ -1066,19 +1467,9 @@ pub fn capabilities_json(probe: bool) -> Value {
         } else {
             selected.insert((*codec).to_string(), Value::Null);
         }
-        // Include all encoders that are usable (from probe/cache) or resolve now.
         let mut hw_list: Vec<Value> = Vec::new();
         for cand in encoder_candidates(codec) {
-            if !listed.iter().any(|l| l == cand) {
-                continue;
-            }
-            let usable = if probe { probe_encoder(cand) } else {
-                probe_cache().lock().unwrap_or_else(|e| e.into_inner()).get(cand).copied().unwrap_or_else(|| {
-                    // If selection already probed this candidate, cache is warm.
-                    false
-                })
-            };
-            if usable {
+            if probed.get(cand).copied().unwrap_or(false) {
                 hw_list.push(json!({
                     "encoder": cand,
                     "vendor": encoder_vendor(cand),
@@ -1097,7 +1488,8 @@ pub fn capabilities_json(probe: bool) -> Value {
     }
     let capacity = capacity_json();
     json!({
-        "probed": probe,
+        "probed": true,
+        "probe_requested": probe,
         "encoders": encoders,
         "choices": choices,
         "selected": selected,
@@ -1134,7 +1526,10 @@ mod tests {
             bitrate: Some("2M".into()),
             low_priority: true,
         };
-        assert_eq!(o.global_args(), vec!["-threads", "2", "-filter_threads", "1"]);
+        assert_eq!(
+            o.global_args(),
+            vec!["-threads", "2", "-filter_threads", "1", "-filter_complex_threads", "1"]
+        );
         let mut map = serde_json::Map::new();
         map.insert("codec".into(), json!("hevc"));
         map.insert("prefer".into(), json!(["nvidia", "amd", "cpu"]));
@@ -1178,6 +1573,16 @@ mod tests {
         assert_eq!(resolve_encoder("h264", &explicit).unwrap().0, "libx264");
         let mismatch = EncodeOptions { codec: Some("h264".into()), encoder: Some("libx265".into()), ..Default::default() };
         assert!(resolve_encoder("h264", &mismatch).is_err());
+        let hw_mismatch = EncodeOptions { codec: Some("h264".into()), encoder: Some("hevc_amf".into()), ..Default::default() };
+        assert!(resolve_encoder("h264", &hw_mismatch).is_err());
+        let unknown = EncodeOptions { codec: Some("h264".into()), encoder: Some("h264_bogus".into()), ..Default::default() };
+        assert!(resolve_encoder("h264", &unknown).is_err());
+        let bad_device = EncodeOptions { codec: Some("h264".into()), prefer: "cpu".into(), device: Some("abc".into()), ..Default::default() };
+        assert!(resolve_encoder("h264", &bad_device).is_err());
+        let nvenc_any = EncodeOptions { codec: Some("h264".into()), device: Some("any".into()), ..Default::default() };
+        assert_eq!(nvenc_any.encoder_args("h264_nvenc").unwrap(), vec!["-gpu", "-1"]);
+        let nvenc_bad = EncodeOptions { codec: Some("h264".into()), device: Some("abc".into()), ..Default::default() };
+        assert!(nvenc_bad.encoder_args("h264_nvenc").is_err());
     }
 
     #[test]
@@ -1203,14 +1608,14 @@ mod tests {
         policy.thread_budget = 100_000;
         policy.queue_wait_ms = 0;
         let enc = "__unit_test_nvenc";
-        let before = tracker().lock().unwrap().by_encoder.get(enc).copied().unwrap_or(0);
+        let before = backend_snapshot().by_encoder.get(enc).copied().unwrap_or(0);
         let permit = acquire_job_with_policy(enc, 1, None, &policy).expect("first slot");
-        assert_eq!(tracker().lock().unwrap().by_encoder.get(enc).copied().unwrap_or(0), before + 1);
+        assert_eq!(backend_snapshot().by_encoder.get(enc).copied().unwrap_or(0), before + 1);
         let blocked = acquire_job_with_policy(enc, 1, Some(0), &policy);
         assert!(blocked.is_err(), "second concurrent job must be rejected");
         assert!(blocked.err().unwrap().starts_with("capacity:"));
         drop(permit);
-        assert_eq!(tracker().lock().unwrap().by_encoder.get(enc).copied().unwrap_or(0), before);
+        assert_eq!(backend_snapshot().by_encoder.get(enc).copied().unwrap_or(0), before);
         let again = acquire_job_with_policy(enc, 1, Some(0), &policy).expect("slot released");
         drop(again);
 

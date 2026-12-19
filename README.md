@@ -703,5 +703,7 @@ WebSocket from the browser.
   `capacity:` error after the queue timeout (`OC_HWACCEL_MAX_JOBS`,
   `OC_HWACCEL_MAX_ENCODER_JOBS`, `OC_HWACCEL_MAX_CPU_PERCENT`, `OC_HWACCEL_MAX_GPU_PERCENT`,
   `OC_HWACCEL_MIN_FREE_MEMORY_MB`, `OC_HWACCEL_QUEUE_WAIT_MS`). Workers pass
-  `-threads`/`-filter_threads` (env `OC_ENCODE_THREADS`/`OC_FILTER_THREADS`) and run at Windows
-  below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`.
+  `-threads`/`-filter_threads`/`-filter_complex_threads` (env `OC_ENCODE_THREADS`/`OC_FILTER_THREADS`)
+  and run at Windows below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`. On Windows capacity
+  jobs/threads are coordinated across all product processes (`capacity.scope = "system-shared"`,
+  dead PIDs cleaned); explicit `encoder` is strict and `device` is NVENC index or `any`.
