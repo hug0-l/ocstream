@@ -16,9 +16,12 @@
 
 pub mod channel;
 pub mod cred_store;
+pub mod etcd_v3;
 pub mod gzip;
 pub mod http;
 pub mod identity;
+#[cfg(windows)]
+pub mod named_pipe;
 pub mod outputs;
 pub mod packages;
 pub mod preview;
