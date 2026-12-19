@@ -30,13 +30,15 @@
 //! per connection, `Content-Length` bodies only, bounded header/body sizes and
 //! `Connection: close` responses. It performs no outbound network I/O.
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelUpdate};
+use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelState, ChannelUpdate};
 use crate::identity;
 use crate::outputs::S3OutputConfig;
 use crate::snmp::{OidMap, SnmpAgentConfig};
@@ -44,6 +46,16 @@ use crate::store::{
     self, ProgramPatch, ProgramStore, ScheduledChannel, SourcePatch, SourceStore, StoreError,
 };
 use crate::ui::{self, UiAsset};
+
+/// Environment variable overriding the state file path used by `serve`/`serve-ws`.
+pub const STATE_PATH_ENV: &str = "OCSTREAM_STATE_PATH";
+/// Default state file path (relative to the process working directory).
+pub const DEFAULT_STATE_PATH: &str = "./data/ocstream-state.json";
+/// Idle poll interval of [`serve`]: the accept loop wakes at least this often to
+/// run the schedule executor.
+pub const SERVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Version tag written into state files and accepted on load.
+pub const STATE_FORMAT_VERSION: u64 = 1;
 
 /// Read timeout applied to accepted connections.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,6 +81,9 @@ pub struct AppState {
     pub schedules: Vec<ScheduledChannel>,
     pub next_schedule_id: u32,
     pub settings: Value,
+    /// State file written after every successful mutating route/command.
+    /// `None` keeps the state purely in memory (used by `AppState::new()`).
+    state_path: Option<PathBuf>,
 }
 
 impl Default for AppState {
@@ -83,15 +98,286 @@ impl Default for AppState {
             schedules: Vec::new(),
             next_schedule_id: 1,
             settings: store::default_settings(),
+            state_path: None,
         }
     }
 }
 
+/// Current wall-clock time as unsigned epoch milliseconds (0 before the epoch).
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 impl AppState {
-    /// New empty state using the built-in output and SNMP defaults.
+    /// New empty in-memory state using the built-in output and SNMP defaults.
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Default state file path: `OCSTREAM_STATE_PATH` when set and non-empty,
+    /// otherwise `./data/ocstream-state.json` relative to the working directory.
+    pub fn default_state_path() -> PathBuf {
+        match std::env::var_os(STATE_PATH_ENV) {
+            Some(value) if !value.is_empty() => PathBuf::from(value),
+            _ => PathBuf::from(DEFAULT_STATE_PATH),
+        }
+    }
+
+    /// The state file this value persists to, if any.
+    pub fn state_path(&self) -> Option<&Path> {
+        self.state_path.as_deref()
+    }
+
+    /// Attach a state file path so later successful mutations are saved there.
+    pub fn with_state_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.state_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Load state from `path`, or return fresh defaults bound to `path` when the
+    /// file does not exist yet.
+    ///
+    /// A file that exists but cannot be read, is not valid JSON or fails
+    /// validation returns `Err` and is left untouched on disk. Unknown fields
+    /// are ignored on load.
+    pub fn load_or_new(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::new().with_state_path(path));
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|err| format!("{} is not valid JSON: {err}", path.display()))?;
+        let mut state = Self::from_persist_json(&value)
+            .map_err(|err| format!("{} is not a valid state document: {err}", path.display()))?;
+        state.state_path = Some(path.to_path_buf());
+        Ok(state)
+    }
+
+    /// Serialize the full runtime state (everything except asset bytes, which
+    /// live as files under `data/assets/`) into the persistable JSON document.
+    pub fn to_persist_json(&self) -> Value {
+        let schedules: Vec<Value> = self
+            .schedules
+            .iter()
+            .map(ScheduledChannel::to_json)
+            .collect();
+        json!({
+            "format_version": STATE_FORMAT_VERSION,
+            "channels": self.channels.snapshot_json(),
+            "sources": self.sources.snapshot_json(),
+            "programs": self.programs.snapshot_json(),
+            "schedules": schedules,
+            "next_schedule_id": self.next_schedule_id,
+            "settings": self.settings,
+            "outputs": self.outputs.to_json(),
+            "snmp": self.snmp.to_json(),
+            "oids": self.oids.to_json(),
+        })
+    }
+
+    /// Build state from a persisted JSON document. Unknown fields are ignored;
+    /// invalid or inconsistent known sections are rejected without partial loads.
+    pub fn from_persist_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "state document must be a JSON object".to_string())?;
+        match obj.get("format_version") {
+            None | Some(Value::Null) => {}
+            Some(version) => match version.as_u64() {
+                Some(STATE_FORMAT_VERSION) => {}
+                Some(other) => {
+                    return Err(format!("unsupported state format_version {other}"));
+                }
+                None => return Err("state format_version must be an integer".into()),
+            },
+        }
+
+        let channels = ChannelManager::from_snapshot_json(
+            required_section(obj, "channels")?,
+        )?;
+        let sources = SourceStore::from_snapshot_json(
+            required_section(obj, "sources")?,
+        )?;
+        let programs = ProgramStore::from_snapshot_json(
+            required_section(obj, "programs")?,
+        )?;
+
+        let schedule_items = match obj.get("schedules") {
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("field 'schedules' must be an array".into()),
+            None => return Err("field 'schedules' is required".into()),
+        };
+        let mut schedules: Vec<ScheduledChannel> = Vec::with_capacity(schedule_items.len());
+        let mut max_schedule_id: u32 = 0;
+        for (index, item) in schedule_items.iter().enumerate() {
+            let schedule = ScheduledChannel::from_json(item)
+                .map_err(|err| format!("schedules[{index}]: {err}"))?;
+            if schedules.iter().any(|existing| existing.id == schedule.id) {
+                return Err(format!(
+                    "schedules[{index}]: duplicate schedule id {}",
+                    schedule.id
+                ));
+            }
+            if channels.get(schedule.channel_id).is_none() {
+                return Err(format!(
+                    "schedules[{index}]: channel {} not found",
+                    schedule.channel_id
+                ));
+            }
+            max_schedule_id = max_schedule_id.max(schedule.id);
+            schedules.push(schedule);
+        }
+        let declared_next_schedule = match obj.get("next_schedule_id") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        "field 'next_schedule_id' must be a non-negative integer".to_string()
+                    })?,
+            ),
+        };
+        let next_schedule_id = match declared_next_schedule {
+            Some(declared) => declared.max(max_schedule_id.saturating_add(1)),
+            None => max_schedule_id.saturating_add(1).max(1),
+        };
+
+        let settings = match obj.get("settings") {
+            Some(settings) => settings.clone(),
+            None => return Err("field 'settings' is required".into()),
+        };
+        store::validate_settings(&settings).map_err(|err| format!("settings: {err}"))?;
+
+        let outputs = S3OutputConfig::from_json(required_section(obj, "outputs")?)
+            .map_err(|err| format!("outputs: {err}"))?;
+        outputs
+            .validate()
+            .map_err(|err| format!("outputs: {err}"))?;
+        let snmp = SnmpAgentConfig::from_json(required_section(obj, "snmp")?)
+            .map_err(|err| format!("snmp: {err}"))?;
+        let oids = OidMap::from_json(required_section(obj, "oids")?)
+            .map_err(|err| format!("oids: {err}"))?;
+
+        Ok(Self {
+            channels,
+            outputs,
+            snmp,
+            oids,
+            sources,
+            programs,
+            schedules,
+            next_schedule_id,
+            settings,
+            state_path: None,
+        })
+    }
+
+    /// Persist the state document to `state_path` (no-op when in-memory only).
+    /// The write is atomic: a temporary file in the same directory is written,
+    /// synced and renamed over the target.
+    pub fn save(&self) -> Result<(), String> {
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        let mut text = serde_json::to_string_pretty(&self.to_persist_json())
+            .map_err(|err| format!("cannot serialize state: {err}"))?;
+        text.push('\n');
+        atomic_write(path, text.as_bytes())
+    }
+
+    /// Run due schedules at `now_ms`: for every not-yet-fired schedule whose
+    /// `start_ms <= now_ms`, if its channel exists and is `Waiting`, start the
+    /// channel, mark the schedule fired and record the channel id. Channels in
+    /// any other state are skipped and their schedules stay unfired.
+    ///
+    /// Returns the ids of channels actually started, in schedule order.
+    pub fn tick_schedules(&mut self, now_ms: u64) -> Vec<u32> {
+        let mut started = Vec::new();
+        let due: Vec<usize> = self
+            .schedules
+            .iter()
+            .enumerate()
+            .filter(|(_, schedule)| !schedule.fired && schedule.start_ms <= now_ms)
+            .map(|(index, _)| index)
+            .collect();
+        for index in due {
+            let channel_id = self.schedules[index].channel_id;
+            let waiting = self
+                .channels
+                .get(channel_id)
+                .is_some_and(|channel| channel.state == ChannelState::Waiting);
+            if !waiting {
+                continue;
+            }
+            if self.channels.start(channel_id).is_ok() {
+                self.schedules[index].fired = true;
+                started.push(channel_id);
+            }
+        }
+        started
+    }
+}
+
+fn required_section<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Value, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("field '{key}' is required"))
+}
+
+/// Write `bytes` to `path` via a sibling temporary file and rename, creating
+/// missing parent directories. On failure the temporary file is removed and
+/// any existing target file is left intact.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ocstream-state.json".into());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let temp_name = format!(".{file_name}.tmp-{}-{stamp}", std::process::id());
+    let temp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&temp_name),
+        _ => PathBuf::from(&temp_name),
+    };
+
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let mut last_error = None;
+        for attempt in 0..5 {
+            match fs::rename(&temp_path, path) {
+                Ok(()) => return Ok(()),
+                // Windows can briefly deny replacement while another handle
+                // (indexer, antivirus) is inspecting the target.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_error = Some(err);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("rename failed")))
+    })();
+
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 /// Route one JSON API request and return `(HTTP status, JSON body)`.
@@ -101,7 +387,51 @@ impl AppState {
 /// accepts standard uppercase tokens. Static Web GUI routes (`/`, `/ui/app.js`,
 /// `/ui/style.css`) are served by [`route_http`]; this function only produces
 /// JSON and reports them as `404`.
+///
+/// When the state is bound to a state file, every successful mutating request
+/// (`POST`/`PUT`/`DELETE`, excluding `/api/command` which persists inside the
+/// protocol handler and asset routes which only touch files) is saved
+/// atomically. If that save fails, the in-memory state is rolled back to its
+/// pre-request snapshot and the response is `500 {"error": "state save failed: ..."}`.
 pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16, Value) {
+    let path_only = path.split('?').next().unwrap_or(path);
+    let parts: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    let method_upper = method.to_ascii_uppercase();
+    let is_mutating_method = matches!(method_upper.as_str(), "POST" | "PUT" | "DELETE");
+    let is_command = matches!((method_upper.as_str(), parts.as_slice()), ("POST", ["api", "command"]));
+    if !is_mutating_method || is_command {
+        return route_inner(state, method, path, body);
+    }
+    let is_asset_route = matches!(parts.as_slice(), ["api", "assets"] | ["api", "assets", _]);
+    let is_tick = matches!(
+        (method_upper.as_str(), parts.as_slice()),
+        ("POST", ["api", "schedules", "tick"])
+    );
+
+    // Only pay for a rollback snapshot when the request can actually persist.
+    let backup = state.state_path().map(|_| state.clone());
+    let (status, value) = route_inner(state, method, path, body);
+    let success = (200..300).contains(&status);
+    let mutated = if is_tick {
+        value
+            .get("started")
+            .and_then(Value::as_array)
+            .is_some_and(|started| !started.is_empty())
+    } else {
+        true
+    };
+    if success && mutated && !is_asset_route {
+        if let Err(err) = state.save() {
+            if let Some(backup) = backup {
+                *state = backup;
+            }
+            return (500, json!({ "error": format!("state save failed: {err}") }));
+        }
+    }
+    (status, value)
+}
+
+fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16, Value) {
     let path_only = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path_only.trim_matches('/').split('/').collect();
     let method_upper = method.to_ascii_uppercase();
@@ -142,6 +472,7 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
         ("DELETE", ["api", "assets", name]) => delete_asset_route(name),
         ("GET", ["api", "schedules"]) => (200, schedules_json(state)),
         ("POST", ["api", "schedules"]) => create_schedule(state, body),
+        ("POST", ["api", "schedules", "tick"]) => tick_schedules_route(state, body),
         ("DELETE", ["api", "schedules", id]) => remove_schedule(state, id),
         ("GET", ["api", "settings"]) => (200, json!({ "settings": state.settings })),
         ("POST", ["api", "settings"]) => update_settings(state, body),
@@ -186,6 +517,7 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "programs"]
             | ["api", "assets"]
             | ["api", "schedules"]
+            | ["api", "schedules", "tick"]
             | ["api", "settings"]
             | ["api", "outputs", "config"]
             | ["api", "config", "import"]
@@ -759,10 +1091,51 @@ fn create_schedule(state: &mut AppState, body: &str) -> (u16, Value) {
         channel_id,
         start_ms,
         note,
+        fired: false,
     };
     let value = schedule.to_json();
     state.schedules.push(schedule);
     (201, json!({ "ok": true, "id": id, "schedule": value }))
+}
+
+/// `POST /api/schedules/tick`: run the schedule executor at `now_ms` (defaults
+/// to the current wall clock when the body is empty or omits `now_ms`). Returns
+/// the ids of channels started by this tick.
+fn tick_schedules_route(state: &mut AppState, body: &str) -> (u16, Value) {
+    if body.trim().is_empty() {
+        let now_ms = now_epoch_ms();
+        let started = state.tick_schedules(now_ms);
+        return (
+            200,
+            json!({ "ok": true, "now_ms": now_ms, "started": started }),
+        );
+    }
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let now_ms = match obj.get("now_ms") {
+        None | Some(Value::Null) => now_epoch_ms(),
+        Some(value) => {
+            let parsed = store::parse_start_ms(value).ok().or_else(|| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .and_then(|text| text.parse::<u64>().ok())
+            });
+            match parsed {
+                Some(now_ms) => now_ms,
+                None => {
+                    return (
+                        400,
+                        json!({ "error": "field 'now_ms' must be a non-negative integer" }),
+                    )
+                }
+            }
+        }
+    };
+    let started = state.tick_schedules(now_ms);
+    (200, json!({ "ok": true, "now_ms": now_ms, "started": started }))
 }
 
 fn remove_schedule(state: &mut AppState, id_text: &str) -> (u16, Value) {
@@ -962,11 +1335,22 @@ fn import_config(state: &mut AppState, body: &str) -> (u16, Value) {
                     )
                 }
             };
+            let fired = match entry.get("fired") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => {
+                    return (
+                        400,
+                        json!({ "error": format!("schedules[{index}]: field 'fired' must be a boolean") }),
+                    )
+                }
+            };
             schedules.push(ScheduledChannel {
                 id: (index as u32).saturating_add(1),
                 channel_id,
                 start_ms,
                 note,
+                fired,
             });
         }
         next.next_schedule_id = (schedules.len() as u32).saturating_add(1);
@@ -1054,15 +1438,33 @@ enum RequestError {
 
 /// Serve requests sequentially on `listener`, preserving `state` across
 /// connections. One request is handled per connection.
+///
+/// The listener runs non-blocking: each accept-loop iteration first runs
+/// [`AppState::tick_schedules`] at the current epoch time (persisting the state
+/// when a scheduled channel started), then accepts a pending connection or
+/// sleeps for [`SERVE_POLL_INTERVAL`] before polling again. Accepted streams are
+/// switched back to blocking mode before handling.
 pub fn serve(state: &mut AppState, listener: TcpListener) -> io::Result<()> {
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => handle_connection(stream, state),
+    listener.set_nonblocking(true)?;
+    loop {
+        let started = state.tick_schedules(now_epoch_ms());
+        if !started.is_empty() {
+            if let Err(err) = state.save() {
+                eprintln!("ocstream: failed to save state after scheduled channel start: {err}");
+            }
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                handle_connection(stream, state);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(SERVE_POLL_INTERVAL);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
-    Ok(())
 }
 
 /// Handle exactly one HTTP/1.1 request on `stream`, write one JSON response and
@@ -2559,5 +2961,512 @@ mod tests {
 
     fn as_deploy_mode() -> crate::outputs::OutputMode {
         crate::outputs::OutputMode::Deploy
+    }
+
+    /* --------------------------------------------------------------------- */
+    /* State persistence and schedule executor                               */
+    /* --------------------------------------------------------------------- */
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ocstream-{tag}-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn state_persistence_round_trip_through_routes_and_protocol() {
+        let root = temp_test_dir("persist");
+        let path = root.join("nested").join("ocstream-state.json");
+        let _ = fs::remove_dir_all(&root);
+
+        // Missing file: fresh defaults bound to the path, nothing written yet.
+        let mut state = AppState::load_or_new(&path).unwrap();
+        assert_eq!(state.state_path(), Some(path.as_path()));
+        assert!(!path.exists());
+
+        // Channels (create, update, lifecycle), sources, programs, schedules,
+        // settings, outputs.
+        let (status, _) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio A","source":"sdi://1","description":"Main","captioning":true,"package":"pkg"}"#,
+        );
+        assert_eq!(status, 201);
+        let (status, _) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio B","source":"rtmp://example.test/live"}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(route(&mut state, "PUT", "/api/channels/1", r#"{"description":"Updated","program":"News"}"#).0, 200);
+        assert_eq!(route(&mut state, "POST", "/api/channels/2/start", "").0, 200);
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/sources",
+                r#"{"name":"Cam 1","kind":"sdi","url":"sdi://1","config":{"channel":1}}"#,
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/programs",
+                r#"{"name":"News","description":"Evening","renditions":["1080p","720p"]}"#,
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/schedules",
+                r#"{"channel_id":1,"start_ms":1700000000000,"note":"Opening"}"#,
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/settings",
+                r#"{"network":{"ws_port":9001},"thumbnails":{"width":640}}"#,
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "PUT",
+                "/api/outputs/config",
+                r#"{"endpoint":"http://127.0.0.1:9001","bucket":"persist-bucket","access_key":"ak","secret_key":"sk","mode":"deploy"}"#,
+            )
+            .0,
+            200
+        );
+        // Protocol command mutations are persisted as well.
+        let (status, reply) = route(
+            &mut state,
+            "POST",
+            "/api/command",
+            r#"{"command":"AddSource","identifier":"p1","data":{"name":"WS Cam","kind":"NDI","url":"ndi://x"}}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(reply["data"]["value"], "2");
+
+        // Failing requests (400/404/409) never rewrite the state file.
+        let (status, _) = route(&mut state, "POST", "/api/channels", r#"{"name":"","source":"x"}"#);
+        assert_eq!(status, 400);
+        assert_eq!(route(&mut state, "POST", "/api/channels/2/start", "").0, 409);
+
+        let snapshot = state.to_persist_json();
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, snapshot);
+
+        // Parent directories were created and the only file is the target
+        // (the atomic temp file was renamed away).
+        let entries: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["ocstream-state.json".to_string()]);
+
+        // Load into a fresh state: identical document and identical API views.
+        let mut loaded = AppState::load_or_new(&path).unwrap();
+        assert_eq!(loaded.state_path(), Some(path.as_path()));
+        assert_eq!(loaded.to_persist_json(), snapshot);
+        assert_eq!(loaded.channels.list().len(), 2);
+        assert_eq!(loaded.sources.len(), 2);
+        assert_eq!(loaded.programs.len(), 1);
+        assert_eq!(loaded.schedules.len(), 1);
+        assert_eq!(loaded.next_schedule_id, 2);
+        assert_eq!(loaded.settings["network"]["ws_port"], 9001);
+        assert_eq!(loaded.outputs.bucket, "persist-bucket");
+        assert_eq!(loaded.outputs.mode, crate::outputs::OutputMode::Deploy);
+        let channel_b = loaded.channels.get(2).unwrap();
+        assert_eq!(channel_b.state, ChannelState::Recording);
+        assert!(channel_b.workers.all());
+        assert_eq!(loaded.channels.get(1).unwrap().description, "Updated");
+        assert_eq!(loaded.channels.get(1).unwrap().program, "News");
+
+        for (route_path, method) in [
+            ("/api/channels", "GET"),
+            ("/api/sources", "GET"),
+            ("/api/programs", "GET"),
+            ("/api/schedules", "GET"),
+            ("/api/settings", "GET"),
+            ("/api/outputs/config", "GET"),
+            ("/api/snmp", "GET"),
+        ] {
+            let (status_a, body_a) = route(&mut state, method, route_path, "");
+            let (status_b, body_b) = route(&mut loaded, method, route_path, "");
+            assert_eq!(status_a, 200, "{route_path}");
+            assert_eq!(status_b, 200, "{route_path}");
+            assert_eq!(body_a, body_b, "{route_path} after reload");
+        }
+
+        // A scheduled tick persists fired state and the channel transition.
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/channels",
+                r#"{"name":"Studio C","source":"sdi://3"}"#,
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/schedules",
+                r#"{"channel_id":3,"start_ms":5,"note":"Tick"}"#,
+            )
+            .0,
+            201
+        );
+        let (status, value) = route(&mut state, "POST", "/api/schedules/tick", r#"{"now_ms":5}"#);
+        assert_eq!(status, 200);
+        assert_eq!(value["started"], json!([3]));
+        let reloaded = AppState::load_or_new(&path).unwrap();
+        assert_eq!(reloaded.next_schedule_id, 3);
+        assert_eq!(reloaded.channels.get(3).unwrap().state, ChannelState::Recording);
+        assert!(reloaded.channels.get(3).unwrap().workers.all());
+        let schedule_two = reloaded.schedules.iter().find(|s| s.id == 2).unwrap();
+        assert_eq!(schedule_two.channel_id, 3);
+        assert!(schedule_two.fired);
+        assert_eq!(reloaded.to_persist_json(), state.to_persist_json());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_state_is_rejected_without_overwrite_and_unknown_fields_are_ignored() {
+        let root = temp_test_dir("corrupt");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.json");
+
+        // Malformed JSON.
+        fs::write(&path, "{ not json").unwrap();
+        let err = AppState::load_or_new(&path).unwrap_err();
+        assert!(err.contains("not valid JSON"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+
+        // Valid JSON, invalid state shape.
+        let bad = r#"{"format_version":1,"channels":5}"#;
+        fs::write(&path, bad).unwrap();
+        let err = AppState::load_or_new(&path).unwrap_err();
+        assert!(err.contains("channels"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+
+        // Valid snapshot with unknown top-level and nested fields loads fine.
+        let mut doc = AppState::new().to_persist_json();
+        doc.as_object_mut().unwrap().insert("future_field".into(), json!(true));
+        doc["channels"]
+            .as_object_mut()
+            .unwrap()
+            .insert("future_nested".into(), json!({"x": 1}));
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        let loaded = AppState::load_or_new(&path).unwrap();
+        assert_eq!(loaded.to_persist_json(), AppState::new().to_persist_json());
+
+        // A schedule referencing a missing channel is rejected.
+        let mut dangling = AppState::new().to_persist_json();
+        dangling["schedules"] = json!([{"id":1,"channel_id":42,"start_ms":1,"note":null,"fired":false}]);
+        fs::write(&path, serde_json::to_string(&dangling).unwrap()).unwrap();
+        let err = AppState::load_or_new(&path).unwrap_err();
+        assert!(err.contains("channel 42 not found"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_state_save_rolls_back_in_memory_mutation() {
+        let root = temp_test_dir("rollback");
+        fs::create_dir_all(&root).unwrap();
+        // Point the state path at a directory so the atomic rename must fail.
+        let blocked = root.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        let mut state = AppState::new().with_state_path(&blocked);
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Should Roll Back","source":"sdi://1"}"#,
+        );
+        assert_eq!(status, 500);
+        assert!(value["error"].as_str().unwrap().contains("state save failed"));
+        assert!(state.channels.list().is_empty());
+
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/command",
+            r#"{"command":"AddSource","identifier":"r1","data":{"name":"Rollback Cam","kind":"SDI"}}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["identifier"], "r1");
+        assert!(value["data"]["Description"]
+            .as_str()
+            .unwrap()
+            .contains("state save failed"));
+        assert!(state.sources.is_empty());
+
+        // No temporary file is left behind next to the target.
+        let entries: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["blocked".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_path_env_override_changes_default_path() {
+        let custom = temp_test_dir("env").join("custom-state.json");
+        let previous = std::env::var_os(STATE_PATH_ENV);
+        std::env::set_var(STATE_PATH_ENV, &custom);
+        assert_eq!(AppState::default_state_path(), custom);
+        std::env::remove_var(STATE_PATH_ENV);
+        assert_eq!(
+            AppState::default_state_path(),
+            PathBuf::from(DEFAULT_STATE_PATH)
+        );
+        // Empty override is ignored and falls back to the default.
+        std::env::set_var(STATE_PATH_ENV, "");
+        assert_eq!(
+            AppState::default_state_path(),
+            PathBuf::from(DEFAULT_STATE_PATH)
+        );
+        match previous {
+            Some(value) => std::env::set_var(STATE_PATH_ENV, value),
+            None => std::env::remove_var(STATE_PATH_ENV),
+        }
+    }
+
+    #[test]
+    fn tick_schedules_fires_due_waiting_channels_once_and_skips_others() {
+        let mut state = AppState::new();
+        for (name, source) in [
+            ("Studio A", "sdi://1"),
+            ("Studio B", "sdi://2"),
+            ("Studio C", "sdi://3"),
+        ] {
+            let (status, _) = route(
+                &mut state,
+                "POST",
+                "/api/channels",
+                &json!({"name": name, "source": source}).to_string(),
+            );
+            assert_eq!(status, 201);
+        }
+        // Channel 2 is already Recording before any schedule is due.
+        assert_eq!(route(&mut state, "POST", "/api/channels/2/start", "").0, 200);
+        for (channel_id, start_ms, note) in [
+            (1, 1000u64, "due"),
+            (1, 5000, "future for recording channel"),
+            (2, 1000, "recording channel skipped"),
+            (3, 2000, "due later"),
+        ] {
+            let (status, _) = route(
+                &mut state,
+                "POST",
+                "/api/schedules",
+                &json!({"channel_id": channel_id, "start_ms": start_ms, "note": note}).to_string(),
+            );
+            assert_eq!(status, 201);
+        }
+
+        assert!(state.tick_schedules(999).is_empty());
+        assert_eq!(state.channels.get(1).unwrap().state, ChannelState::Waiting);
+
+        assert_eq!(state.tick_schedules(1000), vec![1]);
+        let channel_a = state.channels.get(1).unwrap();
+        assert_eq!(channel_a.state, ChannelState::Recording);
+        assert!(channel_a.workers.all());
+        assert!(state.schedules[0].fired);
+        assert!(!state.schedules[1].fired);
+        assert!(!state.schedules[2].fired, "recording channel schedule stays unfired");
+        assert!(!state.schedules[3].fired);
+        assert_eq!(state.channels.get(2).unwrap().state, ChannelState::Recording);
+        assert_eq!(state.channels.get(3).unwrap().state, ChannelState::Waiting);
+
+        // No double-fire: the fired schedule and the recording channel are not restarted.
+        assert!(state.tick_schedules(1000).is_empty());
+        assert_eq!(state.channels.get(1).unwrap().state, ChannelState::Recording);
+
+        assert_eq!(state.tick_schedules(2000), vec![3]);
+        assert_eq!(state.channels.get(3).unwrap().state, ChannelState::Recording);
+        assert!(state.schedules[3].fired);
+
+        // Future schedule for channel 1 is due at 5000, but channel 1 is no longer Waiting.
+        assert!(state.tick_schedules(5000).is_empty());
+        assert!(state.tick_schedules(6000).is_empty());
+        assert!(!state.schedules[1].fired);
+        assert_eq!(state.channels.get(1).unwrap().state, ChannelState::Recording);
+
+        // Two due schedules for the same Waiting channel start it only once.
+        let (status, _) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio D","source":"sdi://4"}"#,
+        );
+        assert_eq!(status, 201);
+        for start_ms in [7000u64, 7000] {
+            let (status, _) = route(
+                &mut state,
+                "POST",
+                "/api/schedules",
+                &json!({"channel_id": 4, "start_ms": start_ms}).to_string(),
+            );
+            assert_eq!(status, 201);
+        }
+        assert_eq!(state.tick_schedules(7000), vec![4]);
+        assert_eq!(state.channels.get(4).unwrap().state, ChannelState::Recording);
+        assert!(state.schedules[4].fired);
+        assert!(!state.schedules[5].fired);
+        assert!(state.tick_schedules(7000).is_empty());
+    }
+
+    #[test]
+    fn schedules_tick_route_accepts_optional_now_ms_and_is_listed_as_known_path() {
+        let mut state = AppState::new();
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/channels",
+                r#"{"name":"Tick Studio","source":"sdi://1"}"#,
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/schedules",
+                r#"{"channel_id":1,"start_ms":7000}"#,
+            )
+            .0,
+            201
+        );
+
+        let (status, value) = route(&mut state, "POST", "/api/schedules/tick", r#"{"now_ms":6999}"#);
+        assert_eq!(status, 200);
+        assert_eq!(value["started"], json!([]));
+        assert_eq!(value["now_ms"], 6999);
+
+        let (status, value) = route(&mut state, "POST", "/api/schedules/tick", r#"{"now_ms":"7000"}"#);
+        assert_eq!(status, 200);
+        assert_eq!(value["now_ms"], 7000);
+        assert_eq!(value["started"], json!([1]));
+
+        // Repeat tick: already fired, nothing starts.
+        let (status, value) = route(&mut state, "POST", "/api/schedules/tick", r#"{"now_ms":7000}"#);
+        assert_eq!(status, 200);
+        assert_eq!(value["started"], json!([]));
+
+        // Empty body / missing now_ms uses the current epoch milliseconds.
+        let (status, value) = route(&mut state, "POST", "/api/schedules/tick", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["ok"], true);
+        assert!(value["now_ms"].as_u64().unwrap() > 1_600_000_000_000);
+        assert_eq!(value["started"], json!([]));
+        let (status, value) = route(&mut state, "POST", "/api/schedules/tick", "{}");
+        assert_eq!(status, 200);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["started"], json!([]));
+
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"now_ms":-1}"#,
+            r#"{"now_ms":"soon"}"#,
+            r#"{"now_ms":1.5}"#,
+            r#"{"now_ms":null,"extra":1}"#,
+        ] {
+            let (status, _) = route(&mut state, "POST", "/api/schedules/tick", bad);
+            if bad.contains("null") {
+                assert_eq!(status, 200, "null now_ms falls back to current time: {bad:?}");
+            } else {
+                assert_eq!(status, 400, "bad tick body {bad:?}");
+            }
+        }
+
+        assert_eq!(route(&mut state, "GET", "/api/schedules/tick", "").0, 405);
+        let (_, value) = route(&mut state, "GET", "/api/schedules", "");
+        assert_eq!(value["schedules"][0]["fired"], true);
+    }
+
+    #[test]
+    fn serve_loop_fires_due_schedules_without_blocking_http() {
+        let mut state = AppState::new();
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/channels",
+                r#"{"name":"Loop Studio","source":"sdi://1"}"#,
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            route(
+                &mut state,
+                "POST",
+                "/api/schedules",
+                r#"{"channel_id":1,"start_ms":1,"note":"fire in serve loop"}"#,
+            )
+            .0,
+            201
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve(&mut state, listener);
+        });
+
+        // Poll over real HTTP until the non-blocking serve loop has ticked the
+        // due schedule (bounded wait so a regression fails instead of hanging).
+        let mut fired = false;
+        let mut last_body = Value::Null;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            let raw = send_raw(
+                addr,
+                &[b"GET /api/channels HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"],
+            );
+            let (status, value) = parse_response(&raw);
+            assert_eq!(status, 200);
+            if value["channels"][0]["state"] == "Recording" {
+                fired = true;
+                last_body = value;
+                break;
+            }
+        }
+        assert!(fired, "serve loop did not fire the due schedule: {last_body}");
+        assert_eq!(last_body["channels"][0]["workers"]["program"], true);
+        assert_eq!(last_body["channels"][0]["workers"]["encode"], true);
+        assert_eq!(last_body["channels"][0]["workers"]["preview"], true);
     }
 }

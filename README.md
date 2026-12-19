@@ -26,7 +26,7 @@ branding is reported.
 
 ## Current scope
 
-This is the initial in-memory product slice:
+This is the standalone product slice (state-file persistence, no real media processes yet):
 
 - [x] Product, service, install, specification and shared persistence-role identity (`identity.rs`)
 - [x] Channel state machine, worker spawn/exit model, in-memory channel manager and worker
@@ -45,15 +45,23 @@ This is the initial in-memory product slice:
       programs, assets, schedules and channels, editable Packages/outputs configuration,
       seven-tab editable Settings, real configuration import/export, real asset upload and
       real `POST /api/command` Protocol Console
+- [x] Restart persistence: full `AppState` (channels incl. state/workers, sources, programs,
+      schedules incl. `fired` + `next_schedule_id`, settings, outputs, SNMP, OIDs; not asset bytes)
+      serialized to `./data/ocstream-state.json` (override: `OCSTREAM_STATE_PATH`), loaded on
+      startup via `AppState::load_or_new`, saved atomically after every successful mutating HTTP
+      route and protocol command with in-memory rollback + `500` on save failure
+- [x] Schedule executor: `AppState::tick_schedules(now_ms)` starts due `Waiting` channels once
+      (`fired`), runs inside the non-blocking 200 ms `serve` loop, and is exposed deterministically
+      as `POST /api/schedules/tick`
 - [x] CLI: `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>` (`main.rs`)
 - [x] Unit, HTTP TCP round-trip, WebSocket and CLI integration tests
 
 Not in this slice: real media capture/encode/preview processes, gRPC, a Windows service/MSI
-installer, restart persistence, S3 network transfer, SNMP packet processing, authentication/TLS,
-and loading a generated config into `serve`. `serve` starts with built-in defaults and bind
-loopback only; uploaded assets are decoded and written to `data/assets/` on disk, while all other
-stores are in memory and reset on restart. The standalone WebSocket command listener is started
-separately with `serve-ws <port>`.
+installer, S3 network transfer, SNMP packet processing, authentication/TLS, and loading a
+generated `gen-config` document into `serve`. `serve` and `serve-ws` load the JSON state file and
+bind loopback only; uploaded assets are decoded and written to `data/assets/` on disk as separate
+files (their bytes are not stored in the state JSON). The standalone WebSocket command listener
+is started separately with `serve-ws <port>`.
 
 ## Build and run
 
@@ -73,11 +81,19 @@ ocstream gen-config ocstream.json
 With Cargo, use `cargo run -- version`, `cargo run -- serve 8080`, or
 `cargo run -- gen-config ocstream.json`.
 
-- `serve <port>` binds `127.0.0.1:<port>` (port `1..=65535`) and serves the JSON API and the Web
-  GUI (`http://127.0.0.1:<port>/`) until interrupted.
-- `gen-config <path>` writes a pretty-printed JSON document with `product`, `outputs`, `snmp` and
-  `snmp_oids` sections. It uses the same defaults as `AppState::new()` and exits with code 74 if
-  the file cannot be written.
+- `serve <port>` loads the state file, binds `127.0.0.1:<port>` (port `1..=65535`) and serves the
+  JSON API and the Web GUI (`http://127.0.0.1:<port>/`) until interrupted. The startup line on
+  stderr includes the state file path, e.g.
+  `ocstream: HTTP API listening on http://127.0.0.1:8080 (state file: ./data/ocstream-state.json; Ctrl+C to stop)`.
+  If the state file exists but is corrupt/invalid, `serve` prints `ocstream: cannot load state ...`
+  and exits with code `1` without binding or overwriting the file.
+- The state path is `./data/ocstream-state.json` relative to the working directory by default,
+  overridable with the environment variable `OCSTREAM_STATE_PATH` (an empty value falls back to the
+  default). Missing parent directories are created on save. `serve-ws` uses and prints the same
+  state file. See [State persistence and schedule executor](#state-persistence-and-schedule-executor).
+- `gen-config <path>` is unchanged: it writes a pretty-printed JSON document with `product`,
+  `outputs`, `snmp` and `snmp_oids` sections. It uses the same defaults as `AppState::new()` and
+  exits with code 74 if the file cannot be written. Its output is not the state-file format.
 
 ## HTTP API
 
@@ -108,8 +124,9 @@ and return HTML, JavaScript and CSS instead.
 | GET | `/api/assets` | – | 200 | `{"assets":[{"name":"...","size":N}]}` |
 | POST | `/api/assets` | `{"name":"logo.png","content_base64":"..."}` | 201 | `{"ok":true,"asset":{"name":"logo.png","size":N}}` |
 | DELETE | `/api/assets/{name}` | – | 200 | `{"ok":true,"name":"logo.png"}` |
-| GET | `/api/schedules` | – | 200 | `{"schedules":[{"id","channel_id","start_ms","note"}]}` |
-| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"..."}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` |
+| GET | `/api/schedules` | – | 200 | `{"schedules":[{"id","channel_id","start_ms","note","fired"}]}` |
+| POST | `/api/schedules` | `{"channel_id":1,"start_ms":1700000000000,"note":"..."}` | 201 | `{"ok":true,"id":1,"schedule":{...}}` (new schedule has `"fired":false`) |
+| POST | `/api/schedules/tick` | optional `{"now_ms":1700000000000}` (empty body/`null`/omitted = current epoch ms) | 200 | `{"ok":true,"now_ms":N,"started":[channel ids]}` |
 | DELETE | `/api/schedules/{id}` | – | 200 | `{"ok":true,"id":1,"removed":{...}}` |
 | GET | `/api/settings` | – | 200 | `{"settings":{...seven tab objects...}}` |
 | POST | `/api/settings` | partial (or `{"settings":{...}}`) settings patch | 200 | `{"ok":true,"settings":{...}}` |
@@ -161,8 +178,9 @@ a partial update using the same field names (plus `name`/`source`, which must st
 Source objects are `{"id","name","kind","url","config"}` with `kind` one of `SDI`, `TS`,
 `RTMP`, `SRT`, `NDI`, `ST2110` (normalized to uppercase). Program objects are
 `{"id","name","description","renditions"}` where `renditions` is a JSON array. Schedule objects
-are `{"id","channel_id","start_ms","note"}`; `start_ms` is epoch milliseconds and `channel_id`
-must refer to an existing channel. Settings expose seven objects (`network`,
+are `{"id","channel_id","start_ms","note","fired"}`; `start_ms` is epoch milliseconds and
+`channel_id` must refer to an existing channel. `fired` becomes `true` once the schedule executor
+has started the channel for that schedule and is persisted in the state file. Settings expose seven objects (`network`,
 `external_resources`, `notifications`, `thumbnails`, `social_accounts`, `audio_descriptions`,
 `advanced`) with defaults; `POST /api/settings` merges fields one level deep per section and
 validates the merged document. `PUT/POST /api/outputs/config` validates through `outputs.rs`
@@ -185,7 +203,7 @@ Error responses use `{"error":"..."}`:
 | 405 | Known route called with the wrong method |
 | 409 | Illegal channel state transition (for example starting a `Recording` channel) |
 | 413 | Declared body exceeds 8 MiB, request headers exceed 64 KiB, or a decoded asset exceeds 5 MiB |
-| 500 | Storage/runtime failure such as an asset write error |
+| 500 | Storage/runtime failure such as an asset write error or a state-file save failure (`{"error":"state save failed: ..."}`; the in-memory mutation is rolled back) |
 
 Example session with PowerShell:
 
@@ -199,6 +217,45 @@ Invoke-RestMethod "$base/api/workers"
 Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/stop"
 Invoke-RestMethod -Method Post -Uri "$base/api/channels/$($created.id)/complete"
 ```
+
+## State persistence and schedule executor
+
+- **State file:** one JSON document with `format_version: 1` and sections `channels`
+  (`{"next_id","items"}`, each item the channel JSON including `state` and `workers`), `sources`
+  and `programs` (same `next_id`/`items` shape), `schedules` (with `fired`), `next_schedule_id`,
+  `settings`, `outputs`, `snmp` and `oids`. Asset bytes/files are not included.
+- **Load:** `AppState::load_or_new(path)` returns fresh defaults bound to `path` if the file is
+  missing. An unreadable file, malformed JSON, unsupported `format_version`, wrong field types,
+  duplicate ids, a schedule referencing a missing channel, invalid settings or invalid outputs make
+  it return an error; the CLI prints the error and exits `1` before binding and never rewrites the
+  corrupt file. Unknown fields at any object level are ignored; a missing schedule `fired` reads as
+  `false`. Schedules, sources and programs keep their saved ids; `next_schedule_id` stays monotonic.
+- **Save:** after every successful (`2xx`) mutating HTTP request — channel create/update/start/
+  stop/complete, source/program/schedule create/update/delete, settings, outputs, config import,
+  and a tick that started at least one channel — and after every successful mutating protocol
+  command (`Add`/`Update`/`Remove` for Channel, Source, Program, Schedule, whether sent through
+  `POST /api/command` or either WebSocket server), the whole state is written atomically: create
+  parent directories, write `.<name>.tmp-<pid>-<nanos>` in the same directory, `sync_all`, rename
+  over the target (brief retries on Windows `PermissionDenied`); the temp file is removed on
+  failure. GET routes, assets routes (file-only) and rejected requests do not write the file.
+- **Rollback:** if a save fails, the pre-request state snapshot is restored and the HTTP route
+  returns `500 {"error":"state save failed: ..."}`; a protocol command returns its normal 200 reply
+  envelope with `data: {"Description":"state save failed: ..."}` after rolling back. (A scheduled
+  start inside the `serve` loop has no HTTP caller; a save failure there is logged to stderr.)
+- **`AppState::tick_schedules(now_ms) -> Vec<u32>`:** for each schedule in order with `fired ==
+  false` and `start_ms <= now_ms`, if its channel is `Waiting`, start it (`Waiting -> Queued ->
+  Recording`, spawning program/encode/preview workers), mark the schedule `fired = true`, and
+  return the started channel id. Channels in any other state (e.g. `Recording`) are skipped and
+  their schedules stay unfired; fired schedules never fire again; two due schedules for the same
+  channel start it only once.
+- **`serve` loop:** the listener is switched to non-blocking. Every iteration calls
+  `tick_schedules(current epoch ms)` (saving when a channel started), then accepts one pending
+  connection and handles it in blocking mode, or sleeps 200 ms on `WouldBlock`. Schedules therefore
+  fire while the server is idle. `serve-ws` does not tick schedules.
+- **`POST /api/schedules/tick`:** deterministic trigger for tests and GUI refresh. Body is optional:
+  `{"now_ms": <non-negative integer>}` (numeric strings accepted; `null`/omitted/empty body use the
+  current epoch milliseconds). Returns `{"ok":true,"now_ms":N,"started":[...channel ids...]}`.
+  Invalid JSON or `now_ms` returns 400; `GET` returns 405.
 
 Server limits and safety: `std` only, single-threaded sequential connections, 64 KiB header cap,
 8 MiB request body cap (needed for base64 asset envelopes; decoded assets are capped at 5 MiB),
@@ -414,7 +471,19 @@ OIDs strictly beneath the configured base.
   the `POST /api/command` console and same-origin-only `fetchJson(...)` calls;
 - embedded-asset tests proving the UI references no external URLs, fonts, CDNs or `WebSocket`
   dialing (vanilla same-origin `fetch` only);
-- CLI integration tests for `version`, usage errors and `gen-config` output validation.
+- CLI integration tests for `version`, usage errors, `gen-config` output validation and `serve`
+  rejecting a corrupt state file (exit 1, file untouched);
+- state persistence tests: channel/source/program/schedule/settings/outputs mutations via routes
+  plus a protocol command save atomically (parent dirs created, no temp file left), reload into an
+  identical `AppState` JSON and identical API views, tick persistence of `fired`/`next_schedule_id`;
+  malformed/invalid state files rejected without overwrite; unknown fields ignored; save failure
+  rolls back in-memory changes and returns 500 / protocol error envelope; `OCSTREAM_STATE_PATH`
+  override and default path fallback;
+- schedule executor tests: `tick_schedules` boundary (not due/due/future), `Waiting` channel start
+  with workers, `fired` marking, no double-fire, recording channel skipped and left unfired, two
+  due schedules starting one channel once; `POST /api/schedules/tick` with numeric/string/omitted
+  `now_ms`, invalid bodies (400), GET (405); a real non-blocking `serve()` loop firing a due
+  schedule while answering HTTP.
 
 A live browser smoke test (Firefox via the DevTools MCP) was also run against a compiled `ocstream
 serve` instance: sign-in, source/program creation, channel dialog create, schedule quick-add and
@@ -444,3 +513,19 @@ The same handler is served over HTTP by `POST /api/command` and over the standal
 listener (`ocstream serve-ws <port>`, `src/ws.rs`). The Web GUI's Command Protocol Console sends
 real envelopes to `POST /api/command` and shows the returned reply frame; it does not open a
 WebSocket from the browser.
+
+## State persistence and schedule executor (2026-12-19)
+
+- `AppState` is persisted to `./data/ocstream-state.json` (override `OCSTREAM_STATE_PATH`) via
+  `AppState::load_or_new(path)` and `AppState::save()`; `serve`/`serve-ws` load it before binding,
+  print the state path in the startup line and exit `1` on a corrupt/invalid file without
+  overwriting it. Saves are atomic (sibling temp file + rename, parent dirs created) and run after
+  every successful mutating HTTP route (`POST`/`PUT`/`DELETE`, excluding file-only asset routes)
+  and every successful mutating protocol command; save failure rolls the in-memory state back and
+  returns `500 {"error":"state save failed: ..."}` (protocol: error envelope in 200 reply).
+  `AppState::new()` remains in-memory with no state path.
+- Schedules now carry `"fired"` (default `false`). `AppState::tick_schedules(now_ms)` starts due
+  `Waiting` channels once and marks their schedule fired; `serve` ticks it on a non-blocking listener
+  loop with a 200 ms idle sleep, and `POST /api/schedules/tick` (optional `{"now_ms":N}`) exposes
+  it deterministically, returning `{"ok":true,"now_ms":N,"started":[channel ids]}`.
+- `gen-config` is unchanged; its output is not the state-file format.

@@ -86,8 +86,69 @@ fn optional_data_bool(data: &Value, keys: &[&str]) -> Result<Option<bool>, Strin
     Ok(None)
 }
 
+/// Protocol commands that change `AppState` and therefore trigger a state-file
+/// save (when the state is bound to a state file).
+pub const MUTATING_COMMANDS: [&str; 11] = [
+    "AddChannel",
+    "UpdateChannel",
+    "RemoveChannel",
+    "AddSource",
+    "UpdateSource",
+    "RemoveSource",
+    "AddProgram",
+    "UpdateProgram",
+    "RemoveProgram",
+    "AddSchedule",
+    "RemoveSchedule",
+];
+
 /// Handle one incoming command text frame.
+///
+/// When the state is bound to a state file, a successful mutating command is
+/// saved atomically. If the save fails, the in-memory state is rolled back to
+/// the pre-command snapshot and the command's reply is replaced by an error
+/// envelope (`data.Description: "state save failed: ..."`).
 pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
+    let parsed: Option<Value> = serde_json::from_str(text).ok();
+    let command = parsed
+        .as_ref()
+        .and_then(|req| req.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let identifier = parsed
+        .as_ref()
+        .and_then(|req| req.get("identifier"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let persists = state.state_path().is_some() && MUTATING_COMMANDS.contains(&command.as_str());
+    let backup = if persists { Some(state.clone()) } else { None };
+    let replies = dispatch_command(state, text);
+    if persists {
+        let succeeded = !replies.is_empty()
+            && replies.iter().all(|reply| {
+                reply
+                    .get("data")
+                    .and_then(|data| data.get("Description"))
+                    .is_none()
+            });
+        if succeeded {
+            if let Err(err) = state.save() {
+                if let Some(backup) = backup {
+                    *state = backup;
+                }
+                return vec![error_reply(
+                    &command,
+                    &identifier,
+                    &format!("state save failed: {err}"),
+                )];
+            }
+        }
+    }
+    replies
+}
+
+fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
     let req: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => {
@@ -443,6 +504,7 @@ pub fn handle_command(state: &mut AppState, text: &str) -> Vec<Value> {
                 channel_id,
                 start_ms,
                 note,
+                fired: false,
             };
             let payload = schedule.to_json();
             state.schedules.push(schedule);

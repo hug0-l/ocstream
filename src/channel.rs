@@ -26,7 +26,7 @@
 
 use std::fmt;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// Channel lifecycle state. String form is PascalCase (`Waiting`, `Recording`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -365,6 +365,85 @@ impl Channel {
             "outputs": self.outputs,
         })
     }
+
+    /// Restore a channel from the JSON shape produced by [`Self::to_json`].
+    ///
+    /// Unknown fields are ignored; known fields with missing/invalid values are
+    /// rejected with a descriptive error. Used by state-file loading.
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "channel must be a JSON object".to_string())?;
+        let id = match obj.get("id") {
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| "channel.id must be a positive integer".to_string())?,
+            None => return Err("channel.id is required".into()),
+        };
+        let name = required_string(obj, "name", "channel")?;
+        let source = required_string(obj, "source", "channel")?;
+        if name.trim().is_empty() {
+            return Err("channel.name must not be empty".into());
+        }
+        if source.trim().is_empty() {
+            return Err("channel.source must not be empty".into());
+        }
+        let state = match obj.get("state") {
+            Some(Value::String(text)) => ChannelState::parse(text)
+                .ok_or_else(|| format!("channel.state is not recognized: '{text}'"))?,
+            Some(_) => return Err("channel.state must be a string".into()),
+            None => return Err("channel.state is required".into()),
+        };
+        let workers = match obj.get("workers") {
+            None | Some(Value::Null) => Workers::none(),
+            Some(Value::Object(workers)) => Workers {
+                program: optional_bool(workers, "program", "channel.workers")?,
+                encode: optional_bool(workers, "encode", "channel.workers")?,
+                preview: optional_bool(workers, "preview", "channel.workers")?,
+            },
+            Some(_) => return Err("channel.workers must be a JSON object".into()),
+        };
+        Ok(Self {
+            id,
+            name: name.trim().to_string(),
+            source: source.trim().to_string(),
+            state,
+            workers,
+            description: optional_string(obj, "description", "channel")?,
+            program: optional_string(obj, "program", "channel")?,
+            video_stream: optional_string(obj, "video_stream", "channel")?,
+            audio_stream: optional_string(obj, "audio_stream", "channel")?,
+            captioning: optional_bool(obj, "captioning", "channel")?,
+            package: optional_string(obj, "package", "channel")?,
+            outputs: optional_string(obj, "outputs", "channel")?,
+        })
+    }
+}
+
+fn required_string(obj: &Map<String, Value>, key: &str, context: &str) -> Result<String, String> {
+    match obj.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(format!("{context}.{key} must be a string")),
+        None => Err(format!("{context}.{key} is required")),
+    }
+}
+
+fn optional_string(obj: &Map<String, Value>, key: &str, context: &str) -> Result<String, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(format!("{context}.{key} must be a string")),
+    }
+}
+
+fn optional_bool(obj: &Map<String, Value>, key: &str, context: &str) -> Result<bool, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("{context}.{key} must be a boolean")),
+    }
 }
 
 /// In-memory channel collection providing `create`, `list`, `start`, `stop`,
@@ -514,6 +593,54 @@ impl ChannelManager {
 
     pub fn fail(&mut self, id: u32) -> Result<(), ChannelError> {
         self.get_mut(id)?.fail()
+    }
+
+    /// Persistable snapshot of the manager: `{"next_id": N, "items": [channel...]}`.
+    /// `next_id` is the last allocated id (0 before the first channel).
+    pub fn snapshot_json(&self) -> Value {
+        let items: Vec<Value> = self.channels.iter().map(Channel::to_json).collect();
+        json!({
+            "next_id": self.next_id,
+            "items": items,
+        })
+    }
+
+    /// Restore a manager from the shape produced by [`Self::snapshot_json`].
+    /// Unknown fields are ignored; ids must be positive and unique.
+    pub fn from_snapshot_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "channels must be a JSON object".to_string())?;
+        let items = match obj.get("items") {
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("channels.items must be an array".into()),
+            None => return Err("channels.items is required".into()),
+        };
+        let mut channels: Vec<Channel> = Vec::with_capacity(items.len());
+        let mut max_id: u32 = 0;
+        for (index, item) in items.iter().enumerate() {
+            let channel = Channel::from_json(item)
+                .map_err(|err| format!("channels.items[{index}]: {err}"))?;
+            if channels.iter().any(|existing| existing.id == channel.id) {
+                return Err(format!(
+                    "channels.items[{index}]: duplicate channel id {}",
+                    channel.id
+                ));
+            }
+            max_id = max_id.max(channel.id);
+            channels.push(channel);
+        }
+        let declared = match obj.get("next_id") {
+            None | Some(Value::Null) => max_id,
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "channels.next_id must be a non-negative integer".to_string())?,
+        };
+        Ok(Self {
+            channels,
+            next_id: declared.max(max_id),
+        })
     }
 
     /// Worker snapshot for `GET /api/workers`: one row per channel and worker

@@ -94,3 +94,45 @@ fn cli_gen_config_writes_valid_config_document() {
     assert!(oids.validate().is_ok());
     assert_eq!(oids, ocstream::OidMap::placeholder());
 }
+
+#[test]
+fn cli_serve_rejects_corrupt_state_file_without_overwriting_it() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ocstream-cli-corrupt-{}-{stamp}",
+        std::process::id()
+    ));
+    // Point the CLI at a nested state file via the env override: it must refuse
+    // to start on the corrupt file and leave it byte-for-byte unchanged.
+    let path = dir.join("nested").join("state.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let corrupt = "{ definitely not json";
+    fs::write(&path, corrupt).unwrap();
+
+    let output = ocstream()
+        .args(["serve", "1"])
+        .env("OCSTREAM_STATE_PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot load state"), "{stderr}");
+    assert!(stderr.contains("state.json"), "{stderr}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+
+    // A structurally invalid (but valid JSON) document is also rejected.
+    let bad = r#"{"format_version": 1, "channels": 5}"#;
+    fs::write(&path, bad).unwrap();
+    let output = ocstream()
+        .args(["serve", "1"])
+        .env("OCSTREAM_STATE_PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+
+    let _ = fs::remove_dir_all(&dir);
+}

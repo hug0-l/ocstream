@@ -30,6 +30,20 @@ fn cmd_serve(port_text: &str) -> ExitCode {
         }
     };
 
+    // Load persisted state before binding. A corrupt/invalid state file is a
+    // startup error (exit 1) and is left untouched on disk.
+    let state_path = AppState::default_state_path();
+    let mut state = match AppState::load_or_new(&state_path) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!(
+                "ocstream: cannot load state from {}: {err}",
+                state_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
         Err(err) => {
@@ -38,8 +52,10 @@ fn cmd_serve(port_text: &str) -> ExitCode {
         }
     };
 
-    eprintln!("ocstream: HTTP API listening on http://127.0.0.1:{port} (Ctrl+C to stop)");
-    let mut state = AppState::new();
+    eprintln!(
+        "ocstream: HTTP API listening on http://127.0.0.1:{port} (state file: {}; Ctrl+C to stop)",
+        state_path.display()
+    );
     if let Err(err) = http::serve(&mut state, listener) {
         eprintln!("ocstream: server stopped with error: {err}");
         return ExitCode::from(1);
@@ -55,6 +71,17 @@ fn cmd_serve_ws(port_text: &str) -> ExitCode {
             return ExitCode::from(64);
         }
     };
+    let state_path = AppState::default_state_path();
+    let state = match AppState::load_or_new(&state_path) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!(
+                "ocstream: cannot load state from {}: {err}",
+                state_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
         Err(err) => {
@@ -62,8 +89,11 @@ fn cmd_serve_ws(port_text: &str) -> ExitCode {
             return ExitCode::from(6);
         }
     };
-    eprintln!("ocstream: WebSocket command server listening on ws://127.0.0.1:{port} (Ctrl+C to stop)");
-    let state = Arc::new(Mutex::new(AppState::new()));
+    eprintln!(
+        "ocstream: WebSocket command server listening on ws://127.0.0.1:{port} (state file: {}; Ctrl+C to stop)",
+        state_path.display()
+    );
+    let state = Arc::new(Mutex::new(state));
     if let Err(err) = ws::serve_shared(state, listener) {
         eprintln!("ocstream: server stopped with error: {err}");
         return ExitCode::from(1);

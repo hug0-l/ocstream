@@ -15,9 +15,12 @@ Design boundaries for this slice:
 - **No hidden side effects in validation.** Output and SNMP validation only inspect strings.
 - **No outbound network.** The HTTP server listens on a caller-supplied `TcpListener`; the CLI binds
   loopback. Nothing in the crate connects to S3 or sends SNMP packets.
-- **In-memory state + on-disk assets.** Channels, sources, programs, schedules, settings, outputs
-  and SNMP configuration live in `AppState` with no restart persistence; uploaded assets are the
-  exception and are written under `data/assets/`. There is no Windows service host yet.
+- **JSON state file + on-disk assets.** Channels, sources, programs, schedules, settings, outputs
+  and SNMP/OID configuration live in `AppState` and are persisted as one JSON document
+  (`./data/ocstream-state.json` by default, overridable with `OCSTREAM_STATE_PATH`) with atomic
+  temp-file + rename saves after successful mutations. Uploaded assets are stored separately as
+  files under `data/assets/` and asset bytes are not part of the state document. There is no
+  Windows service host yet, and `serve` does not import the `gen-config` document.
 
 ## 2. Module map
 
@@ -25,12 +28,12 @@ Design boundaries for this slice:
 |---|---|---|
 | `src/lib.rs` | Crate root and re-exports | modules + common types |
 | `src/identity.rs` | Product/service/install/spec identity and shared persistence role | `PRODUCT_INFO`, `info()`, `version_string()`, `version_json()`, `PERSISTENCE_SERVICE` |
-| `src/channel.rs` | State machine, worker flags, channel operations/metadata, in-memory manager, worker snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelDetails`, `ChannelUpdate`, `ChannelManager`, `ChannelError` |
+| `src/channel.rs` | State machine, worker flags, channel operations/metadata, in-memory manager, worker snapshot, JSON restore/snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelDetails`, `ChannelUpdate`, `ChannelManager`, `ChannelError`, `Channel::from_json`, `ChannelManager::snapshot_json`, `ChannelManager::from_snapshot_json` |
 | `src/outputs.rs` | S3-compatible push/deploy output config shape and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
-| `src/store.rs` | Source/program stores, schedule model, seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/` | `SourceStore`, `ProgramStore`, `ScheduledChannel`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()` |
-| `src/http.rs` | `AppState`, routing (channels, sources, programs, assets, schedules, settings, outputs, import, command), HTTP/1.1 parser/writer, listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()` |
-| `src/protocol.rs` | Command protocol handlers for channels, sources, programs, schedules, settings/version/auth | `handle_command()` |
+| `src/store.rs` | Source/program stores, schedule model, seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
+| `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels, sources, programs, assets, schedules + tick, settings, outputs, import, command), schedule executor, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `default_state_path()`, `now_epoch_ms()` |
+| `src/protocol.rs` | Command protocol handlers for channels, sources, programs, schedules, settings/version/auth; save + rollback after mutating commands | `handle_command()`, `MUTATING_COMMANDS` |
 | `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
 | `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `gen-config <path>` |
@@ -52,9 +55,10 @@ main.rs ──> http.rs ──> channel.rs
 
 There is no runtime I/O in `identity`, `channel`, `outputs`, `snmp` or `ui`; `ui.rs` only embeds
 static text at compile time. File and socket I/O live in `main.rs`, `http.rs` and the asset helpers
-in `store.rs` (`data/assets/`). Stores other than assets are in memory and reset when the process
-exits; settings, outputs, sources, programs, schedules, channels and SNMP/OID configuration are not
-persisted to disk.
+in `store.rs` (`data/assets/`). Runtime state (channels, sources, programs, schedules incl. `fired`,
+`next_schedule_id`, settings, outputs, SNMP and OID configuration) is persisted by `http.rs` to a
+JSON state file; asset bytes are stored separately under `data/assets/` and are never embedded in
+the state document.
 
 ## 3. Identity (LV-ID-01, LV-SVC-01)
 
@@ -140,16 +144,72 @@ plus `active` and `total` counts.
 - `oids: OidMap` (`Default`: clean-room placeholder);
 - `sources: SourceStore`, `programs: ProgramStore` (empty, monotonic ids from 1);
 - `schedules: Vec<ScheduledChannel>` plus `next_schedule_id`;
-- `settings: Value` initialized with `store::default_settings()`.
+- `settings: Value` initialized with `store::default_settings()`;
+- `state_path: Option<PathBuf>` — `None` for an in-memory-only `AppState::new()`/`default()`;
+  `AppState::load_or_new(path)` and `with_state_path(path)` bind a state file. `state_path()` reads it.
 
 Assets are not held in memory; `GET/POST/DELETE /api/assets` operate on `data/assets/` through
 `store.rs` helpers.
 
-`route()` is a pure function over `(&mut AppState, method, path, body)` returning
-`(status, serde_json::Value)` for the JSON API, which makes every JSON route testable without
-sockets. `route_http()` is the full router used by `handle_connection()`: it resolves the embedded
+`route()` is the JSON API entry point over `(&mut AppState, method, path, body)` returning
+`(status, serde_json::Value)`. It wraps the pure `route_inner()` dispatch: for mutating methods
+(`POST`/`PUT`/`DELETE`, except `/api/command`, which persists inside the protocol handler, and
+`/api/assets*`, which only touch files), a successful (`2xx`) response triggers `state.save()`.
+On save failure the pre-request snapshot cloned before dispatch is restored and the result becomes
+`500 {"error":"state save failed: ..."}`. `POST /api/schedules/tick` only saves when at least one
+channel started. When `state_path` is `None` (plain `AppState::new()`), `save()` is a no-op and no
+files are touched, so unit tests and embedders stay in memory.
+
+`route_http()` is the full router used by `handle_connection()`: it resolves the embedded
 GUI asset paths first and otherwise delegates to `route()`, returning an `HttpResponse` whose body
 is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
+
+### 5.1.1 State persistence
+
+- **Path:** `AppState::default_state_path()` returns `$OCSTREAM_STATE_PATH` when set and non-empty,
+  otherwise `./data/ocstream-state.json` relative to the working directory (`DEFAULT_STATE_PATH`).
+- **Document:** `to_persist_json()` emits `format_version` (`1`), `channels`
+  (`{"next_id","items"}`), `sources` (`{"next_id","items"}`), `programs` (`{"next_id","items"}`),
+  `schedules` (`id`, `channel_id`, `start_ms`, `note`, `fired`), `next_schedule_id`, `settings`,
+  `outputs`, `snmp` and `oids`. It contains no asset bytes. `from_persist_json()` validates every
+  section: channels/stores parse their saved ids, states, workers and next ids (next id is at least
+  max existing id + 1 / max schedule id + 1); duplicate ids, schedules pointing at missing
+  channels, invalid settings, invalid outputs and unsupported `format_version` are rejected. Unknown
+  fields at any object level are ignored; a missing schedule `fired` defaults to `false`.
+- **Load:** `AppState::load_or_new(path)` returns defaults bound to `path` when the file does not
+  exist. An existing file is read and parsed; read errors, malformed JSON or invalid state return
+  `Err(String)` and the file is never modified. `serve`/`serve-ws` call this before binding and
+  exit `1` with an error line when loading fails.
+- **Save:** `save()` serializes pretty JSON with a trailing newline, creates missing parent
+  directories, writes a sibling temp file `.<name>.tmp-<pid>-<nanos>`, calls `sync_all`, and
+  renames it over the target (retrying `PermissionDenied` briefly on Windows). On failure the temp
+  file is removed and any previous target file remains intact. `None` state path is a no-op `Ok(())`.
+- **Mutation coverage:** channel create/update/start/stop/complete, source/program/schedule CRUD,
+  settings, outputs, config import, schedule tick that started a channel, and successful mutating
+  protocol commands (`MUTATING_COMMANDS` in `protocol.rs`: Add/Update/Remove for Channel, Source,
+  Program, Schedule). Protocol commands persist through `protocol::handle_command`, which clones a
+  backup when a path is bound, saves on success (reply without `data.Description`) and on failure
+  rolls back and returns an error envelope with `data.Description: "state save failed: ..."`.
+  This applies to `POST /api/command` and both WebSocket server modes.
+
+### 5.1.2 Schedule executor
+
+`AppState::tick_schedules(now_ms)` scans schedules in order. For each schedule with `fired == false`
+and `start_ms <= now_ms` whose channel exists and is in `Waiting`, it calls `ChannelManager::start`
+(`Waiting -> Queued -> Recording`, spawning all three workers), sets `fired = true` and records the
+channel id. Channels in any other state (for example `Recording`) are skipped and their schedules
+stay unfired; a fired schedule never fires again; two due schedules for the same `Waiting` channel
+start it once (the second then sees `Recording` and is skipped). Returns started channel ids in
+schedule order.
+
+`http::serve(state, listener)` sets the listener non-blocking. Each loop iteration calls
+`tick_schedules(now_epoch_ms())` (saving the state and logging to stderr if a started channel could
+not be persisted), then accepts one pending connection and switches that stream back to blocking
+mode for `handle_connection`, or on `WouldBlock` sleeps `SERVE_POLL_INTERVAL` (200 ms) before
+polling again. `POST /api/schedules/tick` exposes the same executor with an optional
+`{"now_ms": <non-negative integer>}` body (empty body, `{}`, `null` or omitted `now_ms` use the
+current epoch milliseconds) and returns `{"ok":true,"now_ms":N,"started":[channel ids]}`; invalid
+`now_ms` is `400` and non-POST is `405`.
 
 ### 5.2 Routing table and status mapping
 
@@ -165,7 +225,8 @@ is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
 | `GET/POST /api/sources`, `PUT/DELETE /api/sources/{id}` | Source CRUD; kinds `SDI/TS/RTMP/SRT/NDI/ST2110`; `url`/`config` optional | 200/201; 400 bad input; 404 missing |
 | `GET/POST /api/programs`, `PUT/DELETE /api/programs/{id}` | Program CRUD; `description` string, `renditions` JSON array | 200/201; 400 bad input; 404 missing |
 | `GET/POST /api/assets`, `DELETE /api/assets/{name}` | List `data/assets/`, decode standard base64 and write validated name (decoded cap 5 MiB), delete by name | 200/201; 400 bad name/base64; 404 missing; 413 too large |
-| `GET/POST /api/schedules`, `DELETE /api/schedules/{id}` | List/create/delete scheduled activations; `channel_id` must exist, `start_ms` non-negative integer, `note` optional string | 200/201; 400 bad input; 404 missing channel/schedule |
+| `GET/POST /api/schedules`, `DELETE /api/schedules/{id}` | List/create/delete scheduled activations; `channel_id` must exist, `start_ms` non-negative integer, `note` optional string; objects include `fired` (new schedules `false`) | 200/201; 400 bad input; 404 missing channel/schedule |
+| `POST /api/schedules/tick` | Run `AppState::tick_schedules(now_ms)`; optional `{"now_ms": N}` (empty body/`null`/omitted = current epoch ms); returns `{"ok":true,"now_ms":N,"started":[channel ids]}` | 200; 400 invalid body/`now_ms`; 405 non-POST |
 | `GET/POST /api/settings` | Return seven-section settings; merge partial patch (direct or wrapped in `settings`) and validate; invalid patches leave state unchanged | 200; 400 invalid patch |
 | `GET /api/outputs/config` | `{"outputs": state.outputs.to_json()}` | 200 |
 | `PUT/POST /api/outputs/config` | Parse outputs object (or `{"outputs":...}`), validate via `S3OutputConfig::from_json` + `validate`, store on `AppState.outputs` | 200; 400 invalid config |
@@ -345,10 +406,12 @@ mode `push`) and performs no I/O.
   from validated JSON objects with sequential ids.
 - **Programs:** `Program { id, name, description, renditions }`; trimmed non-empty name,
   description string, `renditions` JSON array (default `[]`). Same CRUD/import lifecycle as sources.
-- **Schedules:** `Vec<ScheduledChannel { id, channel_id, start_ms, note }>` plus monotonic
+- **Schedules:** `Vec<ScheduledChannel { id, channel_id, start_ms, note, fired }>` plus monotonic
   `next_schedule_id` in `AppState`. `channel_id` must reference an existing channel and `start_ms`
-  is a non-negative integer; `note` is optional (trimmed non-empty string or null). Commands and
-  the GUI event dialog encode event type/repeat/title in `note`.
+  is a non-negative integer; `note` is optional (trimmed non-empty string or null); `fired` is
+  serialized in schedule JSON and set by the executor (`ScheduledChannel::from_json` accepts a
+  missing `fired` as `false`). Import resets imported schedules to their supplied `fired` flag
+  (default `false`). Commands and the GUI event dialog encode event type/repeat/title in `note`.
 - **Settings:** `default_settings()` provides seven objects:
   `network { interface: "loopback", ws_port: 8083, rest_port: 18000 }`,
   `external_resources { resources: [] }`,
@@ -386,12 +449,14 @@ storage is contacted.
 |---|---|---|
 | `version`, `--version` | Print `identity::version_string()` | 0 |
 | `-h`, `--help` | Print usage line | 0 |
-| `serve <port>` | Parse nonzero u16; bind `127.0.0.1:<port>`; print listening line to stderr; run `http::serve(AppState::new(), listener)` | 0 on clean end; 64 bad port; 6 bind failure; 1 server error |
-| `gen-config <path>` | Serialize `{"product","outputs","snmp","snmp_oids"}` pretty JSON with trailing newline; write file | 0; 74 write failure |
+| `serve <port>` | Parse nonzero u16; load state from `default_state_path()` via `AppState::load_or_new` (exit 1 on corrupt/invalid file, left untouched); bind `127.0.0.1:<port>`; print listening line including the state file path to stderr; run `http::serve(state, listener)` | 0 on clean end; 1 load error or server error; 64 bad port; 6 bind failure |
+| `serve-ws <port>` | Parse nonzero u16; load the same state file (exit 1 on error); bind `127.0.0.1:<port>`; print listening line with state path; run `ws::serve_shared`; successful mutating protocol commands are saved | 0 on clean end; 1 load/server error; 64 bad port; 6 bind failure |
+| `gen-config <path>` | Unchanged: serialize `{"product","outputs","snmp","snmp_oids"}` pretty JSON with trailing newline; write file | 0; 74 write failure |
 | anything else | Print usage to stderr | 64 |
 
-`gen-config` writes the same defaults as `AppState::new()`; `serve` does not yet load a config
-file. Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
+`gen-config` writes the same defaults as `AppState::new()`; `serve` and `serve-ws` load the JSON
+state file (`./data/ocstream-state.json` or `OCSTREAM_STATE_PATH`), not the `gen-config` document.
+Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
 
 ## 8. Clean-room invariants
 
@@ -455,3 +520,11 @@ file. Generated outputs and SNMP sections round-trip through `from_json` + `vali
 | `src/protocol.rs` | `source_program_schedule_and_channel_update_commands` | Protocol CRUD for sources/programs/schedules plus UpdateChannel/DescribeChannel and extended AddChannel |
 | `tests/cli.rs` | `cli_version_reports_own_version_and_usage_errors` | Binary version output, `--version`, usage exit code 64 |
 | `tests/cli.rs` | `cli_gen_config_writes_valid_config_document` | Binary writes valid JSON config whose product/outputs/SNMP/OID sections validate |
+| `src/http.rs` | `state_persistence_round_trip_through_routes_and_protocol` | Route-created channels (incl. state/workers), sources (HTTP + protocol), programs, schedules, settings and outputs save atomically (parent dirs created, no temp file left) and reload into an identical `AppState` JSON and identical API views; tick persistence keeps `fired` and `next_schedule_id`; failed requests do not overwrite |
+| `src/http.rs` | `corrupt_state_is_rejected_without_overwrite_and_unknown_fields_are_ignored` | Malformed JSON, wrong section types, and dangling schedule channel references are rejected with the file untouched; unknown top-level/nested fields load and are dropped |
+| `src/http.rs` | `failed_state_save_rolls_back_in_memory_mutation` | Unwritable state target returns `500 state save failed` on an HTTP mutation and a `state save failed` error envelope on a protocol command, rolling back channels/sources and leaving no temp file |
+| `src/http.rs` | `state_path_env_override_changes_default_path` | `OCSTREAM_STATE_PATH` overrides `default_state_path()`; unset/empty falls back to `./data/ocstream-state.json` |
+| `src/http.rs` | `tick_schedules_fires_due_waiting_channels_once_and_skips_others` | Tick boundaries (not due vs due vs future), Waiting channel start with all workers, `fired` marking, no double-fire, recording channel skipped and left unfired, two due schedules start one channel once |
+| `src/http.rs` | `schedules_tick_route_accepts_optional_now_ms_and_is_listed_as_known_path` | `POST /api/schedules/tick` numeric/string/omitted `now_ms`, started ids, repeat tick, 400 invalid bodies, 405 GET, and `fired` in schedule JSON |
+| `src/http.rs` | `serve_loop_fires_due_schedules_without_blocking_http` | Real `serve()` non-blocking loop fires a due schedule while continuing to answer HTTP requests (channel observed `Recording` with workers running) |
+| `tests/cli.rs` | `cli_serve_rejects_corrupt_state_file_without_overwriting_it` | `serve` with `OCSTREAM_STATE_PATH` exits 1, prints the load error/path, and leaves malformed/invalid state files unchanged |

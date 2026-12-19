@@ -256,6 +256,98 @@ impl SourceStore {
         *self = replacement;
         Ok(self.items.len())
     }
+
+    /// Persistable snapshot: `{"next_id": N, "items": [source...]}` where
+    /// `next_id` is the id the next created source will receive.
+    pub fn snapshot_json(&self) -> Value {
+        let items: Vec<Value> = self.items.iter().map(Source::to_json).collect();
+        json!({
+            "next_id": self.next_id,
+            "items": items,
+        })
+    }
+
+    /// Restore a source store from [`Self::snapshot_json`] output. Unknown
+    /// fields are ignored; existing ids and the next id are preserved.
+    pub fn from_snapshot_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "sources must be a JSON object".to_string())?;
+        let items = match obj.get("items") {
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("sources.items must be an array".into()),
+            None => return Err("sources.items is required".into()),
+        };
+        let mut store = SourceStore::new();
+        let mut max_id: u32 = 0;
+        for (index, item) in items.iter().enumerate() {
+            let entry = item
+                .as_object()
+                .ok_or_else(|| format!("sources.items[{index}] must be a JSON object"))?;
+            let id = positive_id(entry.get("id"))
+                .map_err(|err| format!("sources.items[{index}]: {err}"))?;
+            if store.get(id).is_some() {
+                return Err(format!(
+                    "sources.items[{index}]: duplicate source id {id}"
+                ));
+            }
+            let name = match entry.get("name") {
+                Some(Value::String(name)) => name.as_str(),
+                Some(_) => return Err(format!("sources.items[{index}].name must be a string")),
+                None => return Err(format!("sources.items[{index}].name is required")),
+            };
+            let kind = match entry.get("kind") {
+                Some(Value::String(kind)) => kind.as_str(),
+                Some(_) => return Err(format!("sources.items[{index}].kind must be a string")),
+                None => return Err(format!("sources.items[{index}].kind is required")),
+            };
+            let url = match entry.get("url") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(url)) => url.trim().to_string(),
+                Some(_) => return Err(format!("sources.items[{index}].url must be a string")),
+            };
+            let name = normalize_source_name(name)
+                .map_err(|err| format!("sources.items[{index}]: {err}"))?;
+            let kind =
+                normalize_kind(kind).map_err(|err| format!("sources.items[{index}]: {err}"))?;
+            max_id = max_id.max(id);
+            store.items.push(Source {
+                id,
+                name,
+                kind,
+                url,
+                config: normalize_config(entry.get("config").cloned()),
+            });
+        }
+        let declared = optional_next_id(obj.get("next_id"), "sources.next_id")?;
+        store.next_id = match declared {
+            Some(next) => next.max(max_id.saturating_add(1)),
+            None => max_id.saturating_add(1).max(1),
+        };
+        Ok(store)
+    }
+}
+
+fn positive_id(raw: Option<&Value>) -> Result<u32, String> {
+    match raw {
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "id must be a positive integer".to_string()),
+        None => Err("id is required".into()),
+    }
+}
+
+fn optional_next_id(raw: Option<&Value>, context: &str) -> Result<Option<u32>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{context} must be a non-negative integer")),
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -427,6 +519,81 @@ impl ProgramStore {
         *self = replacement;
         Ok(self.items.len())
     }
+
+    /// Persistable snapshot: `{"next_id": N, "items": [program...]}` where
+    /// `next_id` is the id the next created program will receive.
+    pub fn snapshot_json(&self) -> Value {
+        let items: Vec<Value> = self.items.iter().map(Program::to_json).collect();
+        json!({
+            "next_id": self.next_id,
+            "items": items,
+        })
+    }
+
+    /// Restore a program store from [`Self::snapshot_json`] output. Unknown
+    /// fields are ignored; existing ids and the next id are preserved.
+    pub fn from_snapshot_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "programs must be a JSON object".to_string())?;
+        let items = match obj.get("items") {
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("programs.items must be an array".into()),
+            None => return Err("programs.items is required".into()),
+        };
+        let mut store = ProgramStore::new();
+        let mut max_id: u32 = 0;
+        for (index, item) in items.iter().enumerate() {
+            let entry = item
+                .as_object()
+                .ok_or_else(|| format!("programs.items[{index}] must be a JSON object"))?;
+            let id = positive_id(entry.get("id"))
+                .map_err(|err| format!("programs.items[{index}]: {err}"))?;
+            if store.get(id).is_some() {
+                return Err(format!(
+                    "programs.items[{index}]: duplicate program id {id}"
+                ));
+            }
+            let name = match entry.get("name") {
+                Some(Value::String(name)) => name.as_str(),
+                Some(_) => return Err(format!("programs.items[{index}].name must be a string")),
+                None => return Err(format!("programs.items[{index}].name is required")),
+            };
+            let description = match entry.get("description") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => text.trim().to_string(),
+                Some(_) => {
+                    return Err(format!(
+                        "programs.items[{index}].description must be a string"
+                    ))
+                }
+            };
+            let renditions = match entry.get("renditions") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items.clone(),
+                Some(_) => {
+                    return Err(format!(
+                        "programs.items[{index}].renditions must be an array"
+                    ))
+                }
+            };
+            let name = normalize_program_name(name)
+                .map_err(|err| format!("programs.items[{index}]: {err}"))?;
+            max_id = max_id.max(id);
+            store.items.push(Program {
+                id,
+                name,
+                description,
+                renditions,
+            });
+        }
+        let declared = optional_next_id(obj.get("next_id"), "programs.next_id")?;
+        store.next_id = match declared {
+            Some(next) => next.max(max_id.saturating_add(1)),
+            None => max_id.saturating_add(1).max(1),
+        };
+        Ok(store)
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -434,12 +601,16 @@ impl ProgramStore {
 /* ------------------------------------------------------------------------- */
 
 /// One scheduled channel activation (epoch milliseconds `start_ms`).
+///
+/// `fired` becomes true once the schedule executor has started the channel for
+/// this schedule; fired schedules never start a channel again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledChannel {
     pub id: u32,
     pub channel_id: u32,
     pub start_ms: u64,
     pub note: Option<String>,
+    pub fired: bool,
 }
 
 impl ScheduledChannel {
@@ -449,6 +620,44 @@ impl ScheduledChannel {
             "channel_id": self.channel_id,
             "start_ms": self.start_ms,
             "note": self.note,
+            "fired": self.fired,
+        })
+    }
+
+    /// Restore a schedule from the shape produced by [`Self::to_json`].
+    /// Unknown fields are ignored; a missing `fired` defaults to `false`.
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "schedule must be a JSON object".to_string())?;
+        let id = match obj.get("id") {
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| "schedule.id must be a positive integer".to_string())?,
+            None => return Err("schedule.id is required".into()),
+        };
+        let channel_id = match obj.get("channel_id") {
+            Some(raw) => parse_channel_id(raw).map_err(|err| format!("schedule: {err}"))?,
+            None => return Err("schedule.channel_id is required".into()),
+        };
+        let start_ms = match obj.get("start_ms") {
+            Some(raw) => parse_start_ms(raw).map_err(|err| format!("schedule: {err}"))?,
+            None => return Err("schedule.start_ms is required".into()),
+        };
+        let note = parse_note(obj).map_err(|err| format!("schedule: {err}"))?;
+        let fired = match obj.get("fired") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err("schedule.fired must be a boolean".into()),
+        };
+        Ok(Self {
+            id,
+            channel_id,
+            start_ms,
+            note,
+            fired,
         })
     }
 }
