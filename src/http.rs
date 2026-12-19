@@ -1971,6 +1971,7 @@ enum RequestError {
 /// switched back to blocking mode before handling.
 pub fn serve(state: &mut AppState, listener: TcpListener) -> io::Result<()> {
     listener.set_nonblocking(true)?;
+    let etcd_enabled = etcd_client().is_some();
     let mut etcd_last_rev: Option<i64> = None;
     if let Some(client) = etcd_client() {
         if let Ok(kvs) = client.range(ETCD_STATE_KEY, "") {
@@ -1981,7 +1982,7 @@ pub fn serve(state: &mut AppState, listener: TcpListener) -> io::Result<()> {
     }
     let mut poll_tick: u32 = 0;
     loop {
-        if etcd_last_rev.is_some() && poll_tick % 5 == 0 {
+        if etcd_enabled && poll_tick % 5 == 0 {
             if let Some(client) = etcd_client() {
                 if let Ok(kvs) = client.range(ETCD_STATE_KEY, "") {
                     if let Some(kv) = kvs.first() {
