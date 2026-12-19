@@ -94,6 +94,24 @@ fn optional_data_string(data: &Value, keys: &[&str]) -> Result<Option<String>, S
     Ok(None)
 }
 
+/// Read an optional string-or-number field from flexible key aliases.
+///
+/// The specimen identifies programs by a numeric id in some clients and by a
+/// name string in others, so both are accepted and normalized to text.
+fn optional_data_id_string(data: &Value, keys: &[&str]) -> Result<Option<String>, String> {
+    for key in keys {
+        if let Some(value) = data.get(*key) {
+            return match value {
+                Value::String(text) => Ok(Some(text.clone())),
+                Value::Number(number) => Ok(Some(number.to_string())),
+                Value::Null => Ok(Some(String::new())),
+                _ => Err(format!("field '{key}' must be a string or number")),
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn optional_data_bool(data: &Value, keys: &[&str]) -> Result<Option<bool>, String> {
     for key in keys {
         if let Some(value) = data.get(*key) {
@@ -251,8 +269,10 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                     .unwrap_or("")
                     .trim()
                     .to_string(),
-                program: str_field(&data, &["Program", "program"])
-                    .unwrap_or("")
+                program: optional_data_id_string(&data, &["Program", "program"])
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
                     .trim()
                     .to_string(),
                 video_stream: str_field(&data, &["VideoStream", "video_stream"])
@@ -300,7 +320,10 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                 read_string!(name, &["Name", "name"]);
                 read_string!(source, &["Source", "source"]);
                 read_string!(description, &["Description", "description"]);
-                read_string!(program, &["Program", "program"]);
+                match optional_data_id_string(&data, &["Program", "program"]) {
+                    Ok(value) => update.program = value,
+                    Err(message) => return vec![error_reply(c, &identifier, &message)],
+                }
                 read_string!(video_stream, &["VideoStream", "video_stream"]);
                 read_string!(audio_stream, &["AudioStream", "audio_stream"]);
                 read_string!(package, &["Package", "package"]);

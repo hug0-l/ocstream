@@ -423,7 +423,7 @@ impl Channel {
             state,
             workers,
             description: optional_string(obj, "description", "channel")?,
-            program: optional_string(obj, "program", "channel")?,
+            program: optional_id_text(obj, "program", "channel")?,
             video_stream: optional_string(obj, "video_stream", "channel")?,
             audio_stream: optional_string(obj, "audio_stream", "channel")?,
             captioning: optional_bool(obj, "captioning", "channel")?,
@@ -446,6 +446,16 @@ fn optional_string(obj: &Map<String, Value>, key: &str, context: &str) -> Result
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(text)) => Ok(text.clone()),
         Some(_) => Err(format!("{context}.{key} must be a string")),
+    }
+}
+
+/// Program identifiers may be stored as strings or numeric ids.
+fn optional_id_text(obj: &Map<String, Value>, key: &str, context: &str) -> Result<String, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Number(number)) => Ok(number.to_string()),
+        Some(_) => Err(format!("{context}.{key} must be a string or number")),
     }
 }
 

@@ -687,7 +687,21 @@ fn optional_string_field(obj: &Map<String, Value>, key: &str) -> Result<Option<S
     }
 }
 
+/// Program may arrive as a numeric program id or as a name string.
+fn optional_id_text_field(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(value)) => Ok(Some(value.trim().to_string())),
+        Some(Value::Number(value)) => Ok(Some(value.to_string())),
+        Some(_) => Err(format!("field '{key}' must be a string or number")),
+    }
+}
+
 fn channel_detail_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
+    if key == "program" {
+        return Ok(optional_id_text_field(obj, key)?.unwrap_or_default());
+    }
     Ok(optional_string_field(obj, key)?.unwrap_or_default())
 }
 
@@ -779,7 +793,7 @@ fn update_channel(state: &mut AppState, id_text: &str, body: &str) -> (u16, Valu
         Ok(value) => update.description = value,
         Err(message) => return (400, json!({ "error": message })),
     }
-    match optional_string_field(&obj, "program") {
+    match optional_id_text_field(&obj, "program") {
         Ok(value) => update.program = value,
         Err(message) => return (400, json!({ "error": message })),
     }
@@ -2962,6 +2976,19 @@ mod tests {
         assert_eq!(value["channel"]["audio_stream"], "");
         assert_eq!(value["channel"]["captioning"], false);
 
+        // Program identifiers may be numeric (program id) or textual (name).
+        let (status, value) = route(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"Studio C","source":"sdi://3","program":7}"#,
+        );
+        assert_eq!(status, 201);
+        assert_eq!(value["channel"]["program"], "7");
+        let (status, value) = route(&mut state, "PUT", "/api/channels/3", r#"{"program":42}"#);
+        assert_eq!(status, 200);
+        assert_eq!(value["channel"]["program"], "42");
+
         for bad in [
             r#"{"name":"X","source":"sdi://3","description":5}"#,
             r#"{"name":"X","source":"sdi://3","program":true}"#,
@@ -2973,7 +3000,7 @@ mod tests {
             assert_eq!(status, 400, "bad channel body {bad:?}");
             assert!(value["error"].is_string());
         }
-        assert_eq!(state.channels.list().len(), 2);
+        assert_eq!(state.channels.list().len(), 3);
 
         let (status, value) = route(
             &mut state,
