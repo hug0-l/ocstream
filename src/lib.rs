@@ -20,6 +20,7 @@ pub mod etcd_v3;
 pub mod gzip;
 pub mod http;
 pub mod identity;
+pub mod live_segmenter;
 #[cfg(windows)]
 pub mod named_pipe;
 pub mod outputs;
