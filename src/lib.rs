@@ -26,6 +26,7 @@ pub mod cred_store;
 pub mod etcd_v3;
 pub mod gzip;
 pub mod http;
+pub mod hwaccel;
 pub mod identity;
 pub mod live_domain;
 pub mod live_segmenter;

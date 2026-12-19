@@ -76,6 +76,9 @@ pub struct MediaPipelineConfig {
     pub output_dir: PathBuf,
     pub segment_secs: u32,
     pub list_size: u32,
+    /// Optional hardware-acceleration / resource options. `None` selects the
+    /// default policy (h264 with automatic hardware detection and CPU fallback).
+    pub encode: Option<crate::hwaccel::EncodeOptions>,
 }
 
 impl MediaPipelineConfig {
@@ -86,6 +89,7 @@ impl MediaPipelineConfig {
             output_dir: output_dir.into(),
             segment_secs: DEFAULT_SEGMENT_SECS,
             list_size: DEFAULT_HLS_LIST_SIZE,
+            encode: None,
         }
     }
 
@@ -97,6 +101,20 @@ impl MediaPipelineConfig {
     pub fn with_list_size(mut self, list_size: u32) -> Self {
         self.list_size = list_size;
         self
+    }
+
+    pub fn with_encode(mut self, encode: crate::hwaccel::EncodeOptions) -> Self {
+        self.encode = Some(encode);
+        self
+    }
+
+    /// Encode policy with h264 as the default codec when unspecified.
+    pub fn encode_options(&self) -> crate::hwaccel::EncodeOptions {
+        let mut opts = self.encode.clone().unwrap_or_default();
+        if opts.codec.is_none() {
+            opts.codec = Some("h264".into());
+        }
+        opts
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -122,22 +140,32 @@ impl MediaPipelineConfig {
         self.output_dir.join("seg%06d.ts")
     }
 
-    /// Build the ffmpeg argument vector for this pipeline (without argv[0]).
+    /// Build the legacy CPU libx264 ffmpeg argument vector (without argv[0]).
     pub fn ffmpeg_args(&self) -> Vec<OsString> {
+        let opts = crate::hwaccel::EncodeOptions { codec: Some("h264".into()), ..Default::default() };
+        self.ffmpeg_args_with_encoder("libx264", false, &opts)
+    }
+
+    /// Build ffmpeg args for a resolved encoder, applying thread/filter caps,
+    /// optional bitrate limits and low-priority spawn flags at start time.
+    pub fn ffmpeg_args_with_encoder(
+        &self,
+        encoder: &str,
+        hardware: bool,
+        opts: &crate::hwaccel::EncodeOptions,
+    ) -> Vec<OsString> {
         let seg = self.segment_secs.to_string();
         let gop = (self.segment_secs.saturating_mul(25)).max(25).to_string();
         let list = self.list_size.to_string();
         let input = self.input.trim();
-        let mut args: Vec<OsString> = [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-re",
-        ]
-        .iter()
-        .map(OsString::from)
-        .collect();
+        let mut args: Vec<OsString> = vec![
+            OsString::from("-hide_banner"),
+            OsString::from("-loglevel"),
+            OsString::from("error"),
+            OsString::from("-y"),
+        ];
+        args.extend(opts.global_args().into_iter().map(OsString::from));
+        args.push(OsString::from("-re"));
         if let Some(spec) = input.strip_prefix("lavfi:") {
             args.push(OsString::from("-f"));
             args.push(OsString::from("lavfi"));
@@ -154,16 +182,30 @@ impl MediaPipelineConfig {
             args.push(OsString::from(input));
         }
         // Re-encode into H.264/AAC so any input becomes an MPEG-TS HLS rendition.
-        args.extend(
-            [
-                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", &gop,
-                "-keyint_min", &gop, "-sc_threshold", "0", "-c:a", "aac", "-f", "hls",
-                "-hls_time", &seg, "-hls_list_size", &list, "-hls_flags",
-                "delete_segments+omit_endlist", "-hls_segment_filename",
-            ]
-            .iter()
-            .map(|value| OsString::from(*value)),
-        );
+        let mut out: Vec<String> = vec![
+            "-threads".into(),
+            opts.threads.max(1).to_string(),
+            "-c:v".into(),
+            encoder.to_string(),
+        ];
+        if !hardware && (encoder == "libx264" || encoder == "libx265") {
+            out.extend(["-preset".into(), "ultrafast".into(), "-pix_fmt".into(), "yuv420p".into()]);
+        }
+        out.extend(["-g".into(), gop.clone(), "-keyint_min".into(), gop]);
+        if !hardware {
+            out.extend(["-sc_threshold".into(), "0".into()]);
+        }
+        if let Some(bitrate) = &opts.bitrate {
+            out.extend([
+                "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate.clone(), "-bufsize".into(), bitrate.clone(),
+            ]);
+        }
+        out.extend([
+            "-c:a".into(), "aac".into(), "-f".into(), "hls".into(), "-hls_time".into(), seg,
+            "-hls_list_size".into(), list, "-hls_flags".into(), "delete_segments+omit_endlist".into(),
+            "-hls_segment_filename".into(),
+        ]);
+        args.extend(out.into_iter().map(OsString::from));
         args.push(self.segment_pattern().into_os_string());
         args.push(self.playlist_path().into_os_string());
         args
@@ -176,6 +218,7 @@ impl MediaPipelineConfig {
             "output_dir": self.output_dir.to_string_lossy().replace('\\', "/"),
             "segment_secs": self.segment_secs,
             "list_size": self.list_size,
+            "encode": self.encode.as_ref().map(|e| e.to_json()),
         })
     }
 }
@@ -207,6 +250,9 @@ struct PipelineProc {
     pid: u32,
     config: MediaPipelineConfig,
     started_ms: u64,
+    encoder: String,
+    hardware: bool,
+    vendor: String,
 }
 
 impl PipelineProc {
@@ -239,6 +285,9 @@ pub struct PipelineSnapshot {
     pub playlist_exists: bool,
     pub segments: Vec<String>,
     pub started_ms: Option<u64>,
+    pub encoder: Option<String>,
+    pub hardware: Option<bool>,
+    pub vendor: Option<String>,
 }
 
 impl PipelineSnapshot {
@@ -270,6 +319,9 @@ impl PipelineSnapshot {
             "playlist_exists": self.playlist_exists,
             "segments": self.segments,
             "started_ms": self.started_ms,
+            "encoder": self.encoder,
+            "hardware": self.hardware,
+            "vendor": self.vendor,
         })
     }
 }
@@ -306,30 +358,64 @@ impl MediaPipelines {
         std::fs::create_dir_all(&config.output_dir)
             .map_err(|err| format!("create {}: {err}", config.output_dir.display()))?;
         let program = ffmpeg_bin();
-        let mut command = Command::new(&program);
-        command
-            .args(config.ffmpeg_args())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+        let encode_opts = config.encode_options();
+        let codec = encode_opts.codec.clone().unwrap_or_else(|| "h264".into());
+        let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, &encode_opts)?;
+        let spawn_once = |encoder: &str, hardware: bool| -> Result<Child, String> {
+            let mut command = Command::new(&program);
+            command
+                .args(config.ffmpeg_args_with_encoder(encoder, hardware, &encode_opts))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::hwaccel::apply_low_priority(&mut command, encode_opts.low_priority);
+            command.spawn().map_err(|err| {
+                format!(
+                    "cannot spawn {program} for channel {}: {err}",
+                    config.channel_id
+                )
+            })
+        };
+        let mut child = spawn_once(&encoder, hardware)?;
+        // Hardware encoders can reject inputs at init time (for example some
+        // devices refuse very small frame sizes). Detect an early exit and fall
+        // back to CPU unless GPU use was explicitly forced.
+        if hardware {
+            // Poll briefly for an init-time exit (typically well under 500 ms);
+            // if the encoder opened successfully keep it running.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+            let mut exited = None;
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some(status);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                    Err(_) => break,
+                }
+            }
+            if let Some(status) = exited {
+                if encode_opts.force_gpu {
+                    return Err(format!(
+                        "forced GPU pipeline encoder {encoder} exited during startup ({status})"
+                    ));
+                }
+                encoder = crate::hwaccel::cpu_encoder(&codec).to_string();
+                hardware = false;
+                vendor = "cpu".into();
+                child = spawn_once(&encoder, hardware)?;
+            }
         }
-        let child = command.spawn().map_err(|err| {
-            format!(
-                "cannot spawn {program} for channel {}: {err}",
-                config.channel_id
-            )
-        })?;
         let pid = child.id();
         let proc = PipelineProc {
             child,
             pid,
             config: config.clone(),
             started_ms: now_epoch_ms(),
+            encoder,
+            hardware,
+            vendor,
         };
         let mut map = self.lock();
         if let Some(mut old) = map.insert(config.channel_id, proc) {
@@ -399,20 +485,30 @@ impl MediaPipelines {
         channel_id: u32,
         fallback: Option<&MediaPipelineConfig>,
     ) -> PipelineSnapshot {
-        let live: Option<(u32, MediaPipelineConfig, u64)> = {
+        let live: Option<(u32, MediaPipelineConfig, u64, String, bool, String)> = {
             let mut map = self.lock();
             let alive = map.get_mut(&channel_id).is_some_and(|proc| proc.is_alive());
             if alive {
-                map.get(&channel_id)
-                    .map(|proc| (proc.pid, proc.config.clone(), proc.started_ms))
+                map.get(&channel_id).map(|proc| {
+                    (
+                        proc.pid,
+                        proc.config.clone(),
+                        proc.started_ms,
+                        proc.encoder.clone(),
+                        proc.hardware,
+                        proc.vendor.clone(),
+                    )
+                })
             } else {
                 map.remove(&channel_id);
                 None
             }
         };
-        let (running, pid, config, started_ms) = match live {
-            Some((pid, config, started_ms)) => (true, Some(pid), Some(config), Some(started_ms)),
-            None => (false, None, fallback.cloned(), None),
+        let (running, pid, config, started_ms, encoder, hardware, vendor) = match live {
+            Some((pid, config, started_ms, encoder, hardware, vendor)) => {
+                (true, Some(pid), Some(config), Some(started_ms), Some(encoder), Some(hardware), Some(vendor))
+            }
+            None => (false, None, fallback.cloned(), None, None, None, None),
         };
         let playlist_exists = config
             .as_ref()
@@ -430,6 +526,9 @@ impl MediaPipelines {
             playlist_exists,
             segments,
             started_ms,
+            encoder,
+            hardware,
+            vendor,
         }
     }
 
@@ -633,6 +732,52 @@ mod tests {
         ));
         pipelines.stop_all();
         assert!(!pid_alive(pid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forced_gpu_pipeline_encodes_and_missing_vendor_errors() {
+        let dir = temp_dir("gpu");
+        let opts = crate::hwaccel::EncodeOptions {
+            codec: Some("h264".into()),
+            prefer: "amd".into(),
+            force_gpu: true,
+            threads: 2,
+            filter_threads: 1,
+            bitrate: Some("1M".into()),
+            low_priority: true,
+        };
+        if crate::hwaccel::resolve_encoder("h264", &opts).is_ok() {
+            let out = dir.join("amd");
+            let cfg = MediaPipelineConfig::new(1, "lavfi:testsrc2=size=320x180:rate=25", &out)
+                .with_segment_secs(1)
+                .with_encode(opts);
+            let pipelines = MediaPipelines::new();
+            let snap = pipelines.start(&cfg).expect("forced AMD HLS pipeline starts");
+            assert_eq!(snap.encoder.as_deref(), Some("h264_amf"));
+            assert_eq!(snap.hardware, Some(true));
+            assert_eq!(snap.vendor.as_deref(), Some("amd"));
+            let playlist = out.join("index.m3u8");
+            assert!(
+                wait_for(
+                    || playlist.is_file() && !scan_segments(&out).is_empty(),
+                    Duration::from_secs(25)
+                ),
+                "forced GPU pipeline did not emit playlist/segments"
+            );
+            pipelines.stop_all();
+            assert!(!pipelines.is_running(1));
+        }
+        let bad = MediaPipelineConfig::new(2, "lavfi:testsrc2=size=320x180:rate=25", dir.join("nv"))
+            .with_segment_secs(1)
+            .with_encode(crate::hwaccel::EncodeOptions {
+                codec: Some("h264".into()),
+                prefer: "nvidia".into(),
+                force_gpu: true,
+                ..Default::default()
+            });
+        let pipes = MediaPipelines::new();
+        assert!(pipes.start(&bad).is_err(), "forced missing vendor must error");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

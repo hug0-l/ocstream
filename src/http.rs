@@ -629,6 +629,8 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("POST", ["api", "channels", id, action]) => channel_action(state, id, action),
         ("GET", ["api", "workers"]) => (200, state.channels.workers_json()),
         ("GET", ["api", "pipelines"]) => (200, state.channels.pipelines_json()),
+        ("GET", ["api", "hwaccel"]) => (200, crate::hwaccel::capabilities_json(false)),
+        ("GET", ["api", "hwaccel", "probe"]) => (200, crate::hwaccel::capabilities_json(true)),
         ("GET", ["api", "sources"]) => (200, sources_json(state)),
         ("POST", ["api", "sources"]) => create_source(state, body),
         ("PUT", ["api", "sources", id]) => update_source(state, id, body),
@@ -714,6 +716,8 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "channels"]
             | ["api", "workers"]
             | ["api", "pipelines"]
+            | ["api", "hwaccel"]
+            | ["api", "hwaccel", "probe"]
             | ["api", "preview", "replay"]
             | ["api", "preview", "subscribers"]
             | ["api", "sources"]
@@ -1250,6 +1254,28 @@ fn channel_detail_string(obj: &Map<String, Value>, key: &str) -> Result<String, 
     Ok(optional_string_field(obj, key)?.unwrap_or_default())
 }
 
+fn parse_channel_encode(obj: &Map<String, Value>) -> Result<Option<crate::hwaccel::EncodeOptions>, String> {
+    if let Some(v) = obj.get("encode").or_else(|| obj.get("Encode")) {
+        return match v {
+            Value::Null => Ok(None),
+            Value::Object(map) => crate::hwaccel::EncodeOptions::from_json(map).map(Some),
+            _ => Err("field 'encode' must be an object".into()),
+        };
+    }
+    // Also accept encode-policy keys at the top level of the channel body.
+    let mut policy = Map::new();
+    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority"] {
+        if let Some(v) = obj.get(key) {
+            policy.insert(key.to_string(), v.clone());
+        }
+    }
+    if policy.is_empty() {
+        Ok(None)
+    } else {
+        crate::hwaccel::EncodeOptions::from_json(&policy).map(Some)
+    }
+}
+
 fn parse_channel_details(obj: &Map<String, Value>) -> Result<ChannelDetails, String> {
     let captioning = match obj.get("captioning") {
         None | Some(Value::Null) => false,
@@ -1267,6 +1293,7 @@ fn parse_channel_details(obj: &Map<String, Value>) -> Result<ChannelDetails, Str
         source_url: channel_detail_string(obj, "source_url")?,
         output_dir: channel_detail_string(obj, "output_dir")?,
         segment_secs: optional_segment_secs(obj)?,
+        encode: parse_channel_encode(obj)?,
     })
 }
 
@@ -1384,6 +1411,10 @@ fn update_channel(state: &mut AppState, id_text: &str, body: &str) -> (u16, Valu
     }
     match optional_segment_secs(&obj) {
         Ok(value) => update.segment_secs = value,
+        Err(message) => return (400, json!({ "error": message })),
+    }
+    match parse_channel_encode(&obj) {
+        Ok(value) => update.encode = value,
         Err(message) => return (400, json!({ "error": message })),
     }
     match obj.get("captioning") {

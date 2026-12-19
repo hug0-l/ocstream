@@ -259,6 +259,8 @@ pub struct ChannelDetails {
     pub output_dir: String,
     /// Optional HLS segment duration in seconds (1..=60); `None` uses 2 s.
     pub segment_secs: Option<u32>,
+    /// Optional hardware-acceleration / resource policy for the media pipeline.
+    pub encode: Option<crate::hwaccel::EncodeOptions>,
 }
 
 /// Partial update for an existing channel; `None` leaves the field unchanged.
@@ -276,6 +278,7 @@ pub struct ChannelUpdate {
     pub source_url: Option<String>,
     pub output_dir: Option<String>,
     pub segment_secs: Option<u32>,
+    pub encode: Option<crate::hwaccel::EncodeOptions>,
 }
 
 /// One configured channel and its current lifecycle/worker state.
@@ -296,6 +299,7 @@ pub struct Channel {
     pub source_url: String,
     pub output_dir: String,
     pub segment_secs: u32,
+    pub encode: Option<crate::hwaccel::EncodeOptions>,
 }
 
 impl Channel {
@@ -328,6 +332,7 @@ impl Channel {
             source_url: details.source_url,
             output_dir: details.output_dir,
             segment_secs: details.segment_secs.unwrap_or(DEFAULT_SEGMENT_SECS),
+            encode: details.encode,
         }
     }
 
@@ -344,10 +349,12 @@ impl Channel {
         } else {
             PathBuf::from(self.output_dir.trim())
         };
-        Some(
-            MediaPipelineConfig::new(self.id, input, output_dir)
-                .with_segment_secs(self.segment_secs.clamp(MIN_SEGMENT_SECS, MAX_SEGMENT_SECS)),
-        )
+        let mut cfg = MediaPipelineConfig::new(self.id, input, output_dir)
+            .with_segment_secs(self.segment_secs.clamp(MIN_SEGMENT_SECS, MAX_SEGMENT_SECS));
+        if let Some(encode) = &self.encode {
+            cfg = cfg.with_encode(encode.clone());
+        }
+        Some(cfg)
     }
 
     /// Start a `Waiting` channel: `Waiting -> Queued -> Recording`.
@@ -417,6 +424,7 @@ impl Channel {
             "source_url": self.source_url,
             "output_dir": self.output_dir,
             "segment_secs": self.segment_secs,
+            "encode": self.encode.as_ref().map(|e| e.to_json()),
         })
     }
 
@@ -475,7 +483,21 @@ impl Channel {
             source_url: optional_string(obj, "source_url", "channel")?,
             output_dir: optional_string(obj, "output_dir", "channel")?,
             segment_secs: optional_segment_secs(obj, "channel")?,
+            encode: optional_encode(obj, "channel")?,
         })
+    }
+}
+
+fn optional_encode(
+    obj: &Map<String, Value>,
+    context: &str,
+) -> Result<Option<crate::hwaccel::EncodeOptions>, String> {
+    match obj.get("encode") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => crate::hwaccel::EncodeOptions::from_json(map)
+            .map(Some)
+            .map_err(|err| format!("{context}.encode: {err}")),
+        Some(_) => Err(format!("{context}.encode must be an object")),
     }
 }
 
@@ -827,6 +849,9 @@ impl ChannelManager {
         }
         if let Some(segment_secs) = update.segment_secs {
             channel.segment_secs = segment_secs;
+        }
+        if let Some(encode) = update.encode {
+            channel.encode = Some(encode);
         }
         Ok(())
     }

@@ -79,6 +79,30 @@ fn str_field<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find_map(|k| data.get(*k).and_then(Value::as_str))
 }
 
+/// Parse optional encode-policy fields (`Encode`/`encode` object or top-level
+/// codec/prefer/force_gpu/threads keys) from a protocol data payload.
+fn parse_data_encode(data: &Value) -> Result<Option<crate::hwaccel::EncodeOptions>, String> {
+    if let Some(v) = data.get("Encode").or_else(|| data.get("encode")) {
+        return match v {
+            Value::Null => Ok(None),
+            Value::Object(map) => crate::hwaccel::EncodeOptions::from_json(map).map(Some),
+            _ => Err("encode must be an object".into()),
+        };
+    }
+    let Some(obj) = data.as_object() else { return Ok(None) };
+    let mut policy = serde_json::Map::new();
+    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority"] {
+        if let Some(v) = obj.get(key) {
+            policy.insert(key.to_string(), v.clone());
+        }
+    }
+    if policy.is_empty() {
+        Ok(None)
+    } else {
+        crate::hwaccel::EncodeOptions::from_json(&policy).map(Some)
+    }
+}
+
 /// Read an optional string field from flexible key aliases. Returns `Ok(None)`
 /// when no alias is present.
 fn optional_data_string(data: &Value, keys: &[&str]) -> Result<Option<String>, String> {
@@ -265,6 +289,10 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
             let source = str_field(&data, &["Source", "source", "Description"])
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("default");
+            let encode = match parse_data_encode(&data) {
+                Ok(v) => v,
+                Err(message) => return vec![error_reply(c, &identifier, &message)],
+            };
             let details = ChannelDetails {
                 description: str_field(&data, &["Description", "description"])
                     .unwrap_or("")
@@ -310,6 +338,7 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                     .or_else(|| data.get("segment_secs"))
                     .and_then(Value::as_u64)
                     .and_then(|value| u32::try_from(value).ok()),
+                encode,
             };
             match state.channels.create_with_details(name, source, details) {
                 Ok(id) => vec![reply(c, &identifier, json!({ "value": id.to_string() }))],
@@ -344,6 +373,10 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                 read_string!(outputs, &["Outputs", "outputs"]);
                 match optional_data_bool(&data, &["Captioning", "captioning"]) {
                     Ok(value) => update.captioning = value,
+                    Err(message) => return vec![error_reply(c, &identifier, &message)],
+                }
+                match parse_data_encode(&data) {
+                    Ok(value) => update.encode = value,
                     Err(message) => return vec![error_reply(c, &identifier, &message)],
                 }
             }
