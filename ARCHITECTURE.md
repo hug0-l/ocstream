@@ -30,7 +30,7 @@ Design boundaries for this slice:
 | `src/http.rs` | `AppState`, routing, HTTP/1.1 parser/writer, listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()` |
 | `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `gen-config <path>` |
-| `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room dashboard markup, vanilla JS and CSS (no external assets) | – |
+| `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room SPA markup, vanilla JS and CSS aligned with the reference Live Stream screen structure (no external assets) | – |
 | `tests/cli.rs` | Binary-level CLI integration tests | – |
 
 Dependency graph (all arrows point from higher-level modules to lower-level ones):
@@ -217,26 +217,48 @@ authentication, keep-alive, chunked bodies, or HTTP/2 in this slice.
 values (`path`, `content_type`, `body`). The browser loads `GET /`, then `/ui/style.css` and
 `/ui/app.js`; the script performs same-origin `fetch` calls only (`/health`, `/api/version`,
 `/api/channels`, `/api/workers`, `/api/outputs/config`, `/api/snmp`) and never contacts an external
-origin.
+origin. The layout and navigation align with the reference Live Stream SPA structure in
+`cleanroom-spec/evidence/livestream-ui-screens.md` using own branding, visuals and generic
+screen/panel/field labels only.
 
-| Panel | Data source | Notes |
+**Auth gate and routing.** The document starts on the brand-only Sign In view (`#/signin`). Sign In
+is a client-side demo gate (`admin` + any non-empty password) whose session is stored in
+`sessionStorage` under `ocstream.demo.session`; `Remember Me` keeps only the username for the tab.
+Signing in navigates to `#/live/sources`; signed-out access to any `#/live/*` hash redirects to
+`#/signin`. `Log Out` clears the session. `applyRoute()` maps `ROUTES` to the seven screen sections
+and toggles `hidden`; `showScreen()` updates the active `.nav-link` and the document title.
+
+**Shell.** Top bar: own logo, product/service/version, ON AIR tally, live worker badge, connection
+pill, account menu (`Change Password`, `Log Out`) and overflow menu (`Export Configuration`,
+`Import Configuration`, disabled `Upload Assets`, `Settings`, `Download System Logs`, `About`).
+Left nav: `Sources`, `Programs`, `Encoders`, `Packages`, `Channels` in workflow order, then a
+Diagnostics group with `Workers`, `SNMP` and `Protocol Console` (opens the console drawer). The
+Command Protocol Console lives in a slide-in drawer rather than in the main route content.
+
+| Screen / dialog | Data source | Notes |
 |---|---|---|
-| Header | `/health`, `/api/version`, `/api/workers` | Own product/service/version; live worker count `active / total`; tally lit while any worker runs; connection indicator |
-| Channels | `/api/channels`, `POST /api/channels`, `POST /api/channels/{id}/{action}` | State badge, Program/Encode/Preview chips, New channel form, Start/Stop/Complete enabled only for the legal next action |
-| Workers | `/api/workers` | Active / idle / total counts and grouped rows per channel |
-| Outputs | `/api/outputs/config` | Mode, bucket, endpoint, access key; secret is reported only as configured/hidden; client-side validation mirrors `outputs.rs` rules |
-| SNMP | `/api/snmp` | Agent state, community, trap destination, enterprise base, OID count, `valid`/`error`; a 404 shows the route-absent message |
-| Command protocol console | client-side snapshot | Simulates `protocol.rs` replies for the documented commands from the latest channel snapshot; never opens a WebSocket and labels mutating commands as not applied |
+| Sources, Programs | none | Planned screens: disabled documented panels/fields (`Configure Source`, `Audio Tracks`, `Text Tracks`, `Configure Program`, `Materials`, `Trigger Conditions`, ...) under "Planned · not available in this build" banners |
+| Encoders | `/api/workers` | Live Active/Idle/Slots counts and grouped per-channel worker rows, plus a disabled `Streams` panel (`Add a new stream.`, `Custom Stream`, `All Presets`) and placeholder encoder list |
+| Packages / Outputs | `/api/outputs/config` | Live Mode/Bucket/Endpoint/Access key/Secret key (hidden) plus a local edit/validate form (`Validate`, `Save (demo)`, `Reset`) and `S3 Push state hints` from `s3push.rs`. No PUT route exists: Save only validates locally; the form is not overwritten while dirty |
+| Channels | `/api/channels`, `POST /api/channels`, `POST /api/channels/{id}/{start\|stop\|complete}` | Machine/channel list with state badge and Program/Encode/Preview chips; detail pane with lifecycle actions enabled only for the legal next action, Program/Packages tabs, Configure Channel (create calls `POST /api/channels` with `{name, source}`; view mode is read-only) and Schedule dialogs |
+| Workers, SNMP | `/api/workers`, `/api/snmp` | Diagnostic copies of the workers panel and the SNMP panel (SNMP is also embedded in Settings → Advanced); a 404 on `/api/snmp` shows "route absent" |
+| Settings | `/api/snmp` in Advanced | Seven tabs: Network Configuration (single-listener info and an informational reference port map 8083/18000/8089/15000/1935/2379/2380/163/8084 that is never opened or contacted), External Resources, Notifications, Thumbnails, Social Media Accounts, Audio Descriptions, Advanced (live SNMP + console/screen shortcuts); read-only Save |
+| Schedule Channel Activation / Configure Channel Event | none | Locally navigable month calendar (7 weekday headers and 42 day cells, today highlighted), Scheduled Streams placeholder, and a fully disabled Configure Channel Event placeholder dialog |
+| Change Password / About | session, live counts | Demo password form (validated locally, no backend); About shows own product/version/service, runtime counts, license note and local documents |
+| Command Protocol Console | client-side snapshot | Simulates `protocol.rs` replies for documented commands from the latest `/api/channels` snapshot; never opens a WebSocket and labels mutating commands as not applied |
 
-The dashboard polls the four data routes every 1.5 s (1500 ms timer, paused while hidden). Each
-panel has a content signature so unchanged responses do not touch the DOM; form fields and the
-console output therefore survive refreshes. Dynamic text is only inserted via `textContent` /
-text nodes (no `innerHTML`). Mutations briefly mark the channel busy, call the REST endpoint, toast
-the outcome (including server error text), and trigger a refresh.
+**Polling and safety.** `refreshAll()` polls the four data routes every 1.5 s (`REFRESH_MS = 1500`,
+paused while hidden) via `Promise.allSettled`. Each renderer keeps a content signature
+(`app.sig.*`) so unchanged responses do not touch the DOM; dialog inputs, the outputs form (while
+dirty) and console output survive refreshes. Dynamic text is inserted only via `textContent` / text
+nodes. Export builds a JSON download from `/api/channels` + `/api/outputs/config`; Import parses a
+picked file, validates its shape and pre-fills the Packages editor as a demo (no import endpoint);
+Download System Logs builds a placeholder snapshot from `/api/snmp` + `/api/workers`.
 
-`ui::tests` prove the asset table mapping and that none of the three assets reference external
-URLs, fonts, CDNs or `WebSocket`/`XMLHttpRequest`; `http.rs` tests cover `route_http()` and the real
-TCP response headers/bodies.
+`ui::tests` prove the asset table, self-contained/own-branded assets, navigation order, documented
+labels/tabs/port map, and that `app.js` implements the session gate, hash routing, dialogs,
+export/import/log actions and same-origin-only fetches; `http.rs` tests cover `route_http()` and the
+real TCP response headers/bodies.
 
 ## 6. Configuration models
 
@@ -339,5 +361,8 @@ file. Generated outputs and SNMP sections round-trip through `from_json` + `vali
 | `src/http.rs` | `tcp_listener_serves_web_gui_assets_with_correct_headers` | Real `TcpListener` round-trip for the three GUI assets: status 200, HTML/JS/CSS content types, `Content-Length`, `Connection: close`, `nosniff`, CSP header and exact embedded bodies; `POST /` returns JSON 405 |
 | `src/ui.rs` | `asset_table_maps_documented_paths_only` | `asset_for()` maps only `/`, `/index.html`, `/ui/app.js`, `/ui/style.css`; assets are non-empty with expected content types |
 | `src/ui.rs` | `assets_are_self_contained_and_own_branded` | Index contains own product name, SVG logo and asset links; no external URLs/fonts/CDNs/`@import`; vanilla same-origin `fetch`, 1500 ms polling, no `WebSocket`/`XMLHttpRequest` |
+| `src/ui.rs` | `navigation_follows_spa_route_order_and_keeps_diagnostics` | Left nav has `Sources`, `Programs`, `Encoders`, `Packages`, `Channels` in order with matching hash routes, then `Workers`/`SNMP` diagnostics and the `Protocol Console` entry; seven screen sections present |
+| `src/ui.rs` | `shell_menu_screens_and_dialogs_carry_documented_labels` | Sign In, account/system menu, screen, Configure Channel, Schedule dialogs, S3 hints, seven Settings tabs in order and reference port map labels are present; `Upload Assets` is disabled |
+| `src/ui.rs` | `app_js_implements_auth_gate_navigation_and_aligned_dialogs` | `app.js` uses `sessionStorage`, the `admin` demo gate, `#/signin` + `/live/*` routes, showModal dialogs, export/import/log handlers and only same-origin `fetchJson('/...')` targets; no `innerHTML`, no `new WebSocket` |
 | `tests/cli.rs` | `cli_version_reports_own_version_and_usage_errors` | Binary version output, `--version`, usage exit code 64 |
 | `tests/cli.rs` | `cli_gen_config_writes_valid_config_document` | Binary writes valid JSON config whose product/outputs/SNMP/OID sections validate |

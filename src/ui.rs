@@ -128,4 +128,280 @@ mod tests {
         assert!(APP_JS.contains("1500"));
         assert!(!APP_JS.contains("new WebSocket"));
     }
+
+    #[test]
+    fn navigation_follows_spa_route_order_and_keeps_diagnostics() {
+        // The five workspace destinations appear in the documented workflow order.
+        let primary = [
+            ("sources", "#/live/sources"),
+            ("programs", "#/live/programs"),
+            ("encoders", "#/live/encoders"),
+            ("packages", "#/live/packages"),
+            ("channels", "#/live/channels"),
+        ];
+        let mut last = 0usize;
+        for (route, href) in primary {
+            let marker = format!("data-route=\"{route}\"");
+            let pos = INDEX_HTML
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing nav link for {route}"));
+            assert!(pos >= last, "{route} must keep the documented order");
+            last = pos;
+            let link_start = INDEX_HTML[..pos].rfind("<a ").expect("anchor start");
+            let link_end = INDEX_HTML[pos..].find('>').expect("anchor end") + pos;
+            let anchor = &INDEX_HTML[link_start..link_end];
+            assert!(
+                anchor.contains(&format!("href=\"{href}\"")),
+                "anchor for {route} must target {href}"
+            );
+        }
+
+        // Diagnostics routes stay reachable after the primary destinations.
+        for (route, href) in [("workers", "#/live/workers"), ("snmp", "#/live/snmp")] {
+            let pos = INDEX_HTML
+                .find(&format!("data-route=\"{route}\""))
+                .unwrap_or_else(|| panic!("missing diagnostics link for {route}"));
+            assert!(
+                pos > last,
+                "{route} must come after the five primary destinations"
+            );
+            let link_start = INDEX_HTML[..pos]
+                .rfind("<a ")
+                .expect("diagnostics anchor start");
+            let link_end = INDEX_HTML[pos..].find('>').expect("diagnostics anchor end") + pos;
+            let anchor = &INDEX_HTML[link_start..link_end];
+            assert!(
+                anchor.contains(&format!("href=\"{href}\"")),
+                "diagnostics anchor for {route} must target {href}"
+            );
+        }
+        assert_eq!(INDEX_HTML.matches("data-route=\"").count(), 7);
+        assert!(
+            INDEX_HTML.contains("id=\"nav-console\""),
+            "protocol console entry point"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("data-screen=\"").count(),
+            7,
+            "seven screen sections"
+        );
+        for screen in [
+            "sources", "programs", "encoders", "packages", "channels", "workers", "snmp",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("data-screen=\"{screen}\"")),
+                "missing screen section {screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_menu_screens_and_dialogs_carry_documented_labels() {
+        let required = [
+            // Auth gate + account + system menus
+            "Sign In",
+            "Username",
+            "Password",
+            "Remember Me",
+            "sessionStorage",
+            "Local demo sign-in",
+            "Change Password",
+            "Log Out",
+            "Export Configuration",
+            "Import Configuration",
+            "Upload Assets",
+            "Upload Assets is not available in this build",
+            "Settings",
+            "Download System Logs",
+            "About",
+            // Workspace + diagnostics screens
+            "Sources",
+            "Programs",
+            "Encoders",
+            "Packages",
+            "Channels",
+            "Workers",
+            "SNMP",
+            "Command Protocol Console",
+            // Planned screens / disabled documented panels
+            "Planned · not available in this build",
+            "not available in this build",
+            "Source Statistics",
+            "Audio Tracks",
+            "Text Tracks",
+            "Configure Source",
+            "Add a new source.",
+            "Add a new program.",
+            "Configure Program",
+            "Trigger Conditions",
+            "Materials",
+            "Add a new material.",
+            "Make this segment active.",
+            "Streams",
+            "Add a new stream.",
+            "Custom Stream",
+            "All Presets",
+            "Remove this material.",
+            // Configure Channel dialog
+            "Configure Channel",
+            "Channel Start",
+            "Captioning",
+            "Name",
+            "Source",
+            "Description",
+            "Program",
+            "Video Stream",
+            "Audio Stream",
+            "Packages / Outputs",
+            "Package",
+            "Outputs",
+            "Cancel",
+            "Save",
+            "Close",
+            // Schedule dialogs
+            "Schedule Channel Activation",
+            "Month calendar grid",
+            "Scheduled Streams",
+            "Configure Channel Event",
+            "Event Time",
+            "Range",
+            "Start By",
+            "End By",
+            "Weekdays",
+            "Title",
+            "Schedule",
+            "Once",
+            "Daily",
+            "Weekly",
+            "Monthly",
+            "Invalid range.",
+            // Packages / outputs
+            "S3 Push state hints",
+            "s3Path + fileName",
+            "Retries",
+            "max_attempts",
+            "Manifest completion",
+            "#EXT-X-ENDLIST",
+            "&lt;/MPD&gt;",
+            "Save (demo)",
+            // Settings tabs and info
+            "Network Configuration",
+            "External Resources",
+            "Notifications",
+            "Thumbnails",
+            "Social Media Accounts",
+            "Audio Descriptions",
+            "Advanced",
+            // Reference port map
+            "8083",
+            "18000",
+            "8089",
+            "15000",
+            "1935",
+            "2379",
+            "163",
+        ];
+        for label in required {
+            assert!(
+                INDEX_HTML.contains(label),
+                "index.html is missing documented label {label:?}"
+            );
+        }
+
+        // Settings dialog has exactly the seven documented tabs in order.
+        let tab_marker = "data-settings-tab=\"";
+        assert_eq!(INDEX_HTML.matches(tab_marker).count(), 7);
+        let tabs = [
+            ("network", "Network Configuration"),
+            ("external", "External Resources"),
+            ("notifications", "Notifications"),
+            ("thumbnails", "Thumbnails"),
+            ("social", "Social Media Accounts"),
+            ("audio", "Audio Descriptions"),
+            ("advanced", "Advanced"),
+        ];
+        let mut last = 0usize;
+        for (key, label) in tabs {
+            let marker = format!("id=\"settings-tab-{key}\"");
+            let pos = INDEX_HTML
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing settings tab {key}"));
+            assert!(pos > last || last == 0, "settings tab {key} out of order");
+            last = pos;
+            let end = INDEX_HTML[pos..].find("</button>").expect("tab button end") + pos;
+            assert!(
+                INDEX_HTML[pos..end].contains(label),
+                "settings tab {key} must be labelled {label}"
+            );
+            assert!(INDEX_HTML.contains(&format!("id=\"settings-panel-{key}\"")));
+        }
+
+        // Upload Assets is offered disabled; configured output secret stays hidden.
+        let upload_pos = INDEX_HTML.find("id=\"menu-upload-assets\"").unwrap();
+        let upload_end = INDEX_HTML[upload_pos..].find('>').unwrap() + upload_pos;
+        assert!(INDEX_HTML[upload_pos..upload_end].contains("disabled"));
+    }
+
+    #[test]
+    fn app_js_implements_auth_gate_navigation_and_aligned_dialogs() {
+        for needle in [
+            "sessionStorage",
+            "sessionStorage.setItem(SESSION_KEY",
+            "sessionStorage.removeItem(SESSION_KEY",
+            "DEMO_USERNAME = 'admin'",
+            "#/signin",
+            "#/live/sources",
+            "'/live/programs'",
+            "'/live/encoders'",
+            "'/live/packages'",
+            "'/live/channels'",
+            "'/live/workers'",
+            "'/live/snmp'",
+            "showModal",
+            "SCREEN_TITLES",
+            "renderChannels",
+            "handleSignIn",
+            "signOut",
+            "openPasswordDialog",
+            "exportConfiguration",
+            "handleImportFile",
+            "downloadSystemLogs",
+            "openChannelDialog",
+            "handleChannelDialogSubmit",
+            "openScheduleDialog",
+            "renderCalendar",
+            "selectSettingsTab",
+            "validateOutputsForm",
+            "openConsole",
+            "/api/channels",
+            "/api/workers",
+            "/api/outputs/config",
+            "/api/snmp",
+            "REFRESH_MS = 1500",
+            "downloadJson",
+        ] {
+            assert!(APP_JS.contains(needle), "app.js is missing {needle:?}");
+        }
+
+        // No external origins are contacted: every fetch target is a same-origin path.
+        let mut call_count = 0usize;
+        for (index, _) in APP_JS.match_indices("fetchJson(") {
+            if APP_JS[..index].ends_with("function ") {
+                continue;
+            }
+            let rest = APP_JS[index + "fetchJson(".len()..].trim_start();
+            call_count += 1;
+            assert!(
+                rest.starts_with("'/") || rest.starts_with("`/"),
+                "fetchJson call must use a same-origin path, found {:?}",
+                rest.chars().take(24).collect::<String>()
+            );
+        }
+        assert!(
+            call_count >= 8,
+            "expected the documented data routes to be fetched"
+        );
+        assert!(!APP_JS.contains("new WebSocket"));
+        assert!(!APP_JS.contains("innerHTML"));
+    }
 }

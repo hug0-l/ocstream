@@ -4,179 +4,801 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="OpenCapture Stream control room: channels, workers, outputs, SNMP and the command protocol envelope.">
-  <title>OpenCapture Stream · Control Room</title>
+  <meta name="description" content="OpenCapture Stream control room: sign-in gate, entity workspace, channels, packages, encoders, SNMP settings and the command protocol diagnostics console.">
+  <title>OpenCapture Stream</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/style.css">
   <script src="/ui/app.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to dashboard</a>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-  <header class="topbar">
-    <div class="brand">
-      <svg class="logo" viewBox="0 0 48 48" role="img" aria-label="OpenCapture Stream logo">
-        <defs>
-          <linearGradient id="oc-mark-warm" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#ffbe63"/>
-            <stop offset="1" stop-color="#ff4b3e"/>
-          </linearGradient>
-        </defs>
-        <rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="#0d141f" stroke="#243349" stroke-width="1.5"/>
-        <circle cx="24" cy="24" r="5.2" fill="url(#oc-mark-warm)"/>
-        <path d="M15.2 15.2a12.4 12.4 0 0 0 0 17.6" fill="none" stroke="url(#oc-mark-warm)" stroke-width="2.6" stroke-linecap="round"/>
-        <path d="M32.8 15.2a12.4 12.4 0 0 1 0 17.6" fill="none" stroke="url(#oc-mark-warm)" stroke-width="2.6" stroke-linecap="round"/>
-        <path d="M10.4 10.4a19.2 19.2 0 0 0 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
-        <path d="M37.6 10.4a19.2 19.2 0 0 1 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
-      </svg>
-      <div class="brand-text">
-        <h1>OpenCapture <span>Stream</span></h1>
-        <p class="service" id="service-name">OpenCapture Stream Service</p>
-      </div>
-      <span class="version-pill" id="version-pill" title="Product version">v0.1.0</span>
-    </div>
-
-    <div class="topbar-right">
-      <div class="tally" id="tally" title="Lights up while at least one worker is running">
-        <span class="tally-dot" aria-hidden="true"></span>
-        <span id="tally-label">IDLE</span>
-      </div>
-      <div class="header-stat">
-        <span class="label">Live workers</span>
-        <span class="value"><strong id="worker-count">0</strong><small> / <span id="worker-total">0</span></small></span>
-      </div>
-      <div class="conn" id="conn" role="status" aria-live="polite">
-        <span class="conn-dot" aria-hidden="true"></span>
-        <span id="conn-label">Connecting…</span>
-      </div>
-      <button class="btn btn-ghost" id="refresh-button" type="button" title="Poll every API route now">Refresh</button>
-    </div>
-  </header>
-
-  <main class="dashboard" id="main">
-    <!-- Channels -->
-    <section class="panel panel-channels" aria-labelledby="channels-title">
-      <header class="panel-head">
-        <div>
-          <p class="panel-kicker">01 · Routing</p>
-          <h2 id="channels-title">Channels</h2>
+  <!-- ============================= Sign In gate ============================= -->
+  <section class="auth-view" id="view-signin" aria-labelledby="signin-title">
+    <header class="auth-top">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 48 48" role="img" aria-label="OpenCapture Stream logo">
+          <defs>
+            <linearGradient id="oc-mark-warm-signin" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#ffbe63"/>
+              <stop offset="1" stop-color="#ff4b3e"/>
+            </linearGradient>
+          </defs>
+          <rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="#0d141f" stroke="#243349" stroke-width="1.5"/>
+          <circle cx="24" cy="24" r="5.2" fill="url(#oc-mark-warm-signin)"/>
+          <path d="M15.2 15.2a12.4 12.4 0 0 0 0 17.6" fill="none" stroke="url(#oc-mark-warm-signin)" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M32.8 15.2a12.4 12.4 0 0 1 0 17.6" fill="none" stroke="url(#oc-mark-warm-signin)" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M10.4 10.4a19.2 19.2 0 0 0 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+          <path d="M37.6 10.4a19.2 19.2 0 0 1 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+        </svg>
+        <div class="brand-text">
+          <h1 class="brand-title">OpenCapture <span>Stream</span></h1>
+          <p class="service">OpenCapture Stream Service</p>
         </div>
-        <div class="panel-meta">
-          <span class="pill" id="channel-count">0 channels</span>
-          <span class="pill pill-quiet" id="last-updated" title="Last successful API poll">Updated —</span>
-        </div>
-      </header>
+      </div>
+      <span class="version-pill" id="signin-version">v0.1.0</span>
+    </header>
 
-      <form class="new-channel" id="channel-form" autocomplete="off" novalidate>
+    <main class="auth-main">
+      <form class="auth-card panel" id="signin-form" autocomplete="off" novalidate>
+        <p class="panel-kicker">Control room access</p>
+        <h2 class="auth-title" id="signin-title">Sign In</h2>
+        <p class="auth-sub">OpenCapture Stream Service · local demo gate</p>
+
         <div class="field">
-          <label for="channel-name">Channel name</label>
-          <input id="channel-name" name="name" type="text" placeholder="Studio A" maxlength="120" required>
+          <label for="signin-username">Username</label>
+          <input id="signin-username" name="username" type="text" placeholder="admin" maxlength="80" autocapitalize="off" spellcheck="false" required>
         </div>
         <div class="field">
-          <label for="channel-source">Source</label>
-          <input id="channel-source" name="source" type="text" placeholder="sdi://1" maxlength="200" required>
+          <label for="signin-password">Password</label>
+          <input id="signin-password" name="password" type="password" placeholder="Password" maxlength="200" autocomplete="off" required>
         </div>
-        <button class="btn btn-primary" type="submit" id="channel-submit">Create channel</button>
-        <p class="form-msg" id="channel-form-msg" role="status" aria-live="polite"></p>
+        <label class="check-row">
+          <input id="signin-remember" type="checkbox">
+          <span>Remember Me</span>
+        </label>
+        <p class="form-msg bad" id="signin-error" role="alert"></p>
+        <button class="btn btn-primary btn-block" type="submit">Sign In</button>
+        <p class="auth-note">
+          Local demo sign-in: use <code>admin</code> with any non-empty password. The demo session is kept in this
+          tab's <code>sessionStorage</code>; the REST API and the (not yet attached) WebSocket transport are
+          unauthenticated in this build.
+        </p>
       </form>
+    </main>
 
-      <div class="table-wrap">
-        <table class="channel-table">
-          <colgroup>
-            <col class="col-id">
-            <col class="col-name">
-            <col class="col-source">
-            <col class="col-state">
-            <col class="col-workers">
-            <col class="col-actions">
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col" class="col-id">ID</th>
-              <th scope="col">Name</th>
-              <th scope="col">Source</th>
-              <th scope="col">State</th>
-              <th scope="col">Workers</th>
-              <th scope="col" class="col-actions">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="channel-rows">
-            <tr class="empty-row"><td colspan="6">Loading channels…</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <footer class="auth-foot">
+      <span>OpenCapture Stream · clean-room control room</span>
+      <span>Own branding · same-origin assets only · no external requests</span>
+    </footer>
+  </section>
 
-    <!-- Workers -->
-    <section class="panel panel-workers" aria-labelledby="workers-title">
-      <header class="panel-head">
-        <div>
-          <p class="panel-kicker">02 · Processes</p>
-          <h2 id="workers-title">Workers</h2>
+  <!-- ============================= App shell ============================= -->
+  <div class="shell" id="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="logo logo-sm" viewBox="0 0 48 48" role="img" aria-label="OpenCapture Stream logo">
+            <defs>
+              <linearGradient id="oc-mark-warm-shell" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#ffbe63"/>
+                <stop offset="1" stop-color="#ff4b3e"/>
+              </linearGradient>
+            </defs>
+            <rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="#0d141f" stroke="#243349" stroke-width="1.5"/>
+            <circle cx="24" cy="24" r="5.2" fill="url(#oc-mark-warm-shell)"/>
+            <path d="M15.2 15.2a12.4 12.4 0 0 0 0 17.6" fill="none" stroke="url(#oc-mark-warm-shell)" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M32.8 15.2a12.4 12.4 0 0 1 0 17.6" fill="none" stroke="url(#oc-mark-warm-shell)" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M10.4 10.4a19.2 19.2 0 0 0 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+            <path d="M37.6 10.4a19.2 19.2 0 0 1 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+          </svg>
+          <div class="brand-text">
+            <h1 class="brand-title">OpenCapture <span>Stream</span></h1>
+            <p class="service" id="service-name">OpenCapture Stream Service</p>
+          </div>
+          <span class="version-pill" id="version-pill" title="Product version">v0.1.0</span>
         </div>
-        <div class="panel-meta">
-          <span class="pill" id="workers-pill">0 active / 0 total</span>
-        </div>
-      </header>
-
-      <div class="worker-summary" id="worker-summary">
-        <div class="stat-box active"><span>Active</span><strong id="workers-active">0</strong></div>
-        <div class="stat-box idle"><span>Idle</span><strong id="workers-idle">0</strong></div>
-        <div class="stat-box total"><span>Slots</span><strong id="workers-total">0</strong></div>
       </div>
 
-      <ul class="worker-list" id="worker-list" aria-label="Worker rows per channel"></ul>
-      <div class="empty" id="worker-empty" hidden>
-        <strong>No worker slots yet</strong>
-        Every channel owns three slots — Program, Encode and Preview — shown here as soon as a channel exists.
+      <div class="topbar-right">
+        <div class="tally" id="tally" title="Lights up while at least one worker is running">
+          <span class="tally-dot" aria-hidden="true"></span>
+          <span id="tally-label">IDLE</span>
+        </div>
+        <div class="header-stat" title="Running workers across all channels">
+          <span class="label">Live workers</span>
+          <span class="value"><strong id="worker-count">–</strong><small> / <span id="worker-total">–</span></small></span>
+        </div>
+        <div class="conn" id="conn" role="status" aria-live="polite">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span id="conn-label">Connecting…</span>
+        </div>
+
+        <!-- Account menu -->
+        <div class="menu-wrap">
+          <button class="icon-btn account-btn" id="account-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Account">
+            <span class="avatar" aria-hidden="true">A</span>
+            <span class="account-name" id="account-name">admin</span>
+            <span class="caret" aria-hidden="true">▾</span>
+          </button>
+          <div class="menu" id="account-menu" role="menu" aria-label="Account" hidden>
+            <button class="menu-item" role="menuitem" id="menu-change-password" type="button">Change Password</button>
+            <div class="menu-sep" role="separator"></div>
+            <button class="menu-item menu-item-danger" role="menuitem" id="menu-sign-out" type="button">Log Out</button>
+          </div>
+        </div>
+
+        <!-- Overflow menu -->
+        <div class="menu-wrap">
+          <button class="icon-btn icon-btn-square" id="overflow-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="overflow-menu" title="System menu" aria-label="System menu">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="3" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="8" cy="13" r="1.3"/></svg>
+          </button>
+          <div class="menu" id="overflow-menu" role="menu" aria-label="System" hidden>
+            <button class="menu-item" role="menuitem" id="menu-export" type="button">Export Configuration</button>
+            <button class="menu-item" role="menuitem" id="menu-import" type="button">Import Configuration</button>
+            <button class="menu-item" role="menuitem" id="menu-upload-assets" type="button" disabled title="Upload Assets is not available in this build">Upload Assets</button>
+            <div class="menu-sep" role="separator"></div>
+            <button class="menu-item" role="menuitem" id="menu-settings" type="button">Settings</button>
+            <button class="menu-item" role="menuitem" id="menu-logs" type="button">Download System Logs</button>
+            <div class="menu-sep" role="separator"></div>
+            <button class="menu-item" role="menuitem" id="menu-about" type="button">About</button>
+          </div>
+        </div>
+        <input type="file" id="import-file" accept=".json,application/json" hidden>
       </div>
-    </section>
+    </header>
 
-    <!-- Outputs -->
-    <section class="panel panel-outputs" aria-labelledby="outputs-title">
-      <header class="panel-head">
-        <div>
-          <p class="panel-kicker">03 · Delivery</p>
-          <h2 id="outputs-title">Outputs</h2>
-        </div>
-        <div class="panel-meta">
-          <span class="pill" id="outputs-pill">Loading…</span>
-        </div>
-      </header>
+    <div class="shell-body">
+      <!-- Left navigation: original five destinations in workflow order, then diagnostics -->
+      <nav class="sidenav" id="sidenav" aria-label="Primary navigation">
+        <p class="nav-label">Workspace</p>
+        <ul class="nav-list">
+          <li>
+            <a class="nav-link" href="#/live/sources" data-route="sources">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/><path d="M4.4 4.4a5.1 5.1 0 0 0 0 7.2M11.6 4.4a5.1 5.1 0 0 1 0 7.2"/></svg>
+              <span>Sources</span>
+            </a>
+          </li>
+          <li>
+            <a class="nav-link" href="#/live/programs" data-route="programs">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l6 3-6 3-6-3 6-3z"/><path d="M2 8l6 3 6-3M2 11l6 3 6-3"/></svg>
+              <span>Programs</span>
+            </a>
+          </li>
+          <li>
+            <a class="nav-link" href="#/live/encoders" data-route="encoders">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/><path d="M6 1.5v2M10 1.5v2M6 12.5v2M10 12.5v2M1.5 6h2M1.5 10h2M12.5 6h2M12.5 10h2"/></svg>
+              <span>Encoders</span>
+            </a>
+          </li>
+          <li>
+            <a class="nav-link" href="#/live/packages" data-route="packages">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.5L8 2.5l5.5 3v5L8 13.5l-5.5-3v-5z"/><path d="M2.5 5.5L8 8.5l5.5-3M8 8.5v5"/></svg>
+              <span>Packages</span>
+            </a>
+          </li>
+          <li>
+            <a class="nav-link" href="#/live/channels" data-route="channels">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="3.2" rx="1"/><rect x="2" y="9.4" width="12" height="3.2" rx="1"/><path d="M4.5 4.6h.01M4.5 11h.01"/></svg>
+              <span>Channels</span>
+              <span class="nav-count" id="nav-channel-count">0</span>
+            </a>
+          </li>
+        </ul>
 
-      <dl class="kv" id="outputs-kv"></dl>
-      <p class="status-line" id="outputs-note">Loading output configuration…</p>
-      <noscript><p class="status-line bad">JavaScript is required to load the configuration panels.</p></noscript>
-    </section>
+        <p class="nav-label">Diagnostics</p>
+        <ul class="nav-list">
+          <li>
+            <a class="nav-link" href="#/live/workers" data-route="workers">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8h3l2-4 3 8 2-4h3"/></svg>
+              <span>Workers</span>
+              <span class="nav-count" id="nav-worker-count">0</span>
+            </a>
+          </li>
+          <li>
+            <a class="nav-link" href="#/live/snmp" data-route="snmp">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.2a5.5 5.5 0 1 1 11 0"/><path d="M8 10.6l3-4"/><circle cx="8" cy="10.6" r="0.9" fill="currentColor" stroke="none"/></svg>
+              <span>SNMP</span>
+            </a>
+          </li>
+          <li>
+            <button class="nav-link nav-button" id="nav-console" type="button">
+              <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M5 6.4l2 1.6-2 1.6M8.5 9.6h2.6"/></svg>
+              <span>Protocol Console</span>
+            </button>
+          </li>
+        </ul>
 
-    <!-- SNMP -->
-    <section class="panel panel-snmp" aria-labelledby="snmp-title">
-      <header class="panel-head">
-        <div>
-          <p class="panel-kicker">04 · Telemetry</p>
-          <h2 id="snmp-title">SNMP</h2>
+        <div class="sidenav-foot">
+          <p class="nav-note">Embedded control room<br>Own branding · same-origin only</p>
         </div>
-        <div class="panel-meta">
-          <span class="pill" id="snmp-pill">Loading…</span>
-        </div>
-      </header>
+      </nav>
 
-      <dl class="kv" id="snmp-kv"></dl>
-      <p class="status-line" id="snmp-note">Loading SNMP configuration…</p>
-    </section>
+      <main class="content" id="main" tabindex="-1">
 
-    <!-- Command protocol console -->
-    <section class="panel panel-console" aria-labelledby="console-title">
-      <header class="panel-head">
-        <div>
-          <p class="panel-kicker">05 · Protocol</p>
-          <h2 id="console-title">Command protocol console</h2>
-        </div>
-        <div class="panel-meta">
-          <span class="pill pill-warn">Client-side simulation</span>
-        </div>
-      </header>
+        <!-- ===================== Sources (planned) ===================== -->
+        <section class="screen" data-screen="sources" aria-labelledby="sources-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Workspace · /live/sources</p>
+              <h1 class="screen-title" id="sources-title">Sources</h1>
+            </div>
+            <span class="pill pill-warn">Planned · not available in this build</span>
+          </header>
+          <div class="planned-banner" role="note">
+            <strong>Sources is a planned screen.</strong>
+            Capture sources, machine inventory and track routing arrive with the capture/WebSocket layer. The
+            documented panels, fields and actions below are shown disabled for layout alignment only; no source
+            backend is attached to this build.
+          </div>
 
+          <div class="split">
+            <aside class="pane-list" aria-label="Sources list">
+              <div class="pane-head">
+                <h2>Sources</h2>
+                <button class="icon-btn" type="button" disabled title="Add a new source." aria-label="Add a new source.">+</button>
+              </div>
+              <p class="pane-group">Local machine</p>
+              <ul class="entity-list">
+                <li class="entity-item is-placeholder">
+                  <span class="entity-name">No sources</span>
+                  <span class="entity-meta">Source inventory is planned</span>
+                </li>
+              </ul>
+              <div class="pane-section">
+                <h3>Configure Source</h3>
+                <div class="field">
+                  <label for="planned-source-name">Name</label>
+                  <input id="planned-source-name" type="text" placeholder="Source name" disabled>
+                </div>
+                <div class="field">
+                  <label for="planned-source-description">Description</label>
+                  <input id="planned-source-description" type="text" placeholder="Optional description" disabled>
+                </div>
+                <div class="field">
+                  <label for="planned-source-type">Source type</label>
+                  <select id="planned-source-type" disabled>
+                    <option>SDI / transport stream (planned)</option>
+                  </select>
+                </div>
+                <p class="note">Add a new source. · Edit this source. · Remove this source. — disabled placeholders.</p>
+              </div>
+            </aside>
+
+            <div class="pane-detail">
+              <div class="detail-toolbar">
+                <div>
+                  <p class="panel-kicker">Source detail</p>
+                  <h2 class="detail-title">Source preview</h2>
+                  <p class="detail-sub">Preview, statistics and track panels</p>
+                </div>
+                <div class="toolbar-actions">
+                  <button class="btn btn-sm" type="button" disabled title="Show detailed source statistics.">Source Statistics</button>
+                  <button class="btn btn-sm" type="button" disabled title="Edit this source.">Configure Source</button>
+                  <button class="btn btn-sm btn-danger" type="button" disabled title="Remove this source.">Remove Source</button>
+                </div>
+              </div>
+
+              <div class="placeholder-grid">
+                <div class="panel placeholder-card">
+                  <h3>Preview</h3>
+                  <div class="preview-mock" aria-hidden="true">
+                    <span class="preview-mock-ring"></span>
+                    <span class="preview-mock-text">Source preview planned</span>
+                  </div>
+                  <p class="note">Preview playback requires the capture layer, which is not part of this build.</p>
+                </div>
+
+                <div class="panel placeholder-card">
+                  <h3>Audio Tracks</h3>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm" type="button" disabled title="Add a new track.">Add a new track.</button>
+                    <button class="btn btn-sm" type="button" disabled title="Duplicate this track.">Duplicate</button>
+                    <button class="btn btn-sm" type="button" disabled title="Edit this track.">Edit</button>
+                    <button class="btn btn-sm" type="button" disabled title="Remove this track.">Remove</button>
+                  </div>
+                  <p class="note">Audio track selection is not available in this build.</p>
+
+                  <h3 class="mt">Text Tracks</h3>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm" type="button" disabled title="Add a new track.">Add a new track.</button>
+                    <button class="btn btn-sm" type="button" disabled title="Duplicate this track.">Duplicate</button>
+                    <button class="btn btn-sm" type="button" disabled title="Edit this track.">Edit</button>
+                    <button class="btn btn-sm" type="button" disabled title="Remove this track.">Remove</button>
+                  </div>
+                  <p class="note">Closed-caption text tracks are not available in this build.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== Programs (planned) ===================== -->
+        <section class="screen" data-screen="programs" aria-labelledby="programs-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Workspace · /live/programs</p>
+              <h1 class="screen-title" id="programs-title">Programs</h1>
+            </div>
+            <span class="pill pill-warn">Planned · not available in this build</span>
+          </header>
+          <div class="planned-banner" role="note">
+            <strong>Programs is a planned screen.</strong>
+            Program → Rendition → Segment → Material building, trigger conditions and resource browsing need the
+            program/composition backend. Panels, fields and action labels are shown disabled for layout alignment.
+          </div>
+
+          <div class="split">
+            <aside class="pane-list" aria-label="Programs list">
+              <div class="pane-head">
+                <h2>Programs</h2>
+                <button class="icon-btn" type="button" disabled title="Add a new program." aria-label="Add a new program.">+</button>
+              </div>
+              <p class="pane-group">Standard · Custom</p>
+              <ul class="entity-list">
+                <li class="entity-item is-placeholder"><span class="entity-name">No programs</span><span class="entity-meta">Program inventory is planned</span></li>
+                <li class="entity-item is-placeholder"><span class="entity-name">Standard program</span><span class="entity-meta">AddStandardProgram · disabled</span></li>
+                <li class="entity-item is-placeholder"><span class="entity-name">Custom program</span><span class="entity-meta">AddCustomProgram · disabled</span></li>
+              </ul>
+              <div class="pane-section">
+                <h3>Program structure</h3>
+                <ol class="tree-list">
+                  <li>Program
+                    <ol>
+                      <li>Rendition
+                        <ol>
+                          <li>Segment</li>
+                          <li>Material</li>
+                        </ol>
+                      </li>
+                    </ol>
+                  </li>
+                </ol>
+                <div class="field">
+                  <label for="planned-program-name">Configure Program — Name</label>
+                  <input id="planned-program-name" type="text" placeholder="Program name" disabled>
+                </div>
+                <p class="note">Copy Program · Edit Program · Remove Program · View Program — disabled placeholders.</p>
+              </div>
+            </aside>
+
+            <div class="pane-detail">
+              <div class="detail-toolbar">
+                <div>
+                  <p class="panel-kicker">Segment detail</p>
+                  <h2 class="detail-title">Materials</h2>
+                  <p class="detail-sub">Preview canvas, segment materials and trigger conditions</p>
+                </div>
+                <div class="toolbar-actions">
+                  <button class="btn btn-sm" type="button" disabled title="Manage the start and end conditions of this segment.">Trigger Conditions</button>
+                  <button class="btn btn-sm" type="button" disabled title="Make this segment active.">Make this segment active.</button>
+                </div>
+              </div>
+
+              <div class="placeholder-grid">
+                <div class="panel placeholder-card">
+                  <h3>Segment preview</h3>
+                  <div class="preview-mock" aria-hidden="true">
+                    <span class="preview-mock-ring"></span>
+                    <span class="preview-mock-text">Canvas and overlays planned</span>
+                  </div>
+                  <p class="note">Resource browser: read-only <code>Resource</code> field, <code>Browse</code> button and folder/file list are planned.</p>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm" type="button" disabled title="Browse resources.">Browse</button>
+                  </div>
+                </div>
+
+                <div class="panel placeholder-card">
+                  <h3>Materials</h3>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm" type="button" disabled title="Add a new material.">Add a new material.</button>
+                    <button class="btn btn-sm" type="button" disabled title="Duplicate this material.">Duplicate</button>
+                    <button class="btn btn-sm" type="button" disabled title="Edit this material.">Edit</button>
+                    <button class="btn btn-sm" type="button" disabled title="Remove this material.">Remove</button>
+                  </div>
+                  <p class="note">Material reordering and trigger conditions are not available in this build.</p>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="planned-condition-start">Trigger Conditions — Start</label>
+                      <select id="planned-condition-start" disabled><option>Start condition (planned)</option></select>
+                    </div>
+                    <div class="field">
+                      <label for="planned-condition-end">Trigger Conditions — End</label>
+                      <select id="planned-condition-end" disabled><option>End condition (planned)</option></select>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== Encoders (Workers live + Streams planned) ===================== -->
+        <section class="screen" data-screen="encoders" aria-labelledby="encoders-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Workspace · /live/encoders</p>
+              <h1 class="screen-title" id="encoders-title">Encoders</h1>
+            </div>
+            <span class="pill pill-ok">Workers live · Streams planned</span>
+          </header>
+
+          <div class="split">
+            <aside class="pane-list" aria-label="Encoders list">
+              <div class="pane-head">
+                <h2>Encoders</h2>
+                <button class="icon-btn" type="button" disabled title="Add a new encoder." aria-label="Add a new encoder.">+</button>
+              </div>
+              <p class="pane-group">Local machine</p>
+              <ul class="entity-list">
+                <li class="entity-item is-placeholder">
+                  <span class="entity-name">Encoder inventory planned</span>
+                  <span class="entity-meta">No encoder backend in this build</span>
+                </li>
+              </ul>
+              <div class="pane-section">
+                <h3>Encoder detail</h3>
+                <div class="toolbar-actions">
+                  <button class="btn btn-sm" type="button" disabled title="Copy this encoder.">Copy</button>
+                  <button class="btn btn-sm" type="button" disabled title="Edit this encoder.">Edit</button>
+                  <button class="btn btn-sm btn-danger" type="button" disabled title="Remove this encoder.">Remove</button>
+                </div>
+                <p class="note">Encoder configuration is planned. The live worker model is shown in the detail pane.</p>
+              </div>
+            </aside>
+
+            <div class="pane-detail">
+              <section class="panel" aria-labelledby="encoders-workers-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Live backend · GET /api/workers</p>
+                    <h2 class="card-title" id="encoders-workers-title">Workers</h2>
+                  </div>
+                  <span class="pill" id="workers-pill">Loading…</span>
+                </div>
+                <div class="worker-summary">
+                  <div class="stat-box active"><span>Active</span><strong id="workers-active">–</strong></div>
+                  <div class="stat-box idle"><span>Idle</span><strong id="workers-idle">–</strong></div>
+                  <div class="stat-box total"><span>Slots</span><strong id="workers-total">–</strong></div>
+                </div>
+                <ul class="worker-list" id="worker-list" aria-label="Worker rows per channel"></ul>
+                <div class="empty" id="worker-empty" hidden>Loading workers…</div>
+              </section>
+
+              <section class="panel" aria-labelledby="encoders-streams-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Planned</p>
+                    <h2 class="card-title" id="encoders-streams-title">Streams</h2>
+                  </div>
+                  <span class="pill pill-warn">not available in this build</span>
+                </div>
+                <div class="toolbar-actions">
+                  <button class="btn btn-sm" type="button" disabled title="Add a new stream.">Add a new stream.</button>
+                  <button class="btn btn-sm" type="button" disabled title="Custom Stream">Custom Stream</button>
+                  <button class="btn btn-sm" type="button" disabled title="Add All Presets">All Presets</button>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th scope="col">Stream</th><th scope="col">Preset</th><th scope="col" class="col-actions">Actions</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr class="empty-row">
+                        <td colspan="3">
+                          <strong>No streams in this build</strong>
+                          Stream presets, custom streams and encoder stream editing are planned. Worker state above is live.
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== Packages (Outputs config live) ===================== -->
+        <section class="screen" data-screen="packages" aria-labelledby="packages-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Workspace · /live/packages</p>
+              <h1 class="screen-title" id="packages-title">Packages</h1>
+            </div>
+            <span class="pill pill-ok">Outputs live · editing demo</span>
+          </header>
+
+          <div class="split">
+            <aside class="pane-list" aria-label="Packages list">
+              <div class="pane-head">
+                <h2>Packages</h2>
+                <button class="icon-btn" type="button" disabled title="Add a new package." aria-label="Add a new package.">+</button>
+              </div>
+              <p class="pane-group">Configured output package</p>
+              <ul class="entity-list" id="package-list">
+                <li class="entity-item is-placeholder"><span class="entity-name">Loading package…</span></li>
+              </ul>
+              <p class="pane-group">Variants</p>
+              <div class="entity-item is-placeholder">
+                <span class="entity-name">Primary output variant</span>
+                <span class="entity-meta">push / deploy from GET /api/outputs/config</span>
+              </div>
+              <div class="toolbar-actions">
+                <button class="btn btn-sm" type="button" disabled title="Add a new variant.">Add a new variant.</button>
+                <button class="btn btn-sm" type="button" disabled title="Preview the output of this package.">Preview Package</button>
+              </div>
+              <p class="note">Package inventory editing and Preview Package are planned. The single configured S3-compatible output below is live and read-only.</p>
+            </aside>
+
+            <div class="pane-detail">
+              <section class="panel" aria-labelledby="outputs-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Live backend · GET /api/outputs/config</p>
+                    <h2 class="card-title" id="outputs-title">Outputs</h2>
+                  </div>
+                  <span class="pill" id="outputs-pill">Loading…</span>
+                </div>
+                <dl class="kv" id="outputs-kv"></dl>
+                <p class="status-line" id="outputs-note">Loading output configuration…</p>
+              </section>
+
+              <section class="panel" aria-labelledby="outputs-form-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Edit / validate demo</p>
+                    <h2 class="card-title" id="outputs-form-title">Package configuration</h2>
+                  </div>
+                  <span class="pill pill-quiet">no update endpoint</span>
+                </div>
+                <form id="outputs-form" class="config-form" autocomplete="off" novalidate>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="output-mode">Mode</label>
+                      <select id="output-mode">
+                        <option value="push">push</option>
+                        <option value="deploy">deploy</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="output-bucket">Bucket</label>
+                      <input id="output-bucket" type="text" placeholder="Bucket name" maxlength="120" spellcheck="false">
+                    </div>
+                    <div class="field field-span">
+                      <label for="output-endpoint">Endpoint</label>
+                      <input id="output-endpoint" type="text" placeholder="Scheme + host + optional port" maxlength="240" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="output-access-key">Access key</label>
+                      <input id="output-access-key" type="text" placeholder="Access key" maxlength="120" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="output-secret">Secret key</label>
+                      <input id="output-secret" type="password" placeholder="Leave blank to keep the stored secret (hidden)" maxlength="200" autocomplete="new-password">
+                    </div>
+                  </div>
+                  <div class="toolbar-actions form-actions">
+                    <button class="btn btn-sm" type="button" id="outputs-validate">Validate</button>
+                    <button class="btn btn-sm btn-primary" type="submit" id="outputs-save">Save (demo)</button>
+                    <button class="btn btn-sm" type="button" id="outputs-reset">Reset</button>
+                  </div>
+                  <p class="form-msg" id="outputs-form-msg" role="status" aria-live="polite"></p>
+                </form>
+                <p class="note">Validation mirrors the pure rules in <code>outputs.rs</code> (lowercase scheme with host, non-empty bucket and keys, mode push/deploy). No PUT route exists, so Save only validates locally and never displays or transmits the stored secret.</p>
+              </section>
+
+              <section class="panel" aria-labelledby="s3-hints-title">
+                <div class="card-head">
+                  <div>
+                    <p class="panel-kicker">Model reference</p>
+                    <h2 class="card-title" id="s3-hints-title">S3 Push state hints</h2>
+                  </div>
+                  <span class="pill pill-quiet">no upload transport</span>
+                </div>
+                <div class="hint-grid">
+                  <div class="hint-card">
+                    <h3>Object key</h3>
+                    <p><code>s3Path + fileName</code> — the prefix is normalized to end with <code>/</code>; for example prefix <code>out/cam1</code> and <code>seg0001.ts</code> become <code>out/cam1/seg0001.ts</code>.</p>
+                  </div>
+                  <div class="hint-card">
+                    <h3>Retries</h3>
+                    <p>Failed uploads are retried per file up to <code>max_attempts</code> (default <strong>3</strong>); after the last failure the file is listed under <code>failed</code>.</p>
+                  </div>
+                  <div class="hint-card">
+                    <h3>Manifest completion</h3>
+                    <p>Completion is observed from manifest content: <code>.m3u8</code> must contain <code>#EXT-X-ENDLIST</code>; <code>.mpd</code> must contain <code>&lt;/MPD&gt;</code>.</p>
+                  </div>
+                </div>
+                <p class="note">Read-only summary of the pure state machine in <code>src/s3push.rs</code>; this build performs no network transfer.</p>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== Channels (live backend) ===================== -->
+        <section class="screen" data-screen="channels" aria-labelledby="channels-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Workspace · /live/channels</p>
+              <h1 class="screen-title" id="channels-title">Channels</h1>
+            </div>
+            <div class="panel-meta">
+              <span class="pill" id="channel-count">0 channels</span>
+              <span class="pill pill-quiet" id="last-updated" title="Last successful API poll">Updated —</span>
+            </div>
+          </header>
+
+          <div class="split channels-split">
+            <aside class="pane-list" aria-label="Channel list">
+              <div class="pane-head">
+                <h2>Channels</h2>
+                <button class="icon-btn" id="channel-add-button" type="button" title="Add a new channel." aria-label="Add a new channel.">+</button>
+              </div>
+              <p class="pane-group">Local machine</p>
+              <ul class="entity-list" id="channel-list" aria-label="Channels"></ul>
+              <div class="empty small" id="channel-list-empty" hidden>
+                <strong>No channels yet</strong>
+                Use “Configure Channel” to create one.
+              </div>
+              <button class="btn btn-sm btn-block" id="channel-configure-button" type="button">Configure Channel…</button>
+              <p class="note">Lifecycle: Waiting → Recording → Pending → Complete. Create and drive channels through the existing REST API.</p>
+            </aside>
+
+            <div class="pane-detail">
+              <div class="empty" id="channel-detail-empty" hidden>
+                <strong>No channel selected</strong>
+                Select a channel from the list or configure a new channel to begin.
+                <div class="empty-actions">
+                  <button class="btn btn-primary btn-sm" id="channel-empty-configure" type="button">Configure Channel</button>
+                </div>
+              </div>
+
+              <div id="channel-detail" hidden>
+                <div class="detail-toolbar">
+                  <div>
+                    <p class="panel-kicker">Channel detail</p>
+                    <h2 class="detail-title" id="detail-name">—</h2>
+                    <p class="detail-sub">
+                      <span class="chan-id" id="detail-id">#</span>
+                      <span class="sep">·</span>
+                      <code class="chan-source" id="detail-source">—</code>
+                    </p>
+                  </div>
+                  <div class="detail-state">
+                    <span class="badge" id="detail-state">—</span>
+                  </div>
+                </div>
+
+                <div class="chips-row">
+                  <span class="chips-label">Workers</span>
+                  <div class="chips" id="detail-chips"></div>
+                </div>
+
+                <div class="channel-actions" role="group" aria-label="Channel actions">
+                  <button class="btn btn-start" id="action-start" data-action="start" type="button">Start</button>
+                  <button class="btn btn-stop" id="action-stop" data-action="stop" type="button">Stop</button>
+                  <button class="btn btn-complete" id="action-complete" data-action="complete" type="button">Complete</button>
+                  <span class="action-sep" aria-hidden="true"></span>
+                  <button class="btn" id="detail-edit" type="button" title="Edit this channel.">Configure Channel</button>
+                  <button class="btn" id="detail-schedule" type="button" title="Schedule channel activation.">Schedule Channel Activation</button>
+                </div>
+                <p class="form-msg action-msg" id="channel-action-msg" role="status" aria-live="polite"></p>
+
+                <div class="tabs" role="tablist" aria-label="Channel detail tabs">
+                  <button class="tab is-active" role="tab" id="channel-tab-program" aria-selected="true" aria-controls="channel-panel-program" data-channel-tab="program" type="button">Program</button>
+                  <button class="tab" role="tab" id="channel-tab-packages" aria-selected="false" aria-controls="channel-panel-packages" data-channel-tab="packages" type="button" tabindex="-1">Packages</button>
+                </div>
+
+                <div class="panel tab-panel" id="channel-panel-program" role="tabpanel" aria-labelledby="channel-tab-program" data-channel-panel="program">
+                  <div class="card-head">
+                    <div>
+                      <p class="panel-kicker">Planned</p>
+                      <h3 class="card-title">Program</h3>
+                    </div>
+                    <span class="pill pill-warn">not available in this build</span>
+                  </div>
+                  <p class="note">Program / Rendition / Segment / Material assignment for this channel is planned. The channel state, worker chips and lifecycle actions above are live from the REST API.</p>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm" type="button" disabled title="Make this segment active.">Make this segment active.</button>
+                    <button class="btn btn-sm" type="button" disabled title="Assign a source to a material.">Assign Source</button>
+                  </div>
+                </div>
+
+                <div class="panel tab-panel" id="channel-panel-packages" role="tabpanel" aria-labelledby="channel-tab-packages" data-channel-panel="packages" hidden>
+                  <div class="card-head">
+                    <div>
+                      <p class="panel-kicker">Read-only · GET /api/outputs/config</p>
+                      <h3 class="card-title">Package</h3>
+                    </div>
+                    <span class="pill pill-quiet">Preview planned</span>
+                  </div>
+                  <dl class="kv compact" id="channel-package-kv"></dl>
+                  <p class="note">New channels attach to the active output package configured under Packages. Variant editing and Preview Package (QR / links) are planned.</p>
+                  <div class="toolbar-actions">
+                    <button class="btn btn-sm" type="button" disabled title="Preview the output of this package.">Preview Package</button>
+                    <button class="btn btn-sm" type="button" disabled title="Show a preview for closed captioning.">Channel Captioning Preview</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== Workers (diagnostics) ===================== -->
+        <section class="screen" data-screen="workers" aria-labelledby="workers-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Diagnostics · /live/workers</p>
+              <h1 class="screen-title" id="workers-title">Workers</h1>
+            </div>
+            <span class="pill" id="diag-workers-pill">Loading…</span>
+          </header>
+
+          <section class="panel" aria-label="Workers snapshot">
+            <div class="card-head">
+              <div>
+                <p class="panel-kicker">Live backend · GET /api/workers</p>
+                <h2 class="card-title">Worker slots</h2>
+              </div>
+              <span class="pill pill-quiet">three slots per channel</span>
+            </div>
+            <div class="worker-summary">
+              <div class="stat-box active"><span>Active</span><strong id="diag-workers-active">–</strong></div>
+              <div class="stat-box idle"><span>Idle</span><strong id="diag-workers-idle">–</strong></div>
+              <div class="stat-box total"><span>Slots</span><strong id="diag-workers-total">–</strong></div>
+            </div>
+            <ul class="worker-list" id="diag-worker-list" aria-label="Worker rows per channel"></ul>
+            <div class="empty" id="diag-worker-empty" hidden>Loading workers…</div>
+            <p class="note">Program, Encode and Preview worker flags mirror the channel lifecycle. Stop leaves Encode running while Pending drains.</p>
+          </section>
+        </section>
+
+        <!-- ===================== SNMP (diagnostics) ===================== -->
+        <section class="screen" data-screen="snmp" aria-labelledby="snmp-title" hidden>
+          <header class="screen-head">
+            <div>
+              <p class="panel-kicker">Diagnostics · /live/snmp</p>
+              <h1 class="screen-title" id="snmp-title">SNMP</h1>
+            </div>
+            <span class="pill" id="snmp-pill">Loading…</span>
+          </header>
+
+          <section class="panel" aria-label="SNMP configuration">
+            <div class="card-head">
+              <div>
+                <p class="panel-kicker">Live backend · GET /api/snmp</p>
+                <h2 class="card-title">Agent and OID map</h2>
+              </div>
+              <span class="pill pill-quiet">config only · no packets sent</span>
+            </div>
+            <dl class="kv" id="snmp-kv"></dl>
+            <p class="status-line" id="snmp-note">Loading SNMP configuration…</p>
+            <p class="note">Read-only view of <code>SnmpAgentConfig</code> and the configurable <code>OidMap</code>. The default enterprise base uses the IANA documentation number as a replaceable placeholder; SNMP packet processing is not part of this build.</p>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <footer class="footer">
+      <span>OpenCapture Stream · embedded control room · auto-refresh every 1.5 s</span>
+      <span class="footer-actions">
+        <button class="link-btn" id="footer-console" type="button">Command Protocol Console</button>
+        <span>same-origin only · no external requests</span>
+      </span>
+    </footer>
+  </div>
+
+  <!-- ============================= Command Protocol Console drawer ============================= -->
+  <div class="drawer-backdrop" id="console-backdrop" hidden></div>
+  <aside class="drawer" id="console-drawer" role="dialog" aria-modal="true" aria-labelledby="console-title" hidden>
+    <header class="drawer-head">
+      <div>
+        <p class="panel-kicker">Diagnostics · client-side simulation</p>
+        <h2 class="card-title" id="console-title">Command Protocol Console</h2>
+      </div>
+      <button class="icon-btn" id="console-close" type="button" aria-label="Close console" title="Close">×</button>
+    </header>
+    <div class="drawer-body">
       <p class="panel-sub">
         Envelope: request <code>{"command","data","context"?,"identifier"}</code> → reply
         <code>{"command","identifier","data"}</code>; errors use <code>data: {"Description":"…"}</code>.
@@ -216,14 +838,463 @@
         </div>
       </div>
       <p class="console-hint" id="console-hint"></p>
-    </section>
-  </main>
+    </div>
+  </aside>
 
-  <footer class="footer">
-    <span>OpenCapture Stream · broadcast control room</span>
-    <span>Auto-refresh every 1.5 s · same-origin REST only · no external requests</span>
-  </footer>
+  <!-- ============================= Dialogs ============================= -->
+
+  <!-- Configure Channel -->
+  <dialog class="modal" id="dialog-channel" aria-labelledby="dialog-channel-title">
+    <form class="modal-card" id="channel-dialog-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Channels</p>
+          <h2 id="dialog-channel-title">Configure Channel</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note" id="channel-dialog-note">Create a channel with Name and Source. Only Name and Source are stored in this build; the remaining fields mirror the planned layout and are disabled.</p>
+
+        <fieldset class="form-section">
+          <legend>Channel Start</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="channel-dialog-name">Name <span class="req">*</span></label>
+              <input id="channel-dialog-name" name="name" type="text" placeholder="Studio A" maxlength="120" autocomplete="off" required>
+            </div>
+            <div class="field">
+              <label for="channel-dialog-source">Source <span class="req">*</span></label>
+              <input id="channel-dialog-source" name="source" type="text" placeholder="sdi://1" maxlength="200" autocomplete="off" required>
+              <span class="field-hint">OpenCapture Stream backend field — sent as <code>source</code> to POST /api/channels.</span>
+            </div>
+            <div class="field">
+              <label for="channel-dialog-description">Description</label>
+              <input id="channel-dialog-description" type="text" placeholder="Planned — not stored" disabled>
+            </div>
+            <div class="field">
+              <label for="channel-dialog-program">Program</label>
+              <select id="channel-dialog-program" disabled>
+                <option>Program — not available in this build</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="channel-dialog-video">Video Stream</label>
+              <select id="channel-dialog-video" disabled>
+                <option>Default video stream (planned)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="channel-dialog-audio">Audio Stream</label>
+              <select id="channel-dialog-audio" disabled>
+                <option>Default audio stream (planned)</option>
+              </select>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset class="form-section">
+          <legend>Captioning</legend>
+          <label class="check-row is-disabled">
+            <input type="checkbox" disabled>
+            <span>Enable captioning (planned — not available in this build)</span>
+          </label>
+        </fieldset>
+
+        <fieldset class="form-section">
+          <legend>Packages / Outputs</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="channel-dialog-package">Package</label>
+              <select id="channel-dialog-package" disabled>
+                <option>Active output package — see Packages screen</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="channel-dialog-outputs">Outputs</label>
+              <select id="channel-dialog-outputs" disabled>
+                <option>Configured S3-compatible output (read-only)</option>
+              </select>
+            </div>
+          </div>
+          <p class="note" id="channel-dialog-outputs-note">Output package details are read from GET /api/outputs/config.</p>
+        </fieldset>
+
+        <p class="form-msg bad" id="channel-dialog-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit" id="channel-dialog-save">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Schedule Channel Activation -->
+  <dialog class="modal modal-wide" id="dialog-schedule" aria-labelledby="dialog-schedule-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Channels</p>
+          <h2 id="dialog-schedule-title">Schedule Channel Activation</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Calendar scheduling is a layout placeholder — no calendar backend exists in this build, so scheduled events cannot be saved. Month navigation works locally.</p>
+        <div class="schedule-layout">
+          <section class="calendar-panel" aria-label="Month calendar">
+            <div class="calendar-head">
+              <button class="icon-btn" type="button" id="calendar-prev" aria-label="Previous month" title="Previous month">‹</button>
+              <h3 id="calendar-title">—</h3>
+              <button class="icon-btn" type="button" id="calendar-next" aria-label="Next month" title="Next month">›</button>
+            </div>
+            <div class="calendar-grid" id="calendar-grid" role="grid" aria-label="Month calendar grid"></div>
+          </section>
+
+          <section class="scheduled-panel" aria-label="Scheduled Streams">
+            <div class="card-head">
+              <div>
+                <p class="panel-kicker">Placeholder</p>
+                <h3 class="card-title">Scheduled Streams</h3>
+              </div>
+              <div class="toolbar-actions">
+                <button class="icon-btn" type="button" id="schedule-event-add" title="Add a scheduled stream." aria-label="Add a scheduled stream.">+</button>
+                <button class="icon-btn" type="button" disabled title="Copy this event." aria-label="Copy this event.">
+                  <svg class="icon-line" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.2" y="5.2" width="7.8" height="7.8" rx="1.5"/><path d="M3 10.8V4.5A1.5 1.5 0 0 1 4.5 3h6.3"/></svg>
+                </button>
+                <button class="icon-btn" type="button" disabled title="Edit this event." aria-label="Edit this event.">
+                  <svg class="icon-line" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13l.7-3 6.8-6.8 2.3 2.3L6 12.3 3 13z"/><path d="M9.6 4.1l2.3 2.3"/></svg>
+                </button>
+                <button class="icon-btn" type="button" disabled title="Delete this event." aria-label="Delete this event.">
+                  <svg class="icon-line" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.2 4.5V3h3.6v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M6.8 7v3.6M9.2 7v3.6"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="empty small" id="scheduled-empty">
+              <strong>No scheduled streams</strong>
+              Events added in the Configure Channel Event placeholder are not persisted in this build.
+            </div>
+            <p class="note">Use + to open the Configure Channel Event placeholder dialog. Commands referenced by the original screen: AddCalendarEvent, DescribeCalendarEvent, GetCalendarEvent, UpdateCalendarEvent, RemoveCalendarEvent (not attached).</p>
+          </section>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn btn-primary" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Configure Channel Event -->
+  <dialog class="modal" id="dialog-channel-event" aria-labelledby="dialog-channel-event-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Schedule Channel Activation</p>
+          <h2 id="dialog-channel-event-title">Configure Channel Event</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Placeholder dialog — scheduling is not persisted in this build; all fields and Save are disabled. Layout and field names follow the documented event editor.</p>
+        <fieldset class="form-section">
+          <legend>Event</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="event-start">Start</label>
+              <input id="event-start" type="datetime-local" disabled>
+            </div>
+            <div class="field">
+              <label for="event-end">End</label>
+              <input id="event-end" type="datetime-local" disabled>
+            </div>
+            <div class="field">
+              <label for="event-title">Title</label>
+              <input id="event-title" type="text" placeholder="Scheduled stream title" disabled>
+            </div>
+            <div class="field">
+              <label for="event-schedule">Schedule</label>
+              <select id="event-schedule" disabled>
+                <option>Once</option>
+                <option>Daily</option>
+                <option>Weekly</option>
+                <option>Monthly</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label">Weekdays</span>
+            <div class="weekday-row" role="group" aria-label="Weekdays">
+              <label class="weekday" title="Sunday"><input type="checkbox" disabled><span>S</span></label>
+              <label class="weekday" title="Monday"><input type="checkbox" disabled><span>M</span></label>
+              <label class="weekday" title="Tuesday"><input type="checkbox" disabled><span>T</span></label>
+              <label class="weekday" title="Wednesday"><input type="checkbox" disabled><span>W</span></label>
+              <label class="weekday" title="Thursday"><input type="checkbox" disabled><span>T</span></label>
+              <label class="weekday" title="Friday"><input type="checkbox" disabled><span>F</span></label>
+              <label class="weekday" title="Saturday"><input type="checkbox" disabled><span>S</span></label>
+            </div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="event-time-start">Event Time — Start</label>
+              <input id="event-time-start" type="time" disabled>
+            </div>
+            <div class="field">
+              <label for="event-time-end">Event Time — End</label>
+              <input id="event-time-end" type="time" disabled>
+            </div>
+            <div class="field">
+              <label for="event-range-start">Range — Start By</label>
+              <input id="event-range-start" type="date" disabled>
+            </div>
+            <div class="field">
+              <label for="event-range-end">Range — End By</label>
+              <input id="event-range-end" type="date" disabled>
+            </div>
+          </div>
+          <p class="note">Validation hint placeholder: “Invalid range.”</p>
+        </fieldset>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="button" disabled title="Scheduling is not available in this build">Save</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Settings -->
+  <dialog class="modal modal-xl" id="dialog-settings" aria-labelledby="dialog-settings-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">System</p>
+          <h2 id="dialog-settings-title">Settings</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close settings" title="Close">×</button>
+      </header>
+      <div class="modal-body settings-body">
+        <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+          <button class="settings-tab is-active" role="tab" id="settings-tab-network" aria-selected="true" aria-controls="settings-panel-network" data-settings-tab="network" type="button">Network Configuration</button>
+          <button class="settings-tab" role="tab" id="settings-tab-external" aria-selected="false" aria-controls="settings-panel-external" data-settings-tab="external" type="button" tabindex="-1">External Resources</button>
+          <button class="settings-tab" role="tab" id="settings-tab-notifications" aria-selected="false" aria-controls="settings-panel-notifications" data-settings-tab="notifications" type="button" tabindex="-1">Notifications</button>
+          <button class="settings-tab" role="tab" id="settings-tab-thumbnails" aria-selected="false" aria-controls="settings-panel-thumbnails" data-settings-tab="thumbnails" type="button" tabindex="-1">Thumbnails</button>
+          <button class="settings-tab" role="tab" id="settings-tab-social" aria-selected="false" aria-controls="settings-panel-social" data-settings-tab="social" type="button" tabindex="-1">Social Media Accounts</button>
+          <button class="settings-tab" role="tab" id="settings-tab-audio" aria-selected="false" aria-controls="settings-panel-audio" data-settings-tab="audio" type="button" tabindex="-1">Audio Descriptions</button>
+          <button class="settings-tab" role="tab" id="settings-tab-advanced" aria-selected="false" aria-controls="settings-panel-advanced" data-settings-tab="advanced" type="button" tabindex="-1">Advanced</button>
+        </div>
+
+        <div class="settings-panels">
+          <section class="settings-panel" role="tabpanel" id="settings-panel-network" aria-labelledby="settings-tab-network" data-settings-panel="network">
+            <h3>Network Configuration</h3>
+            <p class="modal-note">Read-only information. This build exposes the REST API and the embedded GUI on one loopback listener configured by <code>ocstream serve &lt;port&gt;</code>.</p>
+            <dl class="kv compact">
+              <dt>This build</dt>
+              <dd><code id="settings-current-endpoint">127.0.0.1</code> — REST API + embedded Web GUI</dd>
+            </dl>
+
+            <h4>Reference port map</h4>
+            <p class="note">Informational outline of the multi-service reference deployment. No sockets besides the single <code>serve &lt;port&gt;</code> listener are opened, probed or contacted by this build.</p>
+            <div class="table-wrap">
+              <table class="data-table port-table">
+                <thead>
+                  <tr><th scope="col">Port</th><th scope="col">Role</th><th scope="col">Status in this build</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>8083</code></td><td>WebSocket command API</td><td>Not attached — protocol core only (<code>src/protocol.rs</code>)</td></tr>
+                  <tr><td><code>18000</code></td><td>REST API</td><td>Reference — this build serves REST on the single <code>serve &lt;port&gt;</code> listener</td></tr>
+                  <tr><td><code>8089</code></td><td>Embedded web/HTTP server</td><td>Reference — GUI is embedded in this crate instead</td></tr>
+                  <tr><td><code>15000</code></td><td>Source REST (adjacent service)</td><td>Reference only</td></tr>
+                  <tr><td><code>1935</code></td><td>RTMP ingest</td><td>Reference only</td></tr>
+                  <tr><td><code>2379 / 2380</code></td><td>Persistence client / peer</td><td>Reference only</td></tr>
+                  <tr><td><code>163</code></td><td>SNMP trap destination port</td><td>Reference — SNMP config is validated, no packets are sent</td></tr>
+                  <tr><td><code>8084</code></td><td>Companion web/API port</td><td>Reference only</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="field-grid">
+              <div class="field">
+                <label for="settings-interface">Network interface</label>
+                <select id="settings-interface" disabled><option>Loopback only (127.0.0.1) — fixed in this build</option></select>
+              </div>
+              <div class="field">
+                <label for="settings-ws-port">WebSocket Port</label>
+                <input id="settings-ws-port" type="number" placeholder="8083 (reference)" disabled>
+              </div>
+              <div class="field">
+                <label for="settings-rest-port">REST API Port</label>
+                <input id="settings-rest-port" type="number" placeholder="18000 (reference)" disabled>
+              </div>
+            </div>
+            <p class="note">Configuration form fields are disabled placeholders; settings are not editable in this build.</p>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-external" aria-labelledby="settings-tab-external" data-settings-panel="external" hidden>
+            <h3>External Resources</h3>
+            <div class="planned-banner"><strong>Planned · not available in this build.</strong> External resource locations are not stored; no outbound requests are made.</div>
+            <div class="field-grid">
+              <div class="field">
+                <label for="settings-resource-name">Name</label>
+                <input id="settings-resource-name" type="text" placeholder="Resource name" disabled>
+              </div>
+              <div class="field">
+                <label for="settings-resource-location">Resource Location</label>
+                <input id="settings-resource-location" type="text" placeholder="Resource Location" disabled>
+              </div>
+            </div>
+            <div class="toolbar-actions"><button class="btn btn-sm" type="button" disabled title="Browse resources.">Browse</button></div>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-notifications" aria-labelledby="settings-tab-notifications" data-settings-panel="notifications" hidden>
+            <h3>Notifications</h3>
+            <div class="planned-banner"><strong>Planned · not available in this build.</strong> Notification delivery is not implemented.</div>
+            <label class="check-row is-disabled"><input type="checkbox" disabled><span>Email notifications (planned)</span></label>
+            <label class="check-row is-disabled"><input type="checkbox" disabled><span>SNMP traps (planned — trap target is configured read-only on the SNMP screen)</span></label>
+            <div class="field"><label for="settings-notify-email">Notification email</label><input id="settings-notify-email" type="email" placeholder="ops@example.invalid" disabled></div>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-thumbnails" aria-labelledby="settings-tab-thumbnails" data-settings-panel="thumbnails" hidden>
+            <h3>Thumbnails</h3>
+            <div class="planned-banner"><strong>Planned · not available in this build.</strong> Thumbnail generation requires the media layer.</div>
+            <div class="field-grid">
+              <div class="field"><label for="settings-thumb-width">Width</label><input id="settings-thumb-width" type="number" placeholder="320" disabled></div>
+              <div class="field"><label for="settings-thumb-height">Height</label><input id="settings-thumb-height" type="number" placeholder="180" disabled></div>
+              <div class="field"><label for="settings-thumb-interval">Interval</label><input id="settings-thumb-interval" type="number" placeholder="10" disabled></div>
+            </div>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-social" aria-labelledby="settings-tab-social" data-settings-panel="social" hidden>
+            <h3>Social Media Accounts</h3>
+            <div class="planned-banner"><strong>Planned · not available in this build.</strong> No social providers or authorization flows are bundled or contacted.</div>
+            <ul class="entity-list">
+              <li class="entity-item is-placeholder"><span class="entity-name">No accounts registered</span><span class="entity-meta">Register with · Authentication Code · Renew authorization — planned</span></li>
+            </ul>
+            <div class="toolbar-actions">
+              <button class="btn btn-sm" type="button" disabled title="Add a social media account.">Add a social media account.</button>
+              <button class="btn btn-sm" type="button" disabled title="Renew authorization for this account.">Renew</button>
+            </div>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-audio" aria-labelledby="settings-tab-audio" data-settings-panel="audio" hidden>
+            <h3>Audio Descriptions</h3>
+            <div class="planned-banner"><strong>Planned · not available in this build.</strong> Audio description tracks are not supported.</div>
+            <ul class="entity-list">
+              <li class="entity-item is-placeholder"><span class="entity-name">No audio descriptions</span><span class="entity-meta">Configure Audio Description — Name, Descriptor</span></li>
+            </ul>
+            <div class="toolbar-actions"><button class="btn btn-sm" type="button" disabled title="Add an audio description.">Add an audio description.</button></div>
+          </section>
+
+          <section class="settings-panel" role="tabpanel" id="settings-panel-advanced" aria-labelledby="settings-tab-advanced" data-settings-panel="advanced" hidden>
+            <h3>Advanced</h3>
+            <section class="inset-panel" aria-label="SNMP configuration">
+              <div class="card-head">
+                <div>
+                  <p class="panel-kicker">Live backend · GET /api/snmp</p>
+                  <h4 class="card-title">SNMP</h4>
+                </div>
+                <span class="pill" id="settings-snmp-pill">Loading…</span>
+              </div>
+              <dl class="kv compact" id="settings-snmp-kv"></dl>
+              <p class="status-line" id="settings-snmp-note">Loading SNMP configuration…</p>
+            </section>
+            <div class="toolbar-actions">
+              <button class="btn btn-sm" type="button" id="settings-open-console">Open Command Protocol Console</button>
+              <button class="btn btn-sm" type="button" id="settings-open-snmp-screen">Open SNMP Screen</button>
+            </div>
+            <p class="note">Settings are read-only in this build: there is no configuration update endpoint, so Save closes the dialog without sending anything.</p>
+          </section>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="button" id="settings-save">Save</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Change Password (demo) -->
+  <dialog class="modal modal-sm" id="dialog-password" aria-labelledby="dialog-password-title">
+    <form class="modal-card" id="password-form" novalidate>
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Account</p>
+          <h2 id="dialog-password-title">Change Password</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="modal-note">Local demo only — passwords are checked in the browser and never stored or transmitted in this build.</p>
+        <div class="field">
+          <label for="password-username">Username</label>
+          <input id="password-username" type="text" value="admin" readonly>
+        </div>
+        <div class="field">
+          <label for="password-old">Old Password</label>
+          <input id="password-old" type="password" autocomplete="off" maxlength="200">
+        </div>
+        <div class="field">
+          <label for="password-new">New Password</label>
+          <input id="password-new" type="password" autocomplete="off" maxlength="200">
+        </div>
+        <p class="form-msg bad" id="password-msg" role="alert"></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" type="submit">Change</button>
+        <button class="btn" type="button" data-close-dialog>Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- About -->
+  <dialog class="modal" id="dialog-about" aria-labelledby="dialog-about-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <p class="panel-kicker">Application</p>
+          <h2 id="dialog-about-title">About OpenCapture Stream</h2>
+        </div>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close about" title="Close">×</button>
+      </header>
+      <div class="modal-body">
+        <section class="about-section">
+          <h3>Application</h3>
+          <dl class="kv compact">
+            <dt>Product</dt><dd>OpenCapture Stream</dd>
+            <dt>Version</dt><dd><code id="about-version">v0.1.0</code></dd>
+            <dt>Service</dt><dd id="about-service">OpenCapture Stream Service</dd>
+            <dt>Endpoint</dt><dd><code id="about-endpoint">—</code></dd>
+            <dt>API token</dt><dd><span class="kv-muted">Not required in this build (local demo sign-in)</span></dd>
+          </dl>
+        </section>
+        <section class="about-section">
+          <h3>Runtime</h3>
+          <dl class="kv compact">
+            <dt>Channels</dt><dd id="about-channels">—</dd>
+            <dt>Workers</dt><dd id="about-workers">—</dd>
+            <dt>Transport</dt><dd>REST over the single loopback listener; WebSocket command transport not attached</dd>
+          </dl>
+        </section>
+        <section class="about-section">
+          <h3>License</h3>
+          <p class="note">Independent clean-room implementation under Apache-2.0. Own branding and handwritten assets only; no third-party products, code, fonts, images, endpoints or license services are bundled.</p>
+        </section>
+        <section class="about-section">
+          <h3>Documents</h3>
+          <ul class="plain-list">
+            <li><code>README.md</code> — build, HTTP API, Web GUI and command protocol notes (in repository)</li>
+            <li><code>ARCHITECTURE.md</code> — module boundaries and verification map (in repository)</li>
+          </ul>
+        </section>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn btn-primary" type="button" data-close-dialog>Close</button>
+      </footer>
+    </div>
+  </dialog>
 
   <div class="toasts" id="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <noscript><p class="noscript-note">JavaScript is required for the OpenCapture Stream Web GUI.</p></noscript>
 </body>
 </html>
