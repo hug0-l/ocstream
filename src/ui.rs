@@ -32,6 +32,12 @@ pub const PREVIEW_JS: &str = include_str!("../ui/preview.js");
 pub const PREVIEW_PARSE_JS: &str = include_str!("../ui/preview-parse.js");
 /// `GET /ui/preview.css` — standalone-preview styling.
 pub const PREVIEW_CSS: &str = include_str!("../ui/preview.css");
+/// `GET /ui/vendor/hls.min.js` — locally vendored hls.js 1.7.5
+/// (Apache-2.0, see `licenses/hls.js/` and `THIRD_PARTY_NOTICES.md`).
+pub const VENDOR_HLS_JS: &str = include_str!("../ui/vendor/hls.min.js");
+/// `GET /ui/vendor/dash.all.min.js` — locally vendored dash.js 5.3.0
+/// (BSD-3-Clause, see `licenses/dash.js/` and `THIRD_PARTY_NOTICES.md`).
+pub const VENDOR_DASH_JS: &str = include_str!("../ui/vendor/dash.all.min.js");
 
 /// Embedded standalone HLS preview page.
 pub const PREVIEW_HLS: UiAsset = UiAsset {
@@ -89,6 +95,20 @@ pub const STYLE: UiAsset = UiAsset {
     body: STYLE_CSS,
 };
 
+/// Embedded vendored hls.js player (optional live HLS playback fallback).
+pub const VENDOR_HLS: UiAsset = UiAsset {
+    path: "/ui/vendor/hls.min.js",
+    content_type: "text/javascript; charset=utf-8",
+    body: VENDOR_HLS_JS,
+};
+
+/// Embedded vendored dash.js player (optional MPEG-DASH playback).
+pub const VENDOR_DASH: UiAsset = UiAsset {
+    path: "/ui/vendor/dash.all.min.js",
+    content_type: "text/javascript; charset=utf-8",
+    body: VENDOR_DASH_JS,
+};
+
 /// Resolve normalized, non-empty path segments to an embedded GUI asset.
 ///
 /// `[]` (the root path `/`) and `["index.html"]` both resolve to the dashboard
@@ -101,6 +121,8 @@ pub fn asset_for(parts: &[&str]) -> Option<UiAsset> {
         ["ui", "preview.js"] => Some(PREVIEW_SCRIPT),
         ["ui", "preview-parse.js"] => Some(PREVIEW_PARSE_SCRIPT),
         ["ui", "preview.css"] => Some(PREVIEW_STYLE),
+        ["ui", "vendor", "hls.min.js"] => Some(VENDOR_HLS),
+        ["ui", "vendor", "dash.all.min.js"] => Some(VENDOR_DASH),
         ["preview", "hls.html"] => Some(PREVIEW_HLS),
         ["preview", "dash.html"] => Some(PREVIEW_DASH),
         _ => None,
@@ -208,6 +230,15 @@ mod tests {
         assert!(PREVIEW_DASH.content_type.starts_with("text/html"));
         assert!(PREVIEW_SCRIPT.content_type.starts_with("text/javascript"));
         assert!(PREVIEW_STYLE.content_type.starts_with("text/css"));
+        assert_eq!(asset_for(&["ui", "vendor", "hls.min.js"]), Some(VENDOR_HLS));
+        assert_eq!(asset_for(&["ui", "vendor", "dash.all.min.js"]), Some(VENDOR_DASH));
+        assert_eq!(asset_for(&["ui", "vendor", "missing.js"]), None);
+        assert_eq!(VENDOR_HLS.content_type, "text/javascript; charset=utf-8");
+        assert_eq!(VENDOR_DASH.content_type, "text/javascript; charset=utf-8");
+        assert!(VENDOR_HLS_JS.len() > 500_000, "vendored hls.js should be the full minified player");
+        assert!(VENDOR_DASH_JS.len() > 700_000, "vendored dash.js should be the full minified player");
+        assert!(VENDOR_HLS_JS.contains("Hls"));
+        assert!(VENDOR_DASH_JS.contains("MediaPlayer"));
 
         // The standalone pages accept ?stream=, use their own video elements
         // and shared same-origin preview assets only.
@@ -215,10 +246,20 @@ mod tests {
         assert!(PREVIEW_HLS_HTML.contains("<video id=\"hls-player\""));
         assert!(PREVIEW_HLS_HTML.contains("?stream="));
         assert!(PREVIEW_HLS_HTML.contains("/ui/preview.js"));
+        assert!(PREVIEW_HLS_HTML.contains("/ui/vendor/hls.min.js"));
+        assert!(PREVIEW_HLS_HTML.contains("id=\"preview-renditions\""));
         assert!(PREVIEW_DASH_HTML.contains("MPEG-DASH Live Stream Preview"));
         assert!(PREVIEW_DASH_HTML.contains("<video id=\"dash-player\""));
         assert!(PREVIEW_DASH_HTML.contains("?stream="));
         assert!(PREVIEW_DASH_HTML.contains("/ui/preview.js"));
+        assert!(PREVIEW_DASH_HTML.contains("/ui/vendor/dash.all.min.js"));
+        assert!(PREVIEW_DASH_HTML.contains("id=\"preview-renditions\""));
+        assert!(INDEX_HTML.contains("/ui/vendor/hls.min.js"));
+        assert!(PREVIEW_JS.contains("setupHlsJsMaster"));
+        assert!(PREVIEW_JS.contains("setupDashJsMaster"));
+        assert!(PREVIEW_JS.contains("setRepresentationForTypeById"));
+        assert!(PREVIEW_JS.contains("hls.subtitleTrack"));
+        assert!(PREVIEW_PARSE_JS.contains("eventStreams") && PREVIEW_PARSE_JS.contains("xlinks"));
         for (name, body) in [
             ("preview-hls.html", PREVIEW_HLS_HTML),
             ("preview-dash.html", PREVIEW_DASH_HTML),
@@ -502,7 +543,8 @@ mod tests {
             "Password",
             "Remember Me",
             "sessionStorage",
-            "Local demo sign-in",
+            "local demo fallback",
+            "PBKDF2",
             "Change Password",
             "Log Out",
             "Export Configuration",

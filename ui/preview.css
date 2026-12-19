@@ -157,9 +157,48 @@ code {
 }
 
 .preview-details-wrap h2,
-.preview-segments-wrap h2 {
+.preview-segments-wrap h2,
+.preview-renditions-wrap h2 {
   margin: 0 0 8px;
   font-size: 15px;
+}
+
+.preview-renditions-wrap { margin: 0 0 14px; }
+
+.preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.preview-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 180px;
+  flex: 1 1 200px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.preview-control select {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.preview-control small { color: var(--muted); font-size: 11px; }
+
+.preview-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  word-break: break-all;
 }
 
 .preview-details-wrap .preview-kv { margin-bottom: 0; }

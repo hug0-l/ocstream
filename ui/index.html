@@ -8,6 +8,7 @@
   <title>OpenCapture Stream</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/vendor/hls.min.js" defer></script>
   <script src="/ui/app.js" defer></script>
 </head>
 <body>
@@ -43,7 +44,7 @@
       <form class="auth-card panel" id="signin-form" autocomplete="off" novalidate>
         <p class="panel-kicker">Control room access</p>
         <h2 class="auth-title" id="signin-title">Sign In</h2>
-        <p class="auth-sub">OpenCapture Stream Service · local demo gate</p>
+        <p class="auth-sub">OpenCapture Stream Service · control room access</p>
 
         <div class="field">
           <label for="signin-username">Username</label>
@@ -59,10 +60,10 @@
         </label>
         <p class="form-msg bad" id="signin-error" role="alert"></p>
         <button class="btn btn-primary btn-block" type="submit">Sign In</button>
-        <p class="auth-note">
-          Local demo sign-in: use <code>admin</code> with any non-empty password. The demo session is kept in this
-          tab's <code>sessionStorage</code>; the REST API and the (not yet attached) WebSocket transport are
-          unauthenticated in this build.
+        <p class="auth-note" id="signin-mode-note">
+          Checking sign-in mode… Stored accounts sign in through the server (PBKDF2 password check, expiring session token).
+          When no users are configured, the local demo fallback accepts <code>admin</code> with any non-empty password.
+          This tab keeps its signed-in state in <code>sessionStorage</code> (and optionally <code>localStorage</code> for Remember Me).
         </p>
       </form>
     </main>
@@ -1184,6 +1185,41 @@
                 <option value="Monthly">Monthly</option>
               </select>
             </div>
+            <div class="field">
+              <label for="event-timezone">Time zone (IANA, DST-aware)</label>
+              <select id="event-timezone">
+                <option value="">Fixed UTC offset (legacy)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-grid" id="event-monthly-fields">
+            <div class="field">
+              <label for="event-monthly-mode">Monthly mode</label>
+              <select id="event-monthly-mode">
+                <option value="anchor_day">Anchor day (legacy)</option>
+                <option value="nth_weekday">Nth weekday of month</option>
+                <option value="all_matching_weekdays">All matching weekdays</option>
+              </select>
+            </div>
+            <div class="field" id="event-ordinal-field">
+              <label for="event-ordinal">Ordinal (nth weekday)</label>
+              <select id="event-ordinal">
+                <option value="1">1st</option>
+                <option value="2">2nd</option>
+                <option value="3">3rd</option>
+                <option value="4">4th</option>
+                <option value="5">5th (months that have one)</option>
+                <option value="-1">Last</option>
+                <option value="-2">Second last</option>
+                <option value="-3">Third last</option>
+                <option value="-4">Fourth last</option>
+                <option value="-5">Fifth last</option>
+              </select>
+            </div>
+            <div class="field" id="event-month-day-field">
+              <label for="event-month-day">Anchor day (1–31, blank = start date)</label>
+              <input id="event-month-day" type="number" min="1" max="31" step="1" placeholder="Derived from start">
+            </div>
           </div>
           <div class="field">
             <span class="field-label">Weekdays</span>
@@ -1216,7 +1252,7 @@
             </div>
           </div>
           <p class="form-msg bad" id="event-msg" role="alert"></p>
-          <p class="note">Validation: “Invalid range.” is shown when the event end is not after its start.</p>
+          <p class="note">Validation: “Invalid range.” is shown when the event end is not after its start. With an IANA time zone the wall-clock fields are resolved across DST (spring-forward gaps move to the first valid instant; fall-back overlaps choose the earliest instant). Monthly modes: anchor day repeats on that day-of-month (clamped to month end), Nth weekday repeats on the 1st–5th (or last) chosen weekday, and all matching weekdays repeats every listed weekday.</p>
         </fieldset>
       </div>
       <footer class="modal-foot">
@@ -1438,7 +1474,7 @@
     </div>
   </dialog>
 
-  <!-- Change Password (demo) -->
+  <!-- Change Password -->
   <dialog class="modal modal-sm" id="dialog-password" aria-labelledby="dialog-password-title">
     <form class="modal-card" id="password-form" novalidate>
       <header class="modal-head">
@@ -1449,7 +1485,7 @@
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close dialog" title="Close">×</button>
       </header>
       <div class="modal-body">
-        <p class="modal-note">Local demo only — passwords are checked in the browser and never stored or transmitted in this build.</p>
+        <p class="modal-note" id="password-note">Stored accounts verify the current password on the server and store a new PBKDF2 hash; all existing sessions for the account are revoked and this session receives a fresh token.</p>
         <div class="field">
           <label for="password-username">Username</label>
           <input id="password-username" type="text" value="admin" readonly>
@@ -1490,7 +1526,7 @@
             <dt>Version</dt><dd><code id="about-version">v0.1.0</code></dd>
             <dt>Service</dt><dd id="about-service">OpenCapture Stream Service</dd>
             <dt>Endpoint</dt><dd><code id="about-endpoint">—</code></dd>
-            <dt>API token</dt><dd><span class="kv-muted">Not required in this build (local demo sign-in)</span></dd>
+            <dt>API token / session</dt><dd><span id="about-auth-mode">Checking /api/auth…</span></dd>
           </dl>
         </section>
         <section class="about-section">
@@ -2110,6 +2146,9 @@
           <div class="toolbar-actions">
             <button class="btn btn-sm btn-primary" type="button" id="caption-save" title="Save caption cues to this channel.">Save Captions</button>
             <button class="btn btn-sm" type="button" id="caption-clear" title="Clear stored caption cues.">Clear Captions</button>
+            <button class="btn btn-sm" type="button" id="caption-export-scc" title="Download stored cues as Scenarist SCC (CEA-608).">Export SCC</button>
+            <button class="btn btn-sm" type="button" id="caption-export-vtt" title="Download stored cues as WebVTT.">Export WebVTT</button>
+            <button class="btn btn-sm" type="button" id="caption-export-srt" title="Download stored cues as SRT.">Export SRT</button>
             <span class="pill pill-quiet" id="caption-track-pill">no captions uploaded</span>
           </div>
         </fieldset>

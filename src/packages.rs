@@ -348,18 +348,24 @@ impl Package {
         // Top-level package output (unchanged layout for packages without variants).
         let mut written = self.materialize_into(&dir, None)?;
         // Per-variant outputs below `<id>/variants/<variant id>/`.
-        for variant in &self.variants {
+        let mut probed: Vec<Option<EncodedVariantInfo>> = vec![None; self.variants.len()];
+        for (index, variant) in self.variants.iter().enumerate() {
             let variant_dir = dir.join("variants").join(variant.id.to_string());
             fs::create_dir_all(&variant_dir)
                 .map_err(|err| format!("cannot create {}: {err}", variant_dir.display()))?;
             let files = self.materialize_into(&variant_dir, Some(variant))?;
             written.extend(files);
+            if self.package_type == PackageType::Hls {
+                probed[index] = probe_variant_media(&variant_dir);
+            }
         }
         // Master playlist for HLS packages with variants (references the
         // per-variant playlists; the top-level index.m3u8 stays available).
+        // Attributes come from ffprobe of the generated variant when possible,
+        // otherwise from the configured variant targets.
         if self.package_type == PackageType::Hls && !self.variants.is_empty() {
             let master = dir.join("master.m3u8");
-            fs::write(&master, self.hls_master_playlist().as_bytes())
+            fs::write(&master, self.hls_master_playlist_for(&probed).as_bytes())
                 .map_err(|err| format!("cannot write {}: {err}", master.display()))?;
             written.push(master);
         }
@@ -416,13 +422,31 @@ impl Package {
         Ok(written)
     }
 
-    /// Master HLS playlist referencing every variant playlist in order.
+    /// Master HLS playlist referencing every variant playlist in order using
+    /// the configured/target attributes.
     pub fn hls_master_playlist(&self) -> String {
+        self.hls_master_playlist_for(&[])
+    }
+
+    /// Master playlist builder with optional post-encode ffprobe measurements
+    /// per variant (`probed[i]` corresponds to `variants[i]`). When present,
+    /// the measured width/height, codec tag and measured media bandwidth are
+    /// advertised instead of the configured target values.
+    pub fn hls_master_playlist_for(&self, probed: &[Option<EncodedVariantInfo>]) -> String {
         let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n");
-        for variant in &self.variants {
-            let (width, height) = variant_resolution(variant);
-            let bandwidth = variant_bandwidth_bps(variant);
-            let codecs = variant_codecs(variant);
+        for (index, variant) in self.variants.iter().enumerate() {
+            let measured = probed.get(index).and_then(|entry| entry.as_ref());
+            let (width, height) = measured
+                .map(|info| (info.width, info.height))
+                .unwrap_or_else(|| variant_resolution(variant));
+            let bandwidth = measured
+                .map(|info| info.bandwidth_bps)
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| variant_bandwidth_bps(variant));
+            let codecs = measured
+                .map(|info| info.codec_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| variant_codecs(variant).to_string());
             let name = variant
                 .name
                 .replace(['"', '\r', '\n', ','], " ")
@@ -668,6 +692,206 @@ pub fn dash_manifest_for_variant(variant: &PackageVariant) -> String {
         xml_escape(&variant.name),
         variant.id
     )
+}
+
+/// Post-encode measurements of one materialized variant directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedVariantInfo {
+    pub width: u32,
+    pub height: u32,
+    pub codec_name: String,
+    /// ffprobe video profile name (for example `High`) when reported.
+    pub profile: String,
+    /// ffprobe video level idc (for example `31` for H.264 level 3.1), `0` when unknown.
+    pub level: u32,
+    /// ffprobe audio codec name when the variant carries audio.
+    pub audio_codec_name: String,
+    pub bandwidth_bps: u64,
+    pub duration_ms: u64,
+    pub media_bytes: u64,
+}
+
+impl EncodedVariantInfo {
+    /// Measured RFC 6381 `CODECS` attribute (video codec + optional audio codec).
+    pub fn codec_string(&self) -> String {
+        let video = rfc6381_measured_video_tag(&self.codec_name, &self.profile, self.level);
+        let audio = rfc6381_audio_tag(&self.audio_codec_name);
+        if audio.is_empty() {
+            video
+        } else {
+            format!("{video},{audio}")
+        }
+    }
+}
+
+/// Map an ffprobe `codec_name` to an RFC 6381 codec tag for HLS `CODECS`.
+pub fn rfc6381_codec_tag(codec_name: &str) -> &'static str {
+    match codec_name.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" => "hvc1.1.6.L93.B0",
+        "av1" => "av01.0.04M.08",
+        "vp9" => "vp09.00.10.08",
+        _ => "avc1.640028",
+    }
+}
+
+/// Build the measured RFC 6381 video codec tag from ffprobe `codec_name`,
+/// `profile` and `level` (H.264 `avc1.PPCCLL` where PP is the profile_idc,
+/// CC the constraint flags and LL the hex level_idc).
+pub fn rfc6381_measured_video_tag(codec_name: &str, profile: &str, level: u32) -> String {
+    let lower = codec_name.trim().to_ascii_lowercase();
+    if lower != "h264" && lower != "avc" && lower != "avc1" {
+        return rfc6381_codec_tag(&lower).to_string();
+    }
+    let profile_hex: u8 = match profile.trim().to_ascii_lowercase().as_str() {
+        "baseline" => 0x42,
+        "constrained baseline" | "constrained_baseline" => 0x42,
+        "main" => 0x4D,
+        "extended" => 0x58,
+        "high" => 0x64,
+        "high 10" | "high_10" => 0x6E,
+        "high 4:2:2" | "high_422" => 0x7A,
+        "high 4:4:4 predictive" | "high_444_predictive" => 0xF4,
+        _ => 0x64,
+    };
+    let level_byte = u8::try_from(level).unwrap_or(0);
+    if level_byte == 0 {
+        return format!("avc1.{profile_hex:02x}0028");
+    }
+    format!("avc1.{profile_hex:02x}00{level_byte:02x}")
+}
+
+/// Map an ffprobe audio codec name to the RFC 6381 audio codec tag.
+pub fn rfc6381_audio_tag(codec_name: &str) -> String {
+    match codec_name.trim().to_ascii_lowercase().as_str() {
+        "aac" => "mp4a.40.2".to_string(),
+        "mp3" => "mp4a.40.34".to_string(),
+        "opus" => "opus".to_string(),
+        "ac3" => "ac-3".to_string(),
+        "eac3" => "ec-3".to_string(),
+        "" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_ffprobe_streams(output: &str) -> Vec<std::collections::HashMap<String, String>> {
+    let mut streams: Vec<std::collections::HashMap<String, String>> = Vec::new();
+    for line in output.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim().to_string();
+        if key == "index" {
+            streams.push(std::collections::HashMap::new());
+        }
+        if let Some(last) = streams.last_mut() {
+            last.insert(key.to_string(), value);
+        }
+    }
+    streams
+}
+
+/// Probe a materialized HLS variant directory with `ffprobe`: actual video
+/// width/height/codec/profile/level and audio codec of the variant playlist,
+/// its duration and the total media bytes of its segments, from which an
+/// actual media bandwidth is derived. Returns `None` when ffprobe is
+/// unavailable or the output is not probeable (for example a placeholder).
+pub fn probe_variant_media(variant_dir: &Path) -> Option<EncodedVariantInfo> {
+    let playlist = variant_dir.join("index.m3u8");
+    if !playlist.is_file() {
+        return None;
+    }
+    let ffprobe = std::env::var("FFPROBE_BIN").unwrap_or_else(|_| "ffprobe".to_string());
+    let stream_output = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_type,codec_name,profile,level,width,height",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(&playlist)
+        .output()
+        .ok()?;
+    if !stream_output.status.success() {
+        return None;
+    }
+    let stream_text = String::from_utf8_lossy(&stream_output.stdout);
+    let streams = parse_ffprobe_streams(&stream_text);
+    let video = streams
+        .iter()
+        .find(|stream| stream.get("codec_type").map(String::as_str) == Some("video"))?;
+    let width: u32 = video.get("width")?.parse().ok()?;
+    let height: u32 = video.get("height")?.parse().ok()?;
+    let codec_name = video.get("codec_name")?.clone();
+    if width == 0 || height == 0 || codec_name.is_empty() {
+        return None;
+    }
+    let profile = video.get("profile").cloned().unwrap_or_default();
+    let level: u32 = video
+        .get("level")
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0);
+    let audio_codec_name = streams
+        .iter()
+        .find(|stream| stream.get("codec_type").map(String::as_str) == Some("audio"))
+        .and_then(|stream| stream.get("codec_name").cloned())
+        .unwrap_or_default();
+    let duration_output = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(&playlist)
+        .output()
+        .ok()?;
+    let duration_secs: f64 = if duration_output.status.success() {
+        String::from_utf8_lossy(&duration_output.stdout)
+            .trim()
+            .parse()
+            .ok()?
+    } else {
+        return None;
+    };
+    if !(duration_secs.is_finite() && duration_secs > 0.0) {
+        return None;
+    }
+    let mut media_bytes = 0u64;
+    for entry in fs::read_dir(variant_dir).ok()?.flatten() {
+        let path = entry.path();
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase());
+        if matches!(extension.as_deref(), Some("ts" | "m4s" | "mp4" | "aac" | "m4a")) {
+            if let Ok(metadata) = entry.metadata() {
+                if metadata.is_file() {
+                    media_bytes = media_bytes.saturating_add(metadata.len());
+                }
+            }
+        }
+    }
+    if media_bytes == 0 {
+        return None;
+    }
+    let bandwidth_bps = ((media_bytes as f64 * 8.0) / duration_secs).round() as u64;
+    Some(EncodedVariantInfo {
+        width,
+        height,
+        codec_name,
+        profile,
+        level,
+        audio_codec_name,
+        bandwidth_bps: bandwidth_bps.max(1),
+        duration_ms: (duration_secs * 1000.0).round() as u64,
+        media_bytes,
+    })
 }
 
 /// Target video codec name for a variant (`h264` default, `hevc`, `av1`).

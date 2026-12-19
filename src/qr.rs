@@ -22,6 +22,70 @@ pub const MAX_VERSION: u8 = 40;
 /// Largest ASCII byte payload that fits version 40-L in byte mode (2953 bytes).
 pub const MAX_BYTES: usize = 2953;
 
+pub const MAX_NUMERIC_CHARS: usize = 7089;
+pub const MAX_ALPHANUMERIC_CHARS: usize = 4296;
+
+/// QR segment encoding mode selected for a payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrMode {
+    Numeric,
+    Alphanumeric,
+    Byte,
+}
+
+impl QrMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QrMode::Numeric => "numeric",
+            QrMode::Alphanumeric => "alphanumeric",
+            QrMode::Byte => "byte",
+        }
+    }
+
+    fn indicator(self) -> u32 {
+        match self {
+            QrMode::Numeric => 0b0001,
+            QrMode::Alphanumeric => 0b0010,
+            QrMode::Byte => 0b0100,
+        }
+    }
+
+    /// Character-count field width for an encoding mode and symbol version.
+    fn count_bits(self, version: u8) -> usize {
+        match self {
+            QrMode::Numeric => match version {
+                1..=9 => 10,
+                10..=26 => 12,
+                _ => 14,
+            },
+            QrMode::Alphanumeric => match version {
+                1..=9 => 9,
+                10..=26 => 11,
+                _ => 13,
+            },
+            QrMode::Byte => {
+                if version <= 9 {
+                    8
+                } else {
+                    16
+                }
+            }
+        }
+    }
+}
+
+/// ISO/IEC 18004 alphanumeric character set (45 symbols).
+const ALPHANUMERIC_CHARSET: &[u8; 45] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
+fn alphanumeric_value(byte: u8) -> Option<u32> {
+    ALPHANUMERIC_CHARSET
+        .iter()
+        .position(|&candidate| candidate == byte)
+        .map(|index| index as u32)
+}
+
+
 /// QR error-correction level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ecc {
@@ -110,7 +174,7 @@ impl fmt::Display for QrError {
             QrError::Empty => f.write_str("QR payload must not be empty"),
             QrError::TooLong { bytes, ecc, max } => write!(
                 f,
-                "QR payload is {bytes} bytes; version {MAX_VERSION}-{ecc} supports at most {max} bytes"
+                "QR payload is too long: {bytes} units; version {MAX_VERSION}-{ecc} supports at most {max} units (characters for numeric/alphanumeric mode, bytes for byte mode)"
             ),
             QrError::UnknownEcc(text) => {
                 write!(f, "unsupported QR error-correction level '{text}' (use L, M, Q or H)")
@@ -131,6 +195,8 @@ pub struct QrCode {
     pub modules: Vec<Vec<bool>>,
     /// Mask pattern 0..=7 selected by the penalty score.
     pub mask: u8,
+    /// Selected segment encoding mode.
+    pub mode: QrMode,
     /// Whether a UTF-8 ECI (assignment 26) header was emitted.
     pub utf8_eci: bool,
 }
@@ -228,18 +294,9 @@ impl VersionInfo {
     }
 
     /// Byte-mode payload capacity for `eci` (UTF-8 ECI header) payloads.
+    #[cfg(test)]
     fn capacity_bytes(version: u8, info: &VersionInfo, eci: bool) -> usize {
-        let data_bits = info.data_codewords() * 8;
-        let overhead = 4 + Self::count_bits(version) + if eci { 12 } else { 0 };
-        data_bits.saturating_sub(overhead) / 8
-    }
-
-    fn count_bits(version: u8) -> usize {
-        if version <= 9 {
-            8
-        } else {
-            16
-        }
+        max_units(version, QrMode::Byte, info, eci)
     }
 }
 
@@ -297,43 +354,96 @@ fn alignment_positions(version: u8) -> Vec<usize> {
     result
 }
 
-/// Encode `text` (UTF-8 bytes) with the default ECC level L, choosing the
-/// smallest version that fits (1..=40).
+/// Choose the most compact standard segment mode for a UTF-8 payload. Numeric
+/// payloads use numeric mode, ASCII strings inside the 45-character
+/// alphanumeric set use alphanumeric mode, and everything else uses byte mode
+/// (with UTF-8 ECI assignment 26 when non-ASCII).
+fn select_mode(text: &str) -> (QrMode, bool) {
+    if !text.is_ascii() {
+        return (QrMode::Byte, true);
+    }
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        (QrMode::Numeric, false)
+    } else if text.bytes().all(|byte| alphanumeric_value(byte).is_some()) {
+        (QrMode::Alphanumeric, false)
+    } else {
+        (QrMode::Byte, false)
+    }
+}
+
+/// Maximum number of payload characters/bytes representable in one segment of
+/// `mode` at `version` for a [`VersionInfo`], accounting for the optional ECI
+/// header. Numeric/alphanumeric counts are characters; byte counts are bytes.
+fn max_units(version: u8, mode: QrMode, info: &VersionInfo, utf8_eci: bool) -> usize {
+    let data_bits = info.data_codewords() * 8;
+    let overhead = if utf8_eci { 12 } else { 0 } + 4 + mode.count_bits(version);
+    if data_bits <= overhead {
+        return 0;
+    }
+    let available = data_bits - overhead;
+    match mode {
+        QrMode::Byte => available / 8,
+        QrMode::Numeric => {
+            let groups = available / 10;
+            let remainder = available % 10;
+            let tail = match remainder {
+                7..=9 => 2,
+                4..=6 => 1,
+                _ => 0,
+            };
+            groups * 3 + tail
+        }
+        QrMode::Alphanumeric => {
+            let pairs = available / 11;
+            let remainder = available % 11;
+            pairs * 2 + usize::from(remainder >= 6)
+        }
+    }
+}
+
+/// Encode `text` (UTF-8 bytes) with the default ECC level L, choosing the most
+/// compact mode (numeric / alphanumeric / byte) and the smallest version that
+/// fits (1..=40).
 pub fn encode_text(text: &str) -> Result<QrCode, QrError> {
     encode_text_with_ecc(text, Ecc::L)
 }
 
-/// Encode `text` (UTF-8 bytes) with a specific ECC level, choosing the smallest
-/// version that fits (1..=40). Non-ASCII payloads prepend a UTF-8 ECI header.
+/// Encode `text` (UTF-8 bytes) with a specific ECC level, choosing the most
+/// compact mode and smallest version that fits (1..=40). Non-ASCII payloads
+/// prepend a UTF-8 ECI header before the byte-mode segment.
 pub fn encode_text_with_ecc(text: &str, ecc: Ecc) -> Result<QrCode, QrError> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
+    if text.is_empty() {
         return Err(QrError::Empty);
     }
-    let utf8_eci = bytes.iter().any(|&byte| byte >= 0x80);
+    let (mode, utf8_eci) = select_mode(text);
+    let units = if mode == QrMode::Byte {
+        text.len()
+    } else {
+        text.chars().count()
+    };
     let mut chosen: Option<(u8, VersionInfo)> = None;
     for version in 1..=MAX_VERSION {
         let info = version_info(version, ecc).ok_or(QrError::TooLong {
-            bytes: bytes.len(),
+            bytes: units,
             ecc: ecc.as_str(),
             max: MAX_BYTES,
         })?;
-        if bytes.len() <= VersionInfo::capacity_bytes(version, &info, utf8_eci) {
+        if units <= max_units(version, mode, &info, utf8_eci) {
             chosen = Some((version, info));
             break;
         }
     }
     let Some((version, info)) = chosen else {
         let max = version_info(MAX_VERSION, ecc)
-            .map(|info| VersionInfo::capacity_bytes(MAX_VERSION, &info, utf8_eci))
+            .map(|info| max_units(MAX_VERSION, mode, &info, utf8_eci))
             .unwrap_or(0);
         return Err(QrError::TooLong {
-            bytes: bytes.len(),
+            bytes: units,
             ecc: ecc.as_str(),
             max,
         });
     };
-    let data_codewords = build_data_codewords(bytes, version, &info, utf8_eci);
+    let data_codewords = build_data_codewords(text, mode, version, &info, utf8_eci);
     debug_assert_eq!(data_codewords.len(), info.data_codewords());
     let all_codewords = interleave_blocks(&data_codewords, &info);
 
@@ -385,6 +495,8 @@ pub fn encode_text_with_ecc(text: &str, ecc: Ecc) -> Result<QrCode, QrError> {
                 };
             }
         }
+        // Format information is mask-dependent and included in the penalty
+        // evaluation (matching the reference `qrcode` encoder vectors).
         draw_format_bits(&mut candidate, size, ecc, mask);
         let penalty = penalty_score(&candidate);
         let better = match &best {
@@ -404,14 +516,16 @@ pub fn encode_text_with_ecc(text: &str, ecc: Ecc) -> Result<QrCode, QrError> {
         size,
         modules,
         mask,
+        mode,
         utf8_eci,
     })
 }
 
-/// Build the final data codewords (optional UTF-8 ECI, byte mode, count,
-/// payload, terminator, bit padding, pad bytes).
+/// Build the final data codewords (optional UTF-8 ECI, chosen segment mode,
+/// character count, payload, terminator, bit padding, pad bytes).
 fn build_data_codewords(
-    bytes: &[u8],
+    text: &str,
+    mode: QrMode,
     version: u8,
     info: &VersionInfo,
     utf8_eci: bool,
@@ -422,10 +536,49 @@ fn build_data_codewords(
         push_bits(&mut bits, 0b0111, 4); // ECI mode indicator
         push_bits(&mut bits, 0b0001_1010, 8); // ECI assignment 26 (UTF-8), 1-byte form
     }
-    push_bits(&mut bits, 0b0100, 4);
-    push_bits(&mut bits, bytes.len() as u32, VersionInfo::count_bits(version));
-    for &byte in bytes {
-        push_bits(&mut bits, u32::from(byte), 8);
+    push_bits(&mut bits, mode.indicator(), 4);
+    let bytes = text.as_bytes();
+    let units = if mode == QrMode::Byte {
+        bytes.len()
+    } else {
+        text.chars().count()
+    };
+    push_bits(&mut bits, units as u32, mode.count_bits(version));
+    match mode {
+        QrMode::Byte => {
+            for &byte in bytes {
+                push_bits(&mut bits, u32::from(byte), 8);
+            }
+        }
+        QrMode::Numeric => {
+            let mut index = 0usize;
+            while index + 3 <= bytes.len() {
+                let value = u32::from(bytes[index] - b'0') * 100
+                    + u32::from(bytes[index + 1] - b'0') * 10
+                    + u32::from(bytes[index + 2] - b'0');
+                push_bits(&mut bits, value, 10);
+                index += 3;
+            }
+            let remaining = bytes.len() - index;
+            if remaining == 2 {
+                let value = u32::from(bytes[index] - b'0') * 10 + u32::from(bytes[index + 1] - b'0');
+                push_bits(&mut bits, value, 7);
+            } else if remaining == 1 {
+                push_bits(&mut bits, u32::from(bytes[index] - b'0'), 4);
+            }
+        }
+        QrMode::Alphanumeric => {
+            let mut index = 0usize;
+            while index + 2 <= bytes.len() {
+                let first = alphanumeric_value(bytes[index]).unwrap_or(0);
+                let second = alphanumeric_value(bytes[index + 1]).unwrap_or(0);
+                push_bits(&mut bits, first * 45 + second, 11);
+                index += 2;
+            }
+            if index < bytes.len() {
+                push_bits(&mut bits, alphanumeric_value(bytes[index]).unwrap_or(0), 6);
+            }
+        }
     }
     let terminator = 4.min(total_bits.saturating_sub(bits.len()));
     push_bits(&mut bits, 0, terminator);
@@ -928,17 +1081,86 @@ mod tests {
         if saw_eci != code.utf8_eci {
             return Err("ECI header mismatch".into());
         }
-        if mode != 0b0100 {
-            return Err(format!("unexpected mode {mode:04b}"));
+        let expected_mode = match code.mode {
+            QrMode::Numeric => 0b0001,
+            QrMode::Alphanumeric => 0b0010,
+            QrMode::Byte => 0b0100,
+        };
+        if mode != expected_mode {
+            return Err(format!("mode mismatch: stream {mode:04b}, struct {:?}", code.mode));
         }
-        let count_bits = VersionInfo::count_bits(code.version);
+        let count_bits = code.mode.count_bits(code.version);
         let count = read_bits(&stream, cursor, count_bits)? as usize;
         cursor += count_bits;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let byte = read_bits(&stream, cursor, 8)?;
-            cursor += 8;
-            out.push(byte as u8);
+        let mut out = Vec::new();
+        match code.mode {
+            QrMode::Byte => {
+                out.reserve(count);
+                for _ in 0..count {
+                    let byte = read_bits(&stream, cursor, 8)?;
+                    cursor += 8;
+                    out.push(byte as u8);
+                }
+            }
+            QrMode::Numeric => {
+                out.reserve(count);
+                let mut remaining = count;
+                while remaining > 0 {
+                    if remaining >= 3 {
+                        let value = read_bits(&stream, cursor, 10)?;
+                        cursor += 10;
+                        if value > 999 {
+                            return Err("numeric group out of range".into());
+                        }
+                        out.push(b'0' + (value / 100) as u8);
+                        out.push(b'0' + ((value / 10) % 10) as u8);
+                        out.push(b'0' + (value % 10) as u8);
+                        remaining -= 3;
+                    } else if remaining == 2 {
+                        let value = read_bits(&stream, cursor, 7)?;
+                        cursor += 7;
+                        if value > 99 {
+                            return Err("numeric pair out of range".into());
+                        }
+                        out.push(b'0' + (value / 10) as u8);
+                        out.push(b'0' + (value % 10) as u8);
+                        remaining -= 2;
+                    } else {
+                        let value = read_bits(&stream, cursor, 4)?;
+                        cursor += 4;
+                        if value > 9 {
+                            return Err("numeric digit out of range".into());
+                        }
+                        out.push(b'0' + value as u8);
+                        remaining -= 1;
+                    }
+                }
+            }
+            QrMode::Alphanumeric => {
+                out.reserve(count);
+                const CHARS: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+                let mut remaining = count;
+                while remaining > 0 {
+                    if remaining >= 2 {
+                        let value = read_bits(&stream, cursor, 11)? as usize;
+                        cursor += 11;
+                        if value >= 45 * 45 {
+                            return Err("alphanumeric pair out of range".into());
+                        }
+                        out.push(CHARS[value / 45]);
+                        out.push(CHARS[value % 45]);
+                        remaining -= 2;
+                    } else {
+                        let value = read_bits(&stream, cursor, 6)? as usize;
+                        cursor += 6;
+                        if value >= 45 {
+                            return Err("alphanumeric symbol out of range".into());
+                        }
+                        out.push(CHARS[value]);
+                        remaining -= 1;
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -989,6 +1211,7 @@ mod tests {
                 assert_eq!(code.dark(6, i), i % 2 == 0, "vertical timing {i}");
             }
         }
+        assert_eq!(code.mode, select_mode(expected_payload).0, "mode for {expected_payload:?}");
         let decoded = decode_payload(code).unwrap_or_else(|err| panic!("decode {expected_payload:?}: {err}"));
         assert_eq!(decoded, expected_payload.as_bytes());
     }
@@ -1000,14 +1223,16 @@ mod tests {
             "https://example.test/packages/1/index.m3u8",
             "http://127.0.0.1:18000/preview/hls.html?stream=/packages/12/variants/7/index.m3u8&variant=7",
             &"A".repeat(17),
-            &"B".repeat(18),
+            &"b".repeat(18),
             &"C".repeat(106),
-            &"D".repeat(107),
+            &"d".repeat(107),
             &"E".repeat(230),
-            &"F".repeat(231),
+            &"f".repeat(231),
             &"G".repeat(271),
-            &"H".repeat(1000),
-            &"Z".repeat(MAX_BYTES),
+            &"j".repeat(271),
+            &"h".repeat(1000),
+            &"Z".repeat(MAX_ALPHANUMERIC_CHARS),
+            &"z".repeat(MAX_BYTES),
         ];
         let mut seen_versions = std::collections::BTreeSet::new();
         for payload in payloads {
@@ -1015,7 +1240,7 @@ mod tests {
             seen_versions.insert(code.version);
             assert_symbol(&code, payload);
         }
-        for version in [1u8, 5, 9, 10, 40] {
+        for version in [1u8, 2, 10, 40] {
             assert!(seen_versions.contains(&version), "expected version {version} among {seen_versions:?}");
         }
     }
@@ -1221,4 +1446,180 @@ mod tests {
             root = gf_mul(root, 2);
         }
     }
+
+    #[test]
+    fn numeric_and_alphanumeric_modes_compress_and_enforce_limits() {
+        let info_l1 = version_info(1, Ecc::L).unwrap();
+        assert_eq!(max_units(1, QrMode::Numeric, &info_l1, false), 41);
+        assert_eq!(max_units(1, QrMode::Alphanumeric, &info_l1, false), 25);
+        assert_eq!(max_units(1, QrMode::Byte, &info_l1, false), 17);
+        let info_l40 = version_info(40, Ecc::L).unwrap();
+        assert_eq!(max_units(40, QrMode::Numeric, &info_l40, false), MAX_NUMERIC_CHARS);
+        assert_eq!(max_units(40, QrMode::Alphanumeric, &info_l40, false), MAX_ALPHANUMERIC_CHARS);
+        assert_eq!(max_units(40, QrMode::Byte, &info_l40, false), MAX_BYTES);
+
+        // Numeric mode: groups of 3/2/1 digits and version boundary at 41/42.
+        let numeric = "0123456789".repeat(4) + "123"; // 43 digits
+        let code = encode_text(&numeric).unwrap();
+        assert_eq!(code.mode, QrMode::Numeric);
+        assert_eq!(code.version, 2);
+        assert!(!code.utf8_eci);
+        assert_symbol(&code, &numeric);
+        let n41 = "8".repeat(41);
+        let code41 = encode_text(&n41).unwrap();
+        assert_eq!((code41.mode, code41.version), (QrMode::Numeric, 1));
+        assert_symbol(&code41, &n41);
+        let n42 = "8".repeat(42);
+        let code42 = encode_text(&n42).unwrap();
+        assert_eq!((code42.mode, code42.version), (QrMode::Numeric, 2));
+        assert_symbol(&code42, &n42);
+        // Numeric maximum at version 40-L: 7089 digits; 7090 rejected.
+        let numeric_max = "7".repeat(MAX_NUMERIC_CHARS);
+        let code_max = encode_text(&numeric_max).unwrap();
+        assert_eq!((code_max.mode, code_max.version), (QrMode::Numeric, 40));
+        assert_symbol(&code_max, &numeric_max);
+        match encode_text(&"7".repeat(MAX_NUMERIC_CHARS + 1)) {
+            Err(QrError::TooLong { max, .. }) => assert_eq!(max, MAX_NUMERIC_CHARS),
+            other => panic!("expected TooLong numeric, got {other:?}"),
+        }
+
+        // Alphanumeric mode: the full 45-character set, pairs + trailing single.
+        let alnum = "HELLO WORLD $%*+-./: 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let code = encode_text(alnum).unwrap();
+        assert_eq!(code.mode, QrMode::Alphanumeric);
+        assert_symbol(&code, alnum);
+        let a25 = "A".repeat(25);
+        let code25 = encode_text(&a25).unwrap();
+        assert_eq!((code25.mode, code25.version), (QrMode::Alphanumeric, 1));
+        assert_symbol(&code25, &a25);
+        let a26 = "A".repeat(26);
+        let code26 = encode_text(&a26).unwrap();
+        assert_eq!((code26.mode, code26.version), (QrMode::Alphanumeric, 2));
+        assert_symbol(&code26, &a26);
+        let alnum_max = "A".repeat(MAX_ALPHANUMERIC_CHARS);
+        let code_max = encode_text(&alnum_max).unwrap();
+        assert_eq!((code_max.mode, code_max.version), (QrMode::Alphanumeric, 40));
+        assert_symbol(&code_max, &alnum_max);
+        match encode_text(&"A".repeat(MAX_ALPHANUMERIC_CHARS + 1)) {
+            Err(QrError::TooLong { max, .. }) => assert_eq!(max, MAX_ALPHANUMERIC_CHARS),
+            other => panic!("expected TooLong alphanumeric, got {other:?}"),
+        }
+
+        // Mixed/lowercase payloads fall back to byte mode without ECI.
+        let code = encode_text("lowercase 123").unwrap();
+        assert_eq!(code.mode, QrMode::Byte);
+        assert!(!code.utf8_eci);
+        assert_symbol(&code, "lowercase 123");
+        // Mode selection applies to every ECC level.
+        for ecc in Ecc::ALL {
+            let numeric = encode_text_with_ecc("314159265358979323846", ecc).unwrap();
+            assert_eq!(numeric.mode, QrMode::Numeric);
+            assert_symbol(&numeric, "314159265358979323846");
+            let alpha = encode_text_with_ecc("STREAM 2026-12-19", ecc).unwrap();
+            assert_eq!(alpha.mode, QrMode::Alphanumeric);
+            assert_symbol(&alpha, "STREAM 2026-12-19");
+        }
+    }
+
+    #[test]
+    fn known_vector_matrices_match_independent_encoder() {
+        // Independent reference matrices generated with the separate
+        // `qrcode` Python library (ISO/IEC 18004, standard padding) for
+        // numeric (v1-M), alphanumeric (v1-Q) and byte (v2-L) payloads.
+        // Exact matrix equality checks data encoding, Reed-Solomon blocks,
+        // placement, mask selection and format information together; UTF-8
+        // ECI payloads are covered by the independent decoder tests above.
+    const KNOWN_VECTORS: &[(&str, &str, &str, u8, u8, &[&str])] = &[
+        ("numeric", "M", "01234567", 1, 0, &[
+            "111111100011101111111",
+            "100000101110001000001",
+            "101110100110001011101",
+            "101110100101101011101",
+            "101110101101101011101",
+            "100000100001001000001",
+            "111111101010101111111",
+            "000000000000000000000",
+            "101010100010100010010",
+            "110100001011010100010",
+            "000110111011011101110",
+            "110011010101110110010",
+            "001001110111011100001",
+            "000000001010001000010",
+            "111111100000100010001",
+            "100000100010001001011",
+            "101110101110101011101",
+            "101110100101010101110",
+            "101110101101011100101",
+            "100000100001110111000",
+            "111111101001011100101",
+        ]),
+        ("alnum", "Q", "HELLO WORLD 123", 1, 0, &[
+            "111111101111001111111",
+            "100000101001001000001",
+            "101110101000001011101",
+            "101110101101101011101",
+            "101110101111001011101",
+            "100000100010001000001",
+            "111111101010101111111",
+            "000000001111100000000",
+            "011010110010001011111",
+            "101110010111001100001",
+            "001100101100111111000",
+            "000110001101111101110",
+            "001000101010000110101",
+            "000000001001110000101",
+            "111111101101101101100",
+            "100000100010011101001",
+            "101110101111110111111",
+            "101110100001001100010",
+            "101110101000101101001",
+            "100000101011010001011",
+            "111111100000110100001",
+        ]),
+        ("byte", "L", "https://example.test/x", 2, 4, &[
+            "1111111010000111101111111",
+            "1000001010011100001000001",
+            "1011101011001011001011101",
+            "1011101011101111001011101",
+            "1011101001101101101011101",
+            "1000001011100010001000001",
+            "1111111010101010101111111",
+            "0000000000110010000000000",
+            "1100111000101001000101111",
+            "0101000110000101010011010",
+            "0011101001100011011101100",
+            "1001110101001001010100110",
+            "0100011110010010011101111",
+            "1011110111101011100010010",
+            "0001111001111111110111100",
+            "0010000001010011000110110",
+            "1100101100101001111111100",
+            "0000000010000000100010000",
+            "1111111001100000101010000",
+            "1000001010101000100011111",
+            "1011101011010110111111111",
+            "1011101000001010011100111",
+            "1011101000111111111001010",
+            "1000001010010100001111110",
+            "1111111010001101011000111",
+        ]),
+    ];
+        for (name, ecc_text, payload, version, mask, matrix) in KNOWN_VECTORS {
+            let ecc = Ecc::parse(ecc_text).unwrap_or_else(|| panic!("bad ECC {ecc_text}"));
+            let code = encode_text_with_ecc(payload, ecc)
+                .unwrap_or_else(|err| panic!("encode {name} failed: {err}"));
+            let expected_mode = match *name {
+                "numeric" => QrMode::Numeric,
+                "alnum" => QrMode::Alphanumeric,
+                _ => QrMode::Byte,
+            };
+            assert_eq!(code.mode, expected_mode, "{name}: mode");
+            assert_eq!(code.version, *version, "{name}: version");
+            assert_eq!(code.mask, *mask, "{name}: mask");
+            assert_eq!(code.to_matrix_strings(), matrix.iter().map(|row| row.to_string()).collect::<Vec<_>>(), "{name}: matrix");
+            assert!(!code.utf8_eci, "{name}: ASCII vector must not emit ECI");
+            assert_symbol(&code, payload);
+        }
+    }
+
 }

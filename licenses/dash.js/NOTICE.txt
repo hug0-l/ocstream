@@ -1,0 +1,4 @@
+dash.js 5.3.0 (npm package dashjs@5.3.0, dist/modern/umd/dash.all.min.js)
+License: BSD-3-Clause (see LICENSE.md)
+Bundled at ui/vendor/dash.all.min.js
+

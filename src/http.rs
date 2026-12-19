@@ -75,7 +75,7 @@ use crate::store::{
     self, ProgramPatch, ProgramStore, ScheduledChannel, SourcePatch, SourceStore, StoreError,
 };
 use crate::ui::{self, UiAsset};
-use crate::users::{self, AuthSettings, TokenAuth, UserError, UserStore};
+use crate::users::{self, AuthSettings, SessionLookup, SessionStore, TokenAuth, UserError, UserStore};
 
 /// Environment variable overriding the state file path used by `serve`/`serve-ws`.
 pub const STATE_PATH_ENV: &str = "OCSTREAM_STATE_PATH";
@@ -131,6 +131,9 @@ pub struct AppState {
     pub users: UserStore,
     /// Optional REST authentication settings (`require_api_token`).
     pub auth: AuthSettings,
+    /// Runtime-only server-side login sessions issued by `POST /api/login`
+    /// (not persisted; restart signs sessions out).
+    pub sessions: SessionStore,
     /// Runtime push-queue scheduler state (not persisted in the state file).
     pub push_queue: PushDaemon,
     /// State file written after every successful mutating route/command.
@@ -158,6 +161,7 @@ impl Default for AppState {
             settings: store::default_settings(),
             users: UserStore::new(),
             auth: AuthSettings::default(),
+            sessions: SessionStore::new(),
             push_queue: PushDaemon::new(),
             state_path: None,
         }
@@ -421,6 +425,7 @@ impl AppState {
             settings,
             users,
             auth,
+            sessions: SessionStore::new(),
             push_queue: PushDaemon::new(),
             state_path: None,
         })
@@ -639,13 +644,26 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// atomically. If that save fails, the in-memory state is rolled back to its
 /// pre-request snapshot and the response is `500 {"error": "state save failed: ..."}`.
 pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16, Value) {
+    route_with_token(state, method, path, body, None)
+}
+
+/// [`route`] with an optional request `token` header value (supplied by
+/// [`route_http_with_headers`]) so logout / password-change / session lookup
+/// can read the caller's token from the header instead of the JSON body.
+pub fn route_with_token(
+    state: &mut AppState,
+    method: &str,
+    path: &str,
+    body: &str,
+    auth_token: Option<&str>,
+) -> (u16, Value) {
     let path_only = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path_only.trim_matches('/').split('/').collect();
     let method_upper = method.to_ascii_uppercase();
     let is_mutating_method = matches!(method_upper.as_str(), "POST" | "PUT" | "DELETE");
     let is_command = matches!((method_upper.as_str(), parts.as_slice()), ("POST", ["api", "command"]));
     if !is_mutating_method || is_command {
-        let result = route_inner(state, method, path, body);
+        let result = route_inner(state, method, path, body, auth_token);
         state.refresh_snmp_agent_view();
         return result;
     }
@@ -665,6 +683,7 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
             | ["api", "snmp", "agent", "stop"]
             | ["api", "push", "queue", "process"]
             | ["api", "qr"]
+            | ["api", "channels", _, "captions", "export"]
     );
     let is_tick = matches!(
         (method_upper.as_str(), parts.as_slice()),
@@ -673,7 +692,7 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
 
     // Only pay for a rollback snapshot when the request can actually persist.
     let backup = state.state_path().map(|_| state.clone());
-    let (status, value) = route_inner(state, method, path, body);
+    let (status, value) = route_inner(state, method, path, body, auth_token);
     let success = (200..300).contains(&status);
     let mutated = if is_tick {
         value
@@ -700,7 +719,13 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
     (status, value)
 }
 
-fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16, Value) {
+fn route_inner(
+    state: &mut AppState,
+    method: &str,
+    path: &str,
+    body: &str,
+    auth_token: Option<&str>,
+) -> (u16, Value) {
     let path_only = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path_only.trim_matches('/').split('/').collect();
     let method_upper = method.to_ascii_uppercase();
@@ -727,6 +752,12 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("POST", ["api", "channels"]) => create_channel(state, body),
         ("PUT", ["api", "channels", id]) => update_channel(state, id, body),
         ("GET", ["api", "channels", id, "captions"]) => get_channel_captions(state, id),
+        ("GET", ["api", "channels", id, "captions", "export"]) => {
+            export_channel_captions(state, id, path, None)
+        }
+        ("POST", ["api", "channels", id, "captions", "export"]) => {
+            export_channel_captions(state, id, path, Some(body))
+        }
         ("PUT", ["api", "channels", id, "captions"]) | ("POST", ["api", "channels", id, "captions"]) => {
             put_channel_captions(state, id, body)
         }
@@ -841,6 +872,10 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         ("GET", ["api", "users", id]) => get_user_route(state, id),
         ("GET", ["api", "auth"]) => (200, auth_json(state)),
         ("POST", ["api", "auth"]) => update_auth_route(state, body),
+        ("POST", ["api", "login"]) => login_route(state, body),
+        ("POST", ["api", "logout"]) => logout_route(state, body, auth_token),
+        ("POST", ["api", "password"]) => change_password_route(state, body, auth_token),
+        ("GET", ["api", "session"]) => session_route(state, auth_token),
         ("GET", ["api", "push", "queue"]) => push_queue_status_route(state),
         ("POST", ["api", "push", "queue", "process"]) => push_queue_process_route(state, body),
         ("POST", ["api", "command"]) => {
@@ -896,6 +931,10 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "snmp", "agent", "stop"]
             | ["api", "users"]
             | ["api", "auth"]
+            | ["api", "login"]
+            | ["api", "logout"]
+            | ["api", "password"]
+            | ["api", "session"]
             | ["api", "push", "queue"]
             | ["api", "push", "queue", "process"]
             | ["api", "command"]
@@ -905,6 +944,9 @@ fn known_path(parts: &[&str]) -> bool {
     ) || matches!(
         parts,
         ["api", "channels", id, "captions"] if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
+        ["api", "channels", id, "captions", "export"] if id.parse::<u32>().is_ok()
     ) || matches!(
         parts,
         ["api", "channels", id, action]
@@ -994,10 +1036,242 @@ fn auth_json(state: &AppState) -> Value {
         "require_api_token": state.auth.require_api_token,
         "env_override": users::env_require_api_token(),
         "effective_require_api_token": effective_require_api_token(state),
+        "users_configured": !state.users.is_empty(),
+        "users_count": state.users.len(),
+        "demo_fallback": state.users.is_empty(),
+        "session_ttl_ms": users::SESSION_TTL_MS,
+        "session_remember_ttl_ms": users::SESSION_REMEMBER_TTL_MS,
         "token_header": "token",
         "required_permission": users::PERMISSION_API_ACCESS,
         "unauthorized_body": users::UNAUTHORIZED_BODY,
     })
+}
+
+/// Resolve a `token` header value to an authorized user for protected REST
+/// access: either a stored user GUID carrying `ApiAccess` or an unexpired
+/// server-side session whose user still carries `ApiAccess`.
+fn token_authorized_user(state: &mut AppState, token: &str) -> Option<users::User> {
+    if let TokenAuth::Authorized(user) = state.users.authorize_token(token) {
+        return Some(user.clone());
+    }
+    let now = now_epoch_ms();
+    let SessionLookup::Valid(session) = state.sessions.validate(token, now) else {
+        return None;
+    };
+    let user = state.users.get(&session.user_identifier)?;
+    user.has_permission(users::PERMISSION_API_ACCESS)
+        .then(|| user.clone())
+}
+
+/// Resolve a `token` header/body value to the calling user, accepting both a
+/// static user GUID token and a valid login session token (no ApiAccess check;
+/// used by password change and session introspection).
+fn token_identity(state: &mut AppState, token: &str) -> Option<(users::User, Option<users::Session>)> {
+    if let Some(user) = state.users.get(token) {
+        return Some((user.clone(), None));
+    }
+    let now = now_epoch_ms();
+    match state.sessions.validate(token, now) {
+        SessionLookup::Valid(session) => {
+            let user = state.users.get(&session.user_identifier)?.clone();
+            Some((user, Some(session)))
+        }
+        _ => None,
+    }
+}
+
+fn body_token(obj: &Map<String, Value>) -> Option<String> {
+    match obj.get("token") {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// `POST /api/login`: verify a stored user's password with PBKDF2 and issue an
+/// opaque server-side session token with an absolute expiry. Public even when
+/// `require_api_token` is enabled (otherwise no client could sign in). When the
+/// user store is empty the client keeps its local demo sign-in fallback and
+/// receives `409` with `demo_fallback: true`.
+fn login_route(state: &mut AppState, body: &str) -> (u16, Value) {
+    if state.users.is_empty() {
+        return (
+            409,
+            json!({
+                "error": "no users configured; local demo sign-in applies",
+                "demo_fallback": true,
+            }),
+        );
+    }
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let username = match obj
+        .get("username")
+        .or_else(|| obj.get("user_name"))
+        .or_else(|| obj.get("name"))
+    {
+        Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_string(),
+        Some(Value::String(_)) | None => {
+            return (400, json!({ "error": "field 'username' is required" }))
+        }
+        Some(_) => return (400, json!({ "error": "field 'username' must be a string" })),
+    };
+    let password = match obj.get("password") {
+        Some(Value::String(value)) if !value.is_empty() => value.clone(),
+        Some(Value::String(_)) | None => {
+            return (400, json!({ "error": "field 'password' is required" }))
+        }
+        Some(_) => return (400, json!({ "error": "field 'password' must be a string" })),
+    };
+    let remember = match obj.get("remember").or_else(|| obj.get("remember_me")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return (400, json!({ "error": "field 'remember' must be a boolean" })),
+    };
+    let Some(user) = state.users.verify_credentials(&username, &password) else {
+        return (401, json!({ "error": "Invalid credentials." }));
+    };
+    let user = user.clone();
+    let now = now_epoch_ms();
+    let (token, session) = state.sessions.create(&user.identifier, now, remember);
+    (
+        200,
+        json!({
+            "ok": true,
+            "token": token,
+            "expires_at_ms": session.expires_ms,
+            "expires_in_ms": session.expires_ms.saturating_sub(now),
+            "remember": remember,
+            "role": user.role,
+            "api_access": user.has_permission(users::PERMISSION_API_ACCESS),
+            "user": user.to_json(),
+        }),
+    )
+}
+
+/// `POST /api/logout`: revoke the presented session token (header or body
+/// `token`). Idempotent and public so an expired/absent session can still sign out.
+fn logout_route(state: &mut AppState, body: &str, auth_token: Option<&str>) -> (u16, Value) {
+    let mut token = auth_token.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    if token.is_none() && !body.trim().is_empty() {
+        match parse_body_object(body) {
+            Ok(obj) => token = body_token(&obj),
+            Err(err) => return err,
+        }
+    }
+    let revoked = token
+        .as_deref()
+        .map(|value| state.sessions.revoke(value))
+        .unwrap_or(false);
+    (200, json!({ "ok": true, "revoked": revoked }))
+}
+
+/// `POST /api/password`: change the signed-in user's password after verifying
+/// the current one, revoke all of that user's sessions and issue a fresh token.
+fn change_password_route(state: &mut AppState, body: &str, auth_token: Option<&str>) -> (u16, Value) {
+    if state.users.is_empty() {
+        return (
+            409,
+            json!({
+                "error": "no users configured; local demo sign-in applies",
+                "demo_fallback": true,
+            }),
+        );
+    }
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let token = auth_token
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| body_token(&obj));
+    let Some(token) = token else {
+        return (401, json!({ "error": "Authentication required." }));
+    };
+    let Some((user, existing_session)) = token_identity(state, &token) else {
+        return (401, json!({ "error": "Invalid or expired session." }));
+    };
+    let old_password = match obj
+        .get("old_password")
+        .or_else(|| obj.get("current_password"))
+        .or_else(|| obj.get("old"))
+    {
+        Some(Value::String(value)) if !value.is_empty() => value.clone(),
+        Some(Value::String(_)) | None => {
+            return (400, json!({ "error": "field 'old_password' is required" }))
+        }
+        Some(_) => return (400, json!({ "error": "field 'old_password' must be a string" })),
+    };
+    let new_password = match obj
+        .get("new_password")
+        .or_else(|| obj.get("new"))
+    {
+        Some(Value::String(value)) if !value.is_empty() => value.clone(),
+        Some(Value::String(_)) | None => {
+            return (400, json!({ "error": "field 'new_password' is required" }))
+        }
+        Some(_) => return (400, json!({ "error": "field 'new_password' must be a string" })),
+    };
+    if new_password == old_password {
+        return (
+            400,
+            json!({ "error": "new password must differ from the current password" }),
+        );
+    }
+    if !users::verify_password(&old_password, &user.password_hash) {
+        return (403, json!({ "error": "Current password is incorrect." }));
+    }
+    if let Err(err) = state.users.set_password(&user.identifier, &new_password) {
+        return (400, json!({ "error": err.to_string() }));
+    }
+    state.sessions.revoke_user(&user.identifier);
+    let remember = existing_session.map(|session| session.remember).unwrap_or(false);
+    let now = now_epoch_ms();
+    let (new_token, session) = state.sessions.create(&user.identifier, now, remember);
+    let refreshed = state
+        .users
+        .get(&user.identifier)
+        .map(|item| item.to_json())
+        .unwrap_or(Value::Null);
+    (
+        200,
+        json!({
+            "ok": true,
+            "token": new_token,
+            "expires_at_ms": session.expires_ms,
+            "expires_in_ms": session.expires_ms.saturating_sub(now),
+            "remember": remember,
+            "role": user.role,
+            "api_access": user.has_permission(users::PERMISSION_API_ACCESS),
+            "user": refreshed,
+        }),
+    )
+}
+
+/// `GET /api/session`: report the caller's identity and session expiry for the
+/// presented token (header or `?token=` query).
+fn session_route(state: &mut AppState, auth_token: Option<&str>) -> (u16, Value) {
+    let Some(token) = auth_token.map(str::trim).filter(|text| !text.is_empty()) else {
+        return (401, json!({ "error": "no session token provided" }));
+    };
+    let Some((user, session)) = token_identity(state, token) else {
+        return (401, json!({ "error": "invalid or expired session" }));
+    };
+    (
+        200,
+        json!({
+            "ok": true,
+            "user": user.to_json(),
+            "role": user.role,
+            "api_access": user.has_permission(users::PERMISSION_API_ACCESS),
+            "session": session.is_some(),
+            "expires_at_ms": session.as_ref().map(|item| item.expires_ms),
+            "remember": session.as_ref().map(|item| item.remember).unwrap_or(false),
+        }),
+    )
 }
 
 fn update_auth_route(state: &mut AppState, body: &str) -> (u16, Value) {
@@ -1340,13 +1614,19 @@ pub fn route_http(state: &mut AppState, method: &str, path: &str, body: &str) ->
 
 /// Whether a request target is subject to REST token auth when enabled.
 /// Every `/api` route requires a token except the public `GET /api/auth`
-/// status probe (and, obviously, non-API paths such as `/health` or the UI).
+/// status probe, `POST /api/login`, `POST /api/logout` and non-API paths such
+/// as `/health` or the UI.
 pub fn api_path_requires_auth(method: &str, path: &str) -> bool {
     let path_only = path.split('?').next().unwrap_or(path);
     if !(path_only == "/api" || path_only.starts_with("/api/")) {
         return false;
     }
     if method.eq_ignore_ascii_case("GET") && path_only == "/api/auth" {
+        return false;
+    }
+    if method.eq_ignore_ascii_case("POST")
+        && (path_only == "/api/login" || path_only == "/api/logout")
+    {
         return false;
     }
     true
@@ -1374,10 +1654,12 @@ pub fn route_http_with_headers(
     body: &str,
     headers: &[(String, String)],
 ) -> HttpResponse {
+    let header_token = token_header(headers).map(str::to_string);
     if effective_require_api_token(state) && api_path_requires_auth(method, path) {
-        let authorized = token_header(headers)
-            .map(|token| matches!(state.users.authorize_token(token), TokenAuth::Authorized(_)))
-            .unwrap_or(false);
+        let authorized = header_token
+            .as_deref()
+            .and_then(|token| token_authorized_user(state, token))
+            .is_some();
         if !authorized {
             return HttpResponse {
                 status: 401,
@@ -1480,7 +1762,7 @@ pub fn route_http_with_headers(
         }
         return HttpResponse::json(405, json!({ "error": "method not allowed" }));
     }
-    let (status, value) = route(state, method, path, body);
+    let (status, value) = route_with_token(state, method, path, body, header_token.as_deref());
     HttpResponse::json(status, value)
 }
 
@@ -2767,9 +3049,42 @@ pub(crate) fn apply_schedule_fields(
             }
         };
     }
-    if schedule.recurrence == "monthly" && schedule.month_day.is_none() {
-        schedule.month_day = Some(store::local_day_of_month(
+    if let Some(raw) = obj.get("timezone") {
+        schedule.timezone = match raw {
+            Value::Null => None,
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => return Err("field 'timezone' must be a valid IANA timezone name or null".into()),
+        };
+    }
+    if let Some(raw) = obj.get("monthly_mode") {
+        schedule.monthly_mode = match raw {
+            Value::Null => "anchor_day".to_string(),
+            value => store::parse_monthly_mode_value(value)?,
+        };
+    }
+    if let Some(raw) = obj.get("ordinal") {
+        schedule.ordinal = match raw {
+            Value::Null => None,
+            value => Some(store::parse_ordinal_value(value)?),
+        };
+    }
+    if schedule.monthly_mode == "nth_weekday" && schedule.ordinal.is_none() {
+        schedule.ordinal = Some(1);
+    }
+    if schedule.recurrence == "monthly"
+        && schedule.monthly_mode == "anchor_day"
+        && schedule.month_day.is_none()
+    {
+        schedule.month_day = Some(store::local_day_of_month_zoned(
             schedule.start_ms,
+            schedule.timezone.as_deref(),
             schedule.tz_offset_minutes,
         ));
     }
@@ -2835,6 +3150,18 @@ fn update_schedule(state: &mut AppState, id_text: &str, body: &str) -> (u16, Val
         match store::parse_note(&obj) {
             Ok(note) => candidate.note = note,
             Err(message) => return (400, json!({ "error": message })),
+        }
+    }
+    if obj.contains_key("timezone") && !obj.contains_key("month_day") {
+        let next_timezone = match obj.get("timezone") {
+            Some(Value::Null) => None,
+            Some(Value::String(text)) if text.trim().is_empty() => None,
+            Some(Value::String(text)) => Some(text.trim().to_string()),
+            _ => None,
+        };
+        if next_timezone != candidate.timezone {
+            // Keep the legacy anchor day derived from the new local zone.
+            candidate.month_day = None;
         }
     }
     if let Err(message) = apply_schedule_fields(&mut candidate, &obj) {
@@ -4466,6 +4793,92 @@ fn delete_channel_captions(state: &mut AppState, id_text: &str) -> (u16, Value) 
     }
 }
 
+/// Caption export format (`scc` / `cea608` both produce Scenarist SCC).
+fn parse_caption_export_format(text: &str) -> Option<(&'static str, &'static str)> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "scc" | "cea608" | "cea-608" => Some(("scc", "scc")),
+        "vtt" | "webvtt" => Some(("vtt", "vtt")),
+        "srt" | "subrip" => Some(("srt", "srt")),
+        _ => None,
+    }
+}
+
+fn query_param(path: &str, key: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == key {
+            let decoded = value.replace('+', " ").replace("%3D", "=").replace("%2F", "/");
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+/// `GET|POST /api/channels/{id}/captions/export`: export the channel's stored
+/// cues (GET) or explicitly supplied cues (POST `{"format","cues"}`) as
+/// Scenarist SCC / CEA-608, WebVTT or SRT. Never mutates state.
+fn export_channel_captions(
+    state: &mut AppState,
+    id_text: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, Value) {
+    let id = match parse_channel_id_arg(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let Some(channel) = state.channels.get(id) else {
+        return (404, json!({ "error": format!("channel {id} not found") }));
+    };
+    let stored = channel.caption_cues.clone();
+    let mut format_text = query_param(path, "format").unwrap_or_else(|| "scc".to_string());
+    let mut cues = stored;
+    if let Some(body) = body {
+        if !body.trim().is_empty() {
+            let obj = match parse_body_object(body) {
+                Ok(obj) => obj,
+                Err(err) => return err,
+            };
+            if let Some(Value::String(text)) = obj.get("format") {
+                format_text = text.clone();
+            }
+            if let Some(raw) = obj.get("cues") {
+                match captions::cues_from_json(raw).and_then(captions::validate_cues) {
+                    Ok(parsed) => cues = parsed,
+                    Err(err) => return (400, json!({ "error": err })),
+                }
+            }
+        }
+    }
+    let Some((format, extension)) = parse_caption_export_format(&format_text) else {
+        return (
+            400,
+            json!({ "error": "format must be one of scc, cea608, vtt or srt" }),
+        );
+    };
+    if cues.is_empty() {
+        return (400, json!({ "error": "no caption cues to export" }));
+    }
+    let content = match format {
+        "vtt" => captions::export_webvtt(&cues),
+        "srt" => captions::export_srt(&cues),
+        _ => captions::export_scc(&cues),
+    };
+    (
+        200,
+        json!({
+            "ok": true,
+            "channel_id": id,
+            "format": format,
+            "count": cues.len(),
+            "filename": format!("channel-{id}.{extension}"),
+            "content": content,
+            "cues": captions::cues_to_json(&cues),
+        }),
+    )
+}
+
 /// `POST /api/qr`: encode `{"text": "..."}` as a standards-compliant QR Code
 /// (byte mode, ECC level L, versions 1..=10) and return its module matrix and SVG.
 fn qr_route(body: &str) -> (u16, Value) {
@@ -4496,6 +4909,7 @@ fn qr_route(body: &str) -> (u16, Value) {
                 "version": code.version,
                 "size": code.size,
                 "mask": code.mask,
+                "mode": code.mode.as_str(),
                 "utf8_eci": code.utf8_eci,
                 "encoding": if code.utf8_eci { "utf-8" } else { "iso-8859-1" },
                 "modules": code.to_matrix_strings(),

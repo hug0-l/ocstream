@@ -697,6 +697,7 @@
     lastUpdated: null,
     consoleTouched: false,
     pendingRoute: null,
+    authInfo: null,
     calendarMonth: null,
     channelDialogMode: 'create',
     channelDialogId: null,
@@ -758,8 +759,11 @@
   async function fetchJson(path, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    const { skipAuthRedirect = false, ...fetchOptions } = options;
+    const headers = new Headers(fetchOptions.headers || {});
+    if (app.session && app.session.token) headers.set('token', String(app.session.token));
     try {
-      const response = await fetch(path, { cache: 'no-store', ...options, signal: controller.signal });
+      const response = await fetch(path, { cache: 'no-store', ...fetchOptions, headers, signal: controller.signal });
       const text = await response.text();
       let body = null;
       if (text) {
@@ -774,6 +778,9 @@
         const err = new Error(detail);
         err.status = response.status;
         err.body = body;
+        if (response.status === 401 && app.session && path !== '/api/login' && !skipAuthRedirect) {
+          handleExpiredSession();
+        }
         throw err;
       }
       if (body === null) {
@@ -788,6 +795,19 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function handleExpiredSession() {
+    if (!app.session) return;
+    clearSessionStorage();
+    app.session = null;
+    app.selectedChannel = null;
+    stopCaptionPreview();
+    if ($('screen-captions')) $('screen-captions').hidden = true;
+    app.busy.clear();
+    if (location.hash !== SIGNIN_HASH) location.replace(SIGNIN_HASH);
+    showSignIn();
+    toast('Session expired or token rejected. Sign in again.', 'error');
   }
 
   /* ---------- toasts ---------- */
@@ -807,12 +827,51 @@
 
   /* ---------- auth gate + hash routing ---------- */
 
+  function saveSession(session) {
+    app.session = session;
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      localStorage.setItem(PERSIST_SESSION_KEY, JSON.stringify(session));
+    } catch (_) {
+      /* session stays in memory for this page load */
+    }
+  }
+
+  function clearSessionStorage() {
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(PERSIST_SESSION_KEY);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function normalizeSession(parsed) {
+    if (!parsed || typeof parsed !== 'object') return null;
+    const username = typeof parsed.username === 'string' ? parsed.username.trim() : '';
+    if (!username) return null;
+    const expiresAt = Number(parsed.expiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= Date.now()) return null;
+    return {
+      username,
+      signedInAt: parsed.signedInAt || new Date().toISOString(),
+      demo: parsed.demo === undefined ? !parsed.token : Boolean(parsed.demo),
+      remember: Boolean(parsed.remember),
+      token: typeof parsed.token === 'string' ? parsed.token : '',
+      userId: typeof parsed.userId === 'string' ? parsed.userId : '',
+      role: typeof parsed.role === 'string' ? parsed.role : '',
+      apiAccess: parsed.apiAccess !== false,
+      expiresAt: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0,
+    };
+  }
+
   function loadSession() {
     try {
       const raw = sessionStorage.getItem(SESSION_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && parsed.username === DEMO_USERNAME) return parsed;
+        const session = normalizeSession(JSON.parse(raw));
+        if (session) return session;
+        sessionStorage.removeItem(SESSION_KEY);
       }
     } catch (_) {
       /* storage unavailable or corrupt: fall through to persistent session */
@@ -820,20 +879,66 @@
     try {
       const raw = localStorage.getItem(PERSIST_SESSION_KEY);
       if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!parsed || parsed.username !== DEMO_USERNAME) {
+      const session = normalizeSession(JSON.parse(raw));
+      if (!session) {
         localStorage.removeItem(PERSIST_SESSION_KEY);
         return null;
       }
-      if (Number.isFinite(Number(parsed.expiresAt)) && Number(parsed.expiresAt) <= Date.now()) {
-        localStorage.removeItem(PERSIST_SESSION_KEY);
-        return null;
-      }
-      const session = { username: parsed.username, signedInAt: parsed.signedInAt || new Date().toISOString(), demo: true, remember: Boolean(parsed.remember), restored: true };
+      session.restored = true;
       try { sessionStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (_) { /* tab storage unavailable */ }
       return session;
     } catch (_) {
       return null;
+    }
+  }
+
+  async function refreshAuthInfo() {
+    try {
+      const info = await fetchJson('/api/auth', { skipAuthRedirect: true });
+      app.authInfo = info;
+      updateSigninModeNote();
+      updateStaticInfo();
+      return info;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function updateSigninModeNote() {
+    const note = $('signin-mode-note');
+    if (!note) return;
+    const info = app.authInfo;
+    if (!info) return;
+    if (info.users_configured) {
+      const enforced = info.effective_require_api_token
+        ? 'REST API calls require a valid session token (require_api_token is on).'
+        : 'REST token enforcement is optional and currently off (require_api_token is off).';
+      note.textContent = `Server accounts: ${info.users_count} stored user${info.users_count === 1 ? '' : 's'}. Passwords are verified with PBKDF2 on the server and sign-in issues an expiring session token (8 hours, or 7 days with Remember Me). ${enforced}`;
+    } else {
+      note.textContent = 'Local demo fallback: no server users are configured yet. Use admin with any non-empty password. Create a stored user (POST /api/users) to switch this gate to server-side PBKDF2 sign-in.';
+    }
+  }
+
+  async function verifyStoredSession() {
+    if (!app.session || app.session.demo || !app.session.token) return;
+    try {
+      const info = await fetchJson('/api/session', { skipAuthRedirect: true });
+      if (info && info.user) {
+        app.session.username = String(info.user.name || app.session.username);
+        app.session.role = String(info.role || '');
+        app.session.apiAccess = info.api_access !== false;
+        if (Number.isFinite(Number(info.expires_at_ms))) app.session.expiresAt = Number(info.expires_at_ms);
+        saveSession(app.session);
+        updateStaticInfo();
+      }
+    } catch (err) {
+      if (err && err.status === 401) {
+        clearSessionStorage();
+        app.session = null;
+        if (location.hash !== SIGNIN_HASH) location.replace(SIGNIN_HASH);
+        showSignIn();
+        toast('Session expired. Sign in again.', 'error');
+      }
     }
   }
 
@@ -884,6 +989,8 @@
     $('view-signin').hidden = false;
     document.title = `${t('Sign In')} · OpenCapture Stream`;
     $('signin-version').textContent = `v${app.version || '0.1.0'}`;
+    updateSigninModeNote();
+    refreshAuthInfo();
     if (entering) {
       $('signin-error').textContent = '';
       $('signin-password').value = '';
@@ -904,48 +1011,128 @@
     }
   }
 
-  function handleSignIn(event) {
+  async function handleSignIn(event) {
     event.preventDefault();
     const usernameInput = $('signin-username');
     const passwordInput = $('signin-password');
     const error = $('signin-error');
     const username = usernameInput.value.trim();
     const password = passwordInput.value;
-    if (username !== DEMO_USERNAME || !password) {
-      error.textContent = 'Invalid credentials. Use the local demo account: admin with any non-empty password.';
-      (username !== DEMO_USERNAME ? usernameInput : passwordInput).focus();
+    if (!username || !password) {
+      error.textContent = 'Enter both username and password.';
+      (username ? passwordInput : usernameInput).focus();
       return;
     }
     error.textContent = '';
-    const remember = $('signin-remember').checked;
-    const signedInAt = new Date().toISOString();
-    app.session = { username, signedInAt, demo: true, remember };
+    const submit = event.target && event.target.querySelector ? event.target.querySelector('button[type="submit"]') : null;
+    if (submit) submit.disabled = true;
     try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(app.session));
-      localStorage.setItem(PERSIST_SESSION_KEY, JSON.stringify({
-        username, signedInAt, remember, expiresAt: Date.now() + SESSION_TTL_MS,
-      }));
-      if (remember) sessionStorage.setItem(REMEMBER_KEY, username);
-      else sessionStorage.removeItem(REMEMBER_KEY);
-    } catch (_) {
-      /* session stays in memory for this page load */
+      let info = app.authInfo;
+      if (!info) {
+        try {
+          info = await fetchJson('/api/auth', { skipAuthRedirect: true });
+          app.authInfo = info;
+          updateSigninModeNote();
+        } catch (_) {
+          info = null;
+        }
+      }
+      const remember = $('signin-remember').checked;
+      const signedInAt = new Date().toISOString();
+      let session = null;
+      if (info && info.users_configured) {
+        try {
+          const reply = await fetchJson('/api/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password, remember }),
+            skipAuthRedirect: true,
+          });
+          if (info.effective_require_api_token && reply.api_access === false) {
+            error.textContent = 'Signed in, but this account lacks ApiAccess while REST token enforcement (require_api_token) is enabled.';
+            return;
+          }
+          const user = reply.user && typeof reply.user === 'object' ? reply.user : {};
+          session = {
+            username: String(user.name || username),
+            signedInAt,
+            demo: false,
+            remember,
+            token: String(reply.token || ''),
+            userId: String(user.identifier || user.id || ''),
+            role: String(reply.role || user.role || ''),
+            apiAccess: reply.api_access !== false,
+            expiresAt: Number(reply.expires_at_ms) || (Date.now() + SESSION_TTL_MS),
+          };
+        } catch (err) {
+          if (err && err.status === 401) {
+            error.textContent = 'Invalid credentials.';
+            passwordInput.select();
+          } else if (err && err.status === 409 && err.body && err.body.demo_fallback) {
+            info = { ...info, users_configured: false, demo_fallback: true };
+            app.authInfo = info;
+          } else {
+            error.textContent = `Sign in failed: ${err.message || err}`;
+            passwordInput.select();
+          }
+          if (!session) return;
+        }
+      }
+      if (!session) {
+        const demoAllowed = !info || info.demo_fallback || !info.users_configured;
+        if (!demoAllowed) {
+          error.textContent = 'Sign in failed: the auth service did not answer.';
+          return;
+        }
+        if (username !== DEMO_USERNAME) {
+          error.textContent = 'Invalid credentials. In local demo mode use admin with any non-empty password.';
+          usernameInput.focus();
+          return;
+        }
+        session = {
+          username,
+          signedInAt,
+          demo: true,
+          remember,
+          token: '',
+          userId: '',
+          role: 'Administrator',
+          apiAccess: true,
+          expiresAt: Date.now() + SESSION_TTL_MS,
+        };
+      }
+      saveSession(session);
+      try {
+        if (remember) sessionStorage.setItem(REMEMBER_KEY, username);
+        else sessionStorage.removeItem(REMEMBER_KEY);
+      } catch (_) { /* ignore */ }
+      passwordInput.value = '';
+      $('account-name').textContent = session.username;
+      updateStaticInfo();
+      const pending = app.pendingRoute && app.pendingRoute.startsWith('/live/') ? `#${app.pendingRoute}` : HOME_HASH;
+      app.pendingRoute = null;
+      location.hash = pending;
+      applyRoute();
+      if (!session.demo) toast(`Signed in as ${session.username} (${session.role || 'user'}).`, 'ok');
+    } finally {
+      if (submit) submit.disabled = false;
     }
-    passwordInput.value = '';
-    $('account-name').textContent = username;
-    const pending = app.pendingRoute && app.pendingRoute.startsWith('/live/') ? `#${app.pendingRoute}` : HOME_HASH;
-    app.pendingRoute = null;
-    location.hash = pending;
-    applyRoute();
   }
 
-  function signOut() {
+  async function signOut() {
     closeMenus();
-    try {
-      sessionStorage.removeItem(SESSION_KEY);
-      localStorage.removeItem(PERSIST_SESSION_KEY);
-    } catch (_) {
-      /* ignore */
+    const token = app.session && app.session.token ? app.session.token : '';
+    if (token) {
+      try {
+        await fetchJson('/api/logout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+          skipAuthRedirect: true,
+        });
+      } catch (_) { /* best effort: local session is cleared regardless */ }
     }
+    clearSessionStorage();
     app.session = null;
     app.selectedChannel = null;
     app.channelActionMsg = null;
@@ -1272,6 +1459,14 @@
       $('about-channels').textContent = '—';
     }
     $('about-workers').textContent = app.workersLoaded ? `${app.workers.active} active / ${app.workers.total} total` : '—';
+    const authMode = $('about-auth-mode');
+    if (authMode) {
+      const info = app.authInfo;
+      const users = info ? (info.users_configured ? `${info.users_count} stored user${info.users_count === 1 ? '' : 's'}` : 'demo fallback (no stored users)') : 'auth state unknown';
+      const enforce = info ? (info.effective_require_api_token ? 'require_api_token on' : 'require_api_token off') : '';
+      const who = app.session ? (app.session.demo ? 'demo session' : `server session${app.session.role ? ` (${app.session.role})` : ''}${app.session.token ? '' : ' (token missing)'}`) : 'signed out';
+      authMode.textContent = [users, enforce, who].filter(Boolean).join(' · ');
+    }
   }
 
   /* ---------- Channels ---------- */
@@ -3845,7 +4040,50 @@
     });
   }
 
-  /** Apply a caption cue (with optional WebVTT speaker/region/positioning) to an overlay element. */
+  /** Client-side allowlist for sanitized cue styles (defense in depth on top of server sanitizing). */
+  function cueStyleColor(value) {
+    const lower = String(value || '').trim().toLowerCase();
+    const named = ['black', 'white', 'red', 'green', 'blue', 'yellow', 'cyan', 'magenta', 'gray', 'grey', 'orange', 'lime', 'aqua', 'navy', 'teal', 'maroon', 'olive', 'purple', 'silver', 'fuchsia', 'transparent'];
+    if (named.includes(lower)) return lower;
+    if (/^#[0-9a-f]{3,8}$/.test(lower)) return lower;
+    if (/^(rgb|rgba|hsl|hsla)\([0-9.,%\s/]+\)$/.test(lower)) return lower;
+    return '';
+  }
+
+  function applySafeCueStyle(overlay, rawStyle) {
+    const styleText = String(rawStyle || '');
+    overlay.dataset.cueStyle = styleText;
+    for (const part of styleText.split(';')) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const key = part.slice(0, idx).trim().toLowerCase();
+      const value = part.slice(idx + 1).trim();
+      if (!value) continue;
+      if (key === 'color') {
+        const color = cueStyleColor(value);
+        if (color) overlay.style.color = color;
+      } else if (key === 'background-color') {
+        const color = cueStyleColor(value);
+        if (color) overlay.style.backgroundColor = color;
+      } else if (key === 'text-align') {
+        const lower = value.toLowerCase();
+        if (lower === 'start') overlay.style.textAlign = 'left';
+        else if (lower === 'end') overlay.style.textAlign = 'right';
+        else if (['left', 'center', 'right', 'justify'].includes(lower)) overlay.style.textAlign = lower;
+      } else if (key === 'position') {
+        const match = /^(\d+(?:\.\d+)?)%$/.exec(value);
+        if (match) {
+          const pct = Math.max(0, Math.min(100, parseFloat(match[1])));
+          overlay.style.left = `${Math.min(92, pct)}%`;
+          overlay.style.right = 'auto';
+          overlay.style.width = overlay.style.width || '80%';
+          overlay.style.transform = 'translateX(-50%)';
+        }
+      }
+    }
+  }
+
+  /** Apply a caption cue (with optional WebVTT speaker/region/positioning and sanitized STYLE subset) to an overlay element. */
   function applyCueOverlay(overlay, cue) {
     if (!overlay) return;
     overlay.style.textAlign = '';
@@ -3857,6 +4095,9 @@
     overlay.style.bottom = '';
     overlay.style.transform = '';
     overlay.style.fontSize = '';
+    overlay.style.color = '';
+    overlay.style.backgroundColor = '';
+    overlay.dataset.cueStyle = '';
     if (!cue) {
       overlay.textContent = '';
       return;
@@ -3919,6 +4160,15 @@
       overlay.style.transform = 'none';
     }
     overlay.dataset.cueSettings = settings;
+    applySafeCueStyle(overlay, cue.style);
+  }
+
+  function destroyCaptionHls(video) {
+    if (video && video.__ocHls) {
+      try { video.__ocHls.destroy(); } catch (_) { /* ignore */ }
+      video.__ocHls = null;
+      video.__ocHlsSource = '';
+    }
   }
 
   /** Bind the channel's same-origin live HLS preview playlist to a preview video element. */
@@ -3931,21 +4181,74 @@
       : 'No live video preview available yet. Start the channel to produce its HLS preview playlist.';
     if (!video) return;
     if (url) {
-      if (video.getAttribute('src') !== url) video.src = url;
-      video.hidden = false;
       const native = typeof video.canPlayType === 'function'
         && (video.canPlayType('application/vnd.apple.mpegurl') !== '' || video.canPlayType('application/x-mpegURL') !== '');
-      if (note) {
-        note.textContent = native
-          ? `${message} Live playlist: ${url}`
-          : `${message} Playlist: ${url} — native HLS playback is unavailable in this browser; captions still render on the timeline.`;
-        translateTree(note);
-      }
-      if (native && typeof video.play === 'function') {
-        const attempt = video.play();
-        if (attempt && typeof attempt.catch === 'function') attempt.catch(() => {});
+      const HlsCtor = globalThis.Hls;
+      const hlsSupported = Boolean(HlsCtor && typeof HlsCtor.isSupported === 'function' && HlsCtor.isSupported());
+      if (native) {
+        destroyCaptionHls(video);
+        if (video.getAttribute('src') !== url) video.src = url;
+        video.hidden = false;
+        if (note) {
+          note.textContent = `${message} Live playlist: ${url}`;
+          translateTree(note);
+        }
+        if (typeof video.play === 'function') {
+          const attempt = video.play();
+          if (attempt && typeof attempt.catch === 'function') attempt.catch(() => {});
+        }
+      } else if (hlsSupported) {
+        video.removeAttribute('src');
+        video.hidden = false;
+        if (video.__ocHls && video.__ocHlsSource === url) {
+          if (note) {
+            note.textContent = `${message} Live playlist: ${url} — playing through locally vendored hls.js.`;
+            translateTree(note);
+          }
+        } else {
+          destroyCaptionHls(video);
+          try {
+            const hls = new HlsCtor({ enableWorker: true });
+            video.__ocHls = hls;
+            video.__ocHlsSource = url;
+            hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+              if (typeof video.play === 'function') {
+                const attempt = video.play();
+                if (attempt && typeof attempt.catch === 'function') attempt.catch(() => {});
+              }
+            });
+            hls.on(HlsCtor.Events.ERROR, (_event, data) => {
+              if (data && data.fatal && note && video.__ocHlsSource === url) {
+                note.textContent = `${message} Playlist: ${url} — hls.js playback error (${data.details || data.type || 'fatal'}); captions still render on the timeline.`;
+                translateTree(note);
+              }
+            });
+            hls.loadSource(url);
+            hls.attachMedia(video);
+            if (note) {
+              note.textContent = `${message} Live playlist: ${url} — playing through locally vendored hls.js.`;
+              translateTree(note);
+            }
+          } catch (err) {
+            destroyCaptionHls(video);
+            if (note) {
+              note.textContent = `${message} Playlist: ${url} — hls.js could not start (${err.message || err}); captions still render on the timeline.`;
+              translateTree(note);
+            }
+          }
+        }
+      } else {
+        destroyCaptionHls(video);
+        if (typeof video.pause === 'function') video.pause();
+        video.removeAttribute('src');
+        video.hidden = false;
+        if (note) {
+          note.textContent = `${message} Playlist: ${url} — native HLS playback and local hls.js are unavailable in this browser; captions still render on the timeline.`;
+          translateTree(note);
+        }
       }
     } else {
+      destroyCaptionHls(video);
       if (typeof video.pause === 'function') video.pause();
       video.removeAttribute('src');
       if (typeof video.load === 'function') video.load();
@@ -3953,6 +4256,43 @@
         note.textContent = message;
         translateTree(note);
       }
+    }
+  }
+
+  function downloadTextFile(text, filename, mediaType) {
+    const blob = new Blob([String(text ?? '')], { type: mediaType || 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function exportChannelCaptions(format) {
+    const id = app.captionPreviewChannelId;
+    const msg = $('caption-preview-msg');
+    if (!Number.isInteger(id)) {
+      if (msg) { msg.textContent = 'Select a channel first.'; msg.className = 'form-msg bad'; }
+      return;
+    }
+    try {
+      const reply = await fetchJson(`/api/channels/${id}/captions/export?format=${encodeURIComponent(format)}`);
+      const filename = reply.filename || `channel-${id}.${format === 'cea608' ? 'scc' : format}`;
+      downloadTextFile(reply.content, filename, format === 'vtt' ? 'text/vtt;charset=utf-8' : (format === 'srt' ? 'application/x-subrip;charset=utf-8' : 'text/plain;charset=utf-8'));
+      if (msg) {
+        msg.textContent = `Exported ${reply.count} cue${reply.count === 1 ? '' : 's'} as ${String(reply.format || format).toUpperCase()} (${filename}).`;
+        msg.className = 'form-msg ok';
+      }
+      toast(`Caption export ready: ${filename}.`, 'ok');
+    } catch (err) {
+      if (msg) {
+        msg.textContent = `Export failed — ${err.message || err}`;
+        msg.className = 'form-msg bad';
+      }
+      toast(`Caption export failed — ${err.message || err}`, 'error');
     }
   }
 
@@ -4313,6 +4653,170 @@
     return date.getTime();
   }
 
+  /* ---------- IANA timezone helpers (DST-aware wall-clock <-> UTC ms in the browser) ---------- */
+
+  const FALLBACK_TIMEZONES = [
+    'UTC', 'Pacific/Honolulu', 'America/Anchorage', 'America/Los_Angeles', 'America/Phoenix',
+    'America/Denver', 'America/Chicago', 'America/Mexico_City', 'America/New_York', 'America/Toronto',
+    'America/Halifax', 'America/St_Johns', 'America/Sao_Paulo', 'America/Argentina/Buenos_Aires',
+    'Atlantic/Azores', 'Europe/London', 'Europe/Dublin', 'Europe/Lisbon', 'Europe/Paris', 'Europe/Berlin',
+    'Europe/Madrid', 'Europe/Rome', 'Europe/Amsterdam', 'Europe/Brussels', 'Europe/Zurich', 'Europe/Vienna',
+    'Europe/Prague', 'Europe/Warsaw', 'Europe/Stockholm', 'Europe/Oslo', 'Europe/Copenhagen',
+    'Europe/Helsinki', 'Europe/Athens', 'Europe/Istanbul', 'Europe/Moscow', 'Africa/Cairo',
+    'Africa/Lagos', 'Africa/Johannesburg', 'Africa/Nairobi', 'Asia/Jerusalem', 'Asia/Riyadh',
+    'Asia/Dubai', 'Asia/Karachi', 'Asia/Kolkata', 'Asia/Kathmandu', 'Asia/Dhaka', 'Asia/Bangkok',
+    'Asia/Jakarta', 'Asia/Singapore', 'Asia/Hong_Kong', 'Asia/Taipei', 'Asia/Shanghai', 'Asia/Seoul',
+    'Asia/Tokyo', 'Australia/Perth', 'Australia/Adelaide', 'Australia/Darwin', 'Australia/Brisbane',
+    'Australia/Sydney', 'Australia/Melbourne', 'Pacific/Auckland', 'Pacific/Fiji', 'Pacific/Chatham',
+  ];
+
+  function availableTimezones() {
+    try {
+      if (typeof Intl !== 'undefined' && typeof Intl.supportedValuesOf === 'function') {
+        const zones = Intl.supportedValuesOf('timeZone');
+        if (Array.isArray(zones) && zones.length > 0) return zones;
+      }
+    } catch (_) { /* fall back to the curated list */ }
+    return FALLBACK_TIMEZONES;
+  }
+
+  function ensureTimezoneOptions(selected) {
+    const select = $('event-timezone');
+    if (!select) return;
+    if (select.dataset.populated !== '1') {
+      const frag = document.createDocumentFragment();
+      const legacy = document.createElement('option');
+      legacy.value = '';
+      legacy.textContent = 'Fixed UTC offset (legacy)';
+      frag.append(legacy);
+      for (const zone of availableTimezones()) {
+        const option = document.createElement('option');
+        option.value = zone;
+        option.textContent = zone;
+        frag.append(option);
+      }
+      select.append(frag);
+      select.dataset.populated = '1';
+    }
+    if (selected && !Array.from(select.options).some((option) => option.value === selected)) {
+      const option = document.createElement('option');
+      option.value = selected;
+      option.textContent = selected;
+      select.append(option);
+    }
+  }
+
+  const TZ_FORMATTERS = new Map();
+  function tzPartsAt(utcMs, timeZone) {
+    let dtf = TZ_FORMATTERS.get(timeZone);
+    if (!dtf) {
+      dtf = new Intl.DateTimeFormat('en-US', {
+        timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+      });
+      TZ_FORMATTERS.set(timeZone, dtf);
+    }
+    const parts = {};
+    for (const part of dtf.formatToParts(new Date(utcMs))) {
+      if (part.type) parts[part.type] = part.value;
+    }
+    const hour = Number(parts.hour === '24' ? '0' : parts.hour);
+    return {
+      year: Number(parts.year), month: Number(parts.month), day: Number(parts.day),
+      hour, minute: Number(parts.minute), second: Number(parts.second),
+    };
+  }
+
+  function tzWallMsAt(utcMs, timeZone) {
+    const p = tzPartsAt(utcMs, timeZone);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  }
+
+  function tzOffsetAtMs(utcMs, timeZone) {
+    return tzWallMsAt(utcMs, timeZone) - Math.floor(utcMs / 1000) * 1000;
+  }
+
+  /** Resolve a local wall-clock timestamp (as if UTC ms) in an IANA zone to UTC ms.
+   * Ambiguous fall-back times pick the earliest instant; spring-forward gaps map
+   * to the first valid instant after the gap (matching the server resolver). */
+  function zonedWallToUtcMs(wallMs, timeZone) {
+    if (!timeZone || !Number.isFinite(wallMs)) return NaN;
+    try {
+      const before = wallMs - tzOffsetAtMs(wallMs - 86400000, timeZone);
+      const after = wallMs - tzOffsetAtMs(wallMs + 86400000, timeZone);
+      const candidates = before === after ? [before] : [before, after];
+      const exact = candidates.filter((candidate) => tzWallMsAt(candidate, timeZone) === wallMs);
+      if (exact.length) return Math.min(...exact);
+      // Nonexistent wall time (spring-forward gap): first UTC instant whose
+      // local wall clock is at or after the nominal wall time.
+      let lo = Math.min(before, after) - 3600000;
+      let hi = Math.max(before, after) + 3600000;
+      if (tzWallMsAt(lo, timeZone) >= wallMs) return lo;
+      for (let i = 0; i < 48; i += 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (tzWallMsAt(mid, timeZone) >= wallMs) hi = mid;
+        else lo = mid;
+      }
+      return hi;
+    } catch (_) {
+      return NaN;
+    }
+  }
+
+  function wallTextToWallMs(text) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(text || ''));
+    if (!match) return NaN;
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), 0, 0);
+  }
+
+  function wallDateToWallMs(dateText, timeText) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateText || ''));
+    const time = /^(\d{2}):(\d{2})/.exec(timeText || '00:00');
+    if (!match || !time) return NaN;
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(time[1]), Number(time[2]), 0, 0);
+  }
+
+  /** Convert a datetime-local string to UTC ms using an IANA zone or legacy fixed offset. */
+  function wallTextToMsZoned(text, timeZone, offsetMinutes) {
+    if (timeZone) return zonedWallToUtcMs(wallTextToWallMs(text), timeZone);
+    return parseWallDateTimeMs(text, offsetMinutes);
+  }
+
+  function wallDateToMsZoned(dateText, timeText, timeZone, offsetMinutes) {
+    if (timeZone) return zonedWallToUtcMs(wallDateToWallMs(dateText, timeText), timeZone);
+    return wallDateToMs(dateText, timeText, offsetMinutes);
+  }
+
+  function msToWallTextZoned(ms, timeZone, offsetMinutes) {
+    if (timeZone && Number.isFinite(Number(ms))) {
+      const p = tzPartsAt(Number(ms), timeZone);
+      const pad = (value) => String(value).padStart(2, '0');
+      return `${p.year}-${pad(p.month)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}`;
+    }
+    return formatWallDateTime(ms, offsetMinutes);
+  }
+
+  function msToWallDateZoned(ms, timeZone, offsetMinutes) {
+    if (timeZone && Number.isFinite(Number(ms))) {
+      const p = tzPartsAt(Number(ms), timeZone);
+      const pad = (value) => String(value).padStart(2, '0');
+      return `${p.year}-${pad(p.month)}-${pad(p.day)}`;
+    }
+    return wallDateKey(ms, offsetMinutes);
+  }
+
+  function syncEventMonthlyFields() {
+    const fields = $('event-monthly-fields');
+    if (!fields) return;
+    const monthly = $('event-schedule').value === 'Monthly';
+    const mode = $('event-monthly-mode').value || 'anchor_day';
+    fields.hidden = !monthly;
+    const ordinalField = $('event-ordinal-field');
+    const dayField = $('event-month-day-field');
+    if (ordinalField) ordinalField.hidden = !(monthly && mode === 'nth_weekday');
+    if (dayField) dayField.hidden = !(monthly && mode === 'anchor_day');
+  }
+
   function scheduleChannelOptions(select, selectedId) {
     if (!select) return;
     const current = selectedId !== undefined ? selectedId : (select.value ? Number(select.value) : null);
@@ -4563,6 +5067,18 @@
   function scheduleEventSummary(schedule) {
     const parts = [scheduleRecurrence(schedule)];
     const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    if (schedule.recurrence === 'monthly') {
+      const mode = schedule.monthly_mode || 'anchor_day';
+      if (mode === 'nth_weekday') {
+        const ordinal = Number(schedule.ordinal) || 1;
+        const label = ordinal === -1 ? 'last weekday' : (ordinal < 0 ? `${Math.abs(ordinal)}th-last weekday` : (ordinal === 1 ? '1st' : ordinal === 2 ? '2nd' : ordinal === 3 ? '3rd' : `${ordinal}th`) + ' weekday');
+        parts.push(label);
+      } else if (mode === 'all_matching_weekdays') {
+        parts.push('all matching weekdays');
+      } else if (schedule.month_day) {
+        parts.push(`anchor day ${schedule.month_day}`);
+      }
+    }
     if (Array.isArray(schedule.weekdays) && schedule.weekdays.length) {
       parts.push(schedule.weekdays.map((day) => days[Number(day)] || '?').join(', '));
     }
@@ -4572,7 +5088,9 @@
     if (schedule.range_start_ms || schedule.range_end_ms) {
       parts.push(`range ${schedule.range_start_ms ? dateKeyFromMs(schedule.range_start_ms) : '…'} → ${schedule.range_end_ms ? dateKeyFromMs(schedule.range_end_ms) : '…'}`);
     }
-    if (Number.isFinite(Number(schedule.tz_offset_minutes)) && Number(schedule.tz_offset_minutes) !== 0) {
+    if (typeof schedule.timezone === 'string' && schedule.timezone) {
+      parts.push(`${schedule.timezone}${Number.isFinite(Number(schedule.start_ms)) ? ` (${msToWallTextZoned(Number(schedule.start_ms), schedule.timezone, 0).replace('T', ' ')})` : ''}`);
+    } else if (Number.isFinite(Number(schedule.tz_offset_minutes)) && Number(schedule.tz_offset_minutes) !== 0) {
       parts.push(offsetLabel(Number(schedule.tz_offset_minutes)));
     }
     if (schedule.end_ms) parts.push(`ends ${formatScheduleTime(schedule.end_ms)}`);
@@ -4623,22 +5141,26 @@
     const editing = Boolean(existing && !copy);
     app.editingScheduleId = editing ? existing.id : null;
     const tz = existing && Number.isFinite(Number(existing.tz_offset_minutes)) ? Number(existing.tz_offset_minutes) : -new Date().getTimezoneOffset();
+    const tzName = existing && typeof existing.timezone === 'string' ? existing.timezone : '';
     app.eventTzOffset = tz;
+    app.eventTzName = tzName;
+    ensureTimezoneOptions(tzName);
+    $('event-timezone').value = tzName;
     const selectedDate = $('schedule-date').value || app.selectedScheduleDate || todayDateKey();
     scheduleChannelOptions($('event-channel'), existing ? existing.channel_id : app.selectedChannel);
     const now = new Date();
     const pad = (value) => String(value).padStart(2, '0');
     const defaultStartValue = `${selectedDate}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    const defaultStartMs = parseWallDateTimeMs(defaultStartValue, tz);
-    const defaultEndValue = formatWallDateTime((Number.isFinite(defaultStartMs) ? defaultStartMs : now.getTime()) + 60 * 60 * 1000, tz);
+    const defaultStartMs = wallTextToMsZoned(defaultStartValue, tzName, tz);
+    const defaultEndValue = msToWallTextZoned((Number.isFinite(defaultStartMs) ? defaultStartMs : now.getTime()) + 60 * 60 * 1000, tzName, tz);
     const rec = existing ? scheduleRecurrence(existing) : 'Once';
     $('dialog-channel-event-title').textContent = editing ? 'Edit Channel Event' : 'Configure Channel Event';
     const startMsExisting = existing ? Number(existing.start_ms) : NaN;
     const startMsForFields = existing ? startMsExisting : defaultStartMs;
-    $('event-start').value = existing ? formatWallDateTime(startMsExisting, tz) : defaultStartValue;
+    $('event-start').value = existing ? msToWallTextZoned(startMsExisting, tzName, tz) : defaultStartValue;
     $('event-end').value = existing && existing.end_ms
-      ? formatWallDateTime(Number(existing.end_ms), tz)
-      : (existing ? formatWallDateTime(startMsExisting + 60 * 60 * 1000, tz) : defaultEndValue);
+      ? msToWallTextZoned(Number(existing.end_ms), tzName, tz)
+      : (existing ? msToWallTextZoned(startMsExisting + 60 * 60 * 1000, tzName, tz) : defaultEndValue);
     let title = existing && typeof existing.title === 'string' ? existing.title : '';
     if (!title && existing && typeof existing.note === 'string') {
       title = existing.note.replace(/^\[[^\]]*\]\s*/, '');
@@ -4650,20 +5172,47 @@
       box.checked = days.includes(Number(box.dataset.eventWeekday));
     }
     const baseMs = Number.isFinite(startMsForFields) ? startMsForFields : now.getTime();
-    const startWall = new Date(baseMs + tz * 60000);
-    const endWall = new Date(baseMs + 60 * 60 * 1000 + tz * 60000);
-    $('event-time-start').value = existing && existing.time_start ? existing.time_start : `${pad(startWall.getUTCHours())}:${pad(startWall.getUTCMinutes())}`;
-    $('event-time-end').value = existing && existing.time_end ? existing.time_end : `${pad(endWall.getUTCHours())}:${pad(endWall.getUTCMinutes())}`;
-    $('event-range-start').value = existing && existing.range_start_ms
-      ? wallDateKey(Number(existing.range_start_ms), tz)
-      : (existing ? wallDateKey(startMsExisting, tz) : selectedDate);
-    if (existing && existing.range_end_ms) {
-      $('event-range-end').value = wallDateKey(Number(existing.range_end_ms), tz);
+    let startWallHour;
+    let startWallMinute;
+    let endWallHour;
+    let endWallMinute;
+    if (tzName) {
+      const sp = tzPartsAt(baseMs, tzName);
+      const ep = tzPartsAt(baseMs + 60 * 60 * 1000, tzName);
+      startWallHour = sp.hour; startWallMinute = sp.minute;
+      endWallHour = ep.hour; endWallMinute = ep.minute;
     } else {
-      const base = existing ? startWall : new Date(now.getTime() + tz * 60000);
-      const rangeEnd = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + 30));
-      $('event-range-end').value = `${rangeEnd.getUTCFullYear()}-${pad(rangeEnd.getUTCMonth() + 1)}-${pad(rangeEnd.getUTCDate())}`;
+      const startWall = new Date(baseMs + tz * 60000);
+      const endWall = new Date(baseMs + 60 * 60 * 1000 + tz * 60000);
+      startWallHour = startWall.getUTCHours(); startWallMinute = startWall.getUTCMinutes();
+      endWallHour = endWall.getUTCHours(); endWallMinute = endWall.getUTCMinutes();
     }
+    $('event-time-start').value = existing && existing.time_start ? existing.time_start : `${pad(startWallHour)}:${pad(startWallMinute)}`;
+    $('event-time-end').value = existing && existing.time_end ? existing.time_end : `${pad(endWallHour)}:${pad(endWallMinute)}`;
+    $('event-range-start').value = existing && existing.range_start_ms
+      ? msToWallDateZoned(Number(existing.range_start_ms), tzName, tz)
+      : (existing ? msToWallDateZoned(startMsExisting, tzName, tz) : selectedDate);
+    if (existing && existing.range_end_ms) {
+      $('event-range-end').value = msToWallDateZoned(Number(existing.range_end_ms), tzName, tz);
+    } else {
+      const baseDateText = existing
+        ? msToWallDateZoned(baseMs, tzName, tz)
+        : msToWallDateZoned(now.getTime(), tzName, tz);
+      const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(baseDateText);
+      if (parts) {
+        const rangeEnd = new Date(Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]) + 30));
+        $('event-range-end').value = `${rangeEnd.getUTCFullYear()}-${pad(rangeEnd.getUTCMonth() + 1)}-${pad(rangeEnd.getUTCDate())}`;
+      }
+    }
+    const monthlyMode = existing && typeof existing.monthly_mode === 'string' ? existing.monthly_mode : 'anchor_day';
+    const modeSelect = $('event-monthly-mode');
+    modeSelect.value = ['anchor_day', 'nth_weekday', 'all_matching_weekdays'].includes(monthlyMode) ? monthlyMode : 'anchor_day';
+    const ordinalSelect = $('event-ordinal');
+    const ordinalText = existing && existing.ordinal !== null && existing.ordinal !== undefined ? String(existing.ordinal) : '1';
+    if (Array.from(ordinalSelect.options).some((option) => option.value === ordinalText)) ordinalSelect.value = ordinalText;
+    else ordinalSelect.value = '1';
+    $('event-month-day').value = existing && existing.month_day !== null && existing.month_day !== undefined ? String(existing.month_day) : '';
+    syncEventMonthlyFields();
     $('event-msg').textContent = '';
     openDialog('dialog-channel-event');
     translateTree($('dialog-channel-event'));
@@ -4694,13 +5243,15 @@
     const rangeEnd = $('event-range-end').value;
     const timeStart = $('event-time-start').value;
     const timeEnd = $('event-time-end').value;
+    const tzSelect = $('event-timezone');
+    const timeZone = tzSelect ? tzSelect.value : '';
     const tz = Number.isInteger(app.eventTzOffset) ? app.eventTzOffset : -new Date().getTimezoneOffset();
-    let startMs = startText ? parseWallDateTimeMs(startText, tz) : NaN;
-    let endMs = startText && endText ? parseWallDateTimeMs(endText, tz) : NaN;
+    let startMs = startText ? wallTextToMsZoned(startText, timeZone, tz) : NaN;
+    let endMs = startText && endText ? wallTextToMsZoned(endText, timeZone, tz) : NaN;
     if (!Number.isFinite(startMs) && (rangeStart || timeStart)) {
-      startMs = wallDateToMs(rangeStart || todayDateKey(), timeStart || '00:00', tz);
+      startMs = wallDateToMsZoned(rangeStart || todayDateKey(), timeStart || '00:00', timeZone, tz);
       if (rangeEnd || timeEnd) {
-        endMs = wallDateToMs(rangeEnd || rangeStart || todayDateKey(), timeEnd || timeStart || '00:00', tz);
+        endMs = wallDateToMsZoned(rangeEnd || rangeStart || todayDateKey(), timeEnd || timeStart || '00:00', timeZone, tz);
       }
     }
     if (rangeStart && rangeEnd && rangeEnd < rangeStart) {
@@ -4715,16 +5266,41 @@
       msg.textContent = 'Invalid range.';
       return;
     }
-    const rangeStartMs = rangeStart ? wallDateToMs(rangeStart, '00:00', tz) : null;
-    const rangeEndMs = rangeEnd ? wallDateToMs(rangeEnd, '23:59', tz) : null;
+    const rangeStartMs = rangeStart ? wallDateToMsZoned(rangeStart, '00:00', timeZone, tz) : null;
+    const rangeEndMs = rangeEnd ? wallDateToMsZoned(rangeEnd, '23:59', timeZone, tz) : null;
     if (Number.isFinite(rangeStartMs) && Number.isFinite(rangeEndMs) && rangeEndMs < rangeStartMs) {
       msg.textContent = 'Invalid range.';
       return;
     }
+    const monthly = scheduleType === 'Monthly';
+    const monthlyMode = monthly ? ($('event-monthly-mode').value || 'anchor_day') : 'anchor_day';
+    const ordinal = Number($('event-ordinal').value) || 1;
+    const monthDayText = $('event-month-day').value.trim();
+    if (monthly) {
+      if (monthlyMode === 'nth_weekday' && weekdayIndexes.length > 1) {
+        msg.textContent = 'Nth weekday mode allows one weekday.';
+        return;
+      }
+      if (monthlyMode === 'all_matching_weekdays' && weekdayIndexes.length === 0) {
+        msg.textContent = 'Select at least one weekday for all matching weekdays.';
+        return;
+      }
+      if (monthlyMode === 'anchor_day' && monthDayText) {
+        const day = Number(monthDayText);
+        if (!Number.isInteger(day) || day < 1 || day > 31) {
+          msg.textContent = 'Anchor day must be an integer from 1 to 31.';
+          return;
+        }
+      }
+    }
+    // The stored legacy offset is derived from the start instant in the chosen zone.
+    const effectiveOffset = timeZone ? Math.round(tzOffsetAtMs(startMs, timeZone) / 60000) : tz;
     const title = $('event-title').value.trim();
     const recurrence = scheduleType.toLowerCase();
     const dayLabels = weekdayIndexes.map((index) => names[index]);
     let prefix = `[${scheduleType}`;
+    if (monthly && monthlyMode === 'nth_weekday') prefix += ` nth ${ordinal}`;
+    else if (monthly && monthlyMode === 'all_matching_weekdays') prefix += ' all-weekdays';
     if (dayLabels.length) prefix += ` ${dayLabels.join(',')}`;
     prefix += ']';
     const channel = app.channels.find((item) => item && item.id === channelId);
@@ -4736,7 +5312,8 @@
       note,
       recurrence,
       weekdays: weekdayIndexes,
-      tz_offset_minutes: tz,
+      timezone: timeZone || null,
+      tz_offset_minutes: effectiveOffset,
       end_ms: Number.isFinite(endMs) ? endMs : null,
       range_start_ms: Number.isFinite(rangeStartMs) ? rangeStartMs : null,
       range_end_ms: Number.isFinite(rangeEndMs) ? rangeEndMs : null,
@@ -4744,6 +5321,22 @@
       time_end: timeEnd || null,
       title: title || null,
     };
+    if (monthly) {
+      payload.monthly_mode = monthlyMode;
+      if (monthlyMode === 'nth_weekday') {
+        payload.ordinal = ordinal;
+        payload.month_day = null;
+      } else if (monthlyMode === 'all_matching_weekdays') {
+        payload.ordinal = null;
+        payload.month_day = null;
+      } else {
+        payload.ordinal = null;
+        payload.month_day = monthDayText ? Number(monthDayText) : null;
+      }
+    } else {
+      payload.monthly_mode = 'anchor_day';
+      payload.ordinal = null;
+    }
     const editing = Number.isInteger(app.editingScheduleId);
     const save = $('event-save');
     save.disabled = true;
@@ -4760,7 +5353,7 @@
             body: JSON.stringify(payload),
           });
       const id = editing ? app.editingScheduleId : (reply && reply.id);
-      app.selectedScheduleDate = dateKeyFromMs(startMs);
+      app.selectedScheduleDate = msToWallDateZoned(startMs, timeZone, effectiveOffset);
       $('schedule-date').value = app.selectedScheduleDate;
       if (startMs) {
         const d = new Date(startMs);
@@ -5629,7 +6222,8 @@
       if (app.packageQrToken !== token) return;
       drawQrModules(canvas, reply && reply.modules);
       if (note) {
-        note.textContent = `Standards-compliant QR code (version ${reply.version}, ECC ${reply.ecc}, ${reply.size}×${reply.size} modules, mask ${reply.mask}, ${reply.utf8_eci ? 'UTF-8 ECI 26' : 'ISO-8859-1 byte mode'}) generated by POST /api/qr for this URL. Scan it with any QR reader or use Copy URL.`;
+        const modeLabel = reply.mode === 'numeric' ? 'numeric optimized mode' : (reply.mode === 'alphanumeric' ? 'alphanumeric optimized mode' : 'byte mode');
+        note.textContent = `Standards-compliant QR code (version ${reply.version}, ECC ${reply.ecc}, ${reply.size}×${reply.size} modules, mask ${reply.mask}, ${modeLabel}, ${reply.utf8_eci ? 'UTF-8 ECI 26' : (reply.mode === 'byte' ? 'ISO-8859-1' : 'no ECI')}) generated by POST /api/qr for this URL. Numeric and alphanumeric payloads use the compact standard modes. Scan it with any QR reader or use Copy URL.`;
         translateTree(note);
       }
     } catch (err) {
@@ -6243,28 +6837,70 @@
     $('password-old').value = '';
     $('password-new').value = '';
     $('password-username').value = app.session ? app.session.username : DEMO_USERNAME;
+    const note = $('password-note');
+    if (note) {
+      note.textContent = app.session && app.session.demo
+        ? 'Local demo fallback: no server users are configured, so password changes are simulated in this browser only.'
+        : 'Stored accounts verify the current password on the server and store a new PBKDF2 hash; all existing sessions for the account are revoked and this session receives a fresh token.';
+    }
     openDialog('dialog-password');
     $('password-old').focus();
   }
 
-  function handlePasswordSubmit(event) {
+  async function handlePasswordSubmit(event) {
     event.preventDefault();
     const oldPass = $('password-old').value;
     const newPass = $('password-new').value;
     const msg = $('password-msg');
+    msg.className = 'form-msg bad';
     if (!oldPass || !newPass) {
-      msg.textContent = 'Enter both the old and the new password (demo only).';
+      msg.textContent = 'Enter both the old and the new password.';
       return;
     }
     if (newPass === oldPass) {
       msg.textContent = 'Choose a new password different from the old one.';
       return;
     }
-    msg.textContent = '';
-    $('password-old').value = '';
-    $('password-new').value = '';
-    closeDialog('dialog-password');
-    toast('Password change simulated locally — no password backend exists in this build; the demo session is unchanged.', 'ok');
+    if (!app.session) {
+      msg.textContent = 'Sign in first to change the password.';
+      return;
+    }
+    if (app.session.demo || app.session.demo === undefined && !app.session.token) {
+      msg.textContent = '';
+      $('password-old').value = '';
+      $('password-new').value = '';
+      closeDialog('dialog-password');
+      toast('Demo session: no server password exists while the user store is empty; password change was not sent.', 'info');
+      return;
+    }
+    const submit = event.target && event.target.querySelector ? event.target.querySelector('button[type="submit"]') : null;
+    if (submit) submit.disabled = true;
+    try {
+      const reply = await fetchJson('/api/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ old_password: oldPass, new_password: newPass }),
+      });
+      if (reply && reply.token) {
+        app.session.token = String(reply.token);
+        app.session.expiresAt = Number(reply.expires_at_ms) || app.session.expiresAt;
+        app.session.role = String(reply.role || app.session.role || '');
+        app.session.apiAccess = reply.api_access !== false;
+        saveSession(app.session);
+        updateStaticInfo();
+      }
+      msg.textContent = '';
+      $('password-old').value = '';
+      $('password-new').value = '';
+      closeDialog('dialog-password');
+      toast('Password changed. Other sessions for this account were revoked.', 'ok');
+    } catch (err) {
+      msg.textContent = err && err.status === 403
+        ? 'Current password is incorrect.'
+        : `Password change failed — ${err.message || err}`;
+    } finally {
+      if (submit) submit.disabled = false;
+    }
   }
 
   /* ---------- Command Protocol console (POST /api/command) ---------- */
@@ -6489,6 +7125,9 @@
     $('caption-file').addEventListener('change', handleCaptionFileImport);
     $('caption-save').addEventListener('click', saveChannelCaptionsFromDialog);
     $('caption-clear').addEventListener('click', clearChannelCaptionsFromDialog);
+    $('caption-export-scc').addEventListener('click', () => exportChannelCaptions('scc'));
+    $('caption-export-vtt').addEventListener('click', () => exportChannelCaptions('vtt'));
+    $('caption-export-srt').addEventListener('click', () => exportChannelCaptions('srt'));
     $('dialog-caption-preview').addEventListener('close', stopDialogCaptionPreview);
     $('dialog-channel').addEventListener('close', () => {
       $('channel-dialog-msg').textContent = '';
@@ -6678,6 +7317,8 @@
 
     // Schedule + event dialog + language + caption preview screen
     $('schedule-event-add').addEventListener('click', () => openEventDialog(null, false));
+    $('event-schedule').addEventListener('change', syncEventMonthlyFields);
+    $('event-monthly-mode').addEventListener('change', syncEventMonthlyFields);
     $('language-select').addEventListener('change', () => applyLanguage($('language-select').value));
     $('captions-start').addEventListener('click', startCaptionPreview);
     $('captions-mute').addEventListener('click', () => {
@@ -6762,6 +7403,8 @@
     app.calendarMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
     app.session = loadSession();
     loadIdentity();
+    refreshAuthInfo();
+    verifyStoredSession();
     runConsole(false);
     const captionPath = /^\/live\/captions\/([^/]+)\/(\d+)\/?$/.exec(location.pathname || '');
     // Map the server-served caption route onto the SPA hash route whether or

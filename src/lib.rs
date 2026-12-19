@@ -68,4 +68,7 @@ pub use snmp_agent::AgentRuntime;
 pub use store::{
     AssetInfo, Program, ProgramStore, ScheduledChannel, Source, SourceStore, StoreError,
 };
-pub use users::{AuthSettings, TokenAuth, User, UserError, UserStore, UNAUTHORIZED_BODY};
+pub use users::{
+    AuthSettings, Session, SessionLookup, SessionStore, TokenAuth, User, UserError, UserStore,
+    UNAUTHORIZED_BODY,
+};

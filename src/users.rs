@@ -29,6 +29,12 @@ pub const ROLE_VIEWER: &str = "Viewer";
 pub const PBKDF2_ITERATIONS: u32 = 1000;
 pub const PASSWORD_HASH_BYTES: usize = 20;
 pub const PASSWORD_SALT_BYTES: usize = 24;
+/// Default server-side login session lifetime (8 hours).
+pub const SESSION_TTL_MS: u64 = 8 * 60 * 60 * 1000;
+/// Login session lifetime when `remember` is requested (7 days).
+pub const SESSION_REMEMBER_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Random bytes in an opaque server-side session token (hex encoded in headers).
+pub const SESSION_TOKEN_BYTES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserError {
@@ -123,7 +129,38 @@ pub fn generate_guid() -> String {
     format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
 }
 
-fn random_salt() -> [u8; PASSWORD_SALT_BYTES] {
+/// Fill a buffer from the operating system CSPRNG (`/dev/urandom` on Unix,
+/// `SystemFunction036` / RtlGenRandom on Windows). If the OS source is
+/// unavailable it falls back to a time/pid/counter SHA-256 stretch so callers
+/// still receive unique bytes.
+pub fn secure_random_bytes(len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    if len == 0 {
+        return out;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            if file.read_exact(&mut out).is_ok() {
+                return out;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn SystemFunction036(buffer: *mut u8, length: u32) -> u8;
+        }
+        if let Ok(length) = u32::try_from(len) {
+            // SAFETY: `out` is a valid writable buffer of `length` bytes.
+            let ok = unsafe { SystemFunction036(out.as_mut_ptr(), length) };
+            if ok != 0 {
+                return out;
+            }
+        }
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -134,15 +171,158 @@ fn random_salt() -> [u8; PASSWORD_SALT_BYTES] {
     seed.extend_from_slice(&nanos.to_be_bytes());
     seed.extend_from_slice(&pid.to_be_bytes());
     seed.extend_from_slice(&counter.to_be_bytes());
-    seed.extend_from_slice(&GUID_COUNTER.load(Ordering::Relaxed).to_be_bytes());
-    let first = crate::ws::sha1(&seed);
-    let mut second_input = seed.clone();
-    second_input.extend_from_slice(b"ocstream-salt");
-    let second = crate::ws::sha1(&second_input);
+    let mut filled = 0usize;
+    let mut round = 0u32;
+    while filled < len {
+        let mut input = seed.clone();
+        input.extend_from_slice(&round.to_be_bytes());
+        let block = crate::sigv4::sha256(&input);
+        let take = (len - filled).min(block.len());
+        out[filled..filled + take].copy_from_slice(&block[..take]);
+        filled += take;
+        round = round.wrapping_add(1);
+    }
+    out
+}
+
+fn random_salt() -> [u8; PASSWORD_SALT_BYTES] {
+    let bytes = secure_random_bytes(PASSWORD_SALT_BYTES);
     let mut salt = [0u8; PASSWORD_SALT_BYTES];
-    salt[..20].copy_from_slice(&first);
-    salt[20..].copy_from_slice(&second[..4]);
+    salt.copy_from_slice(&bytes[..PASSWORD_SALT_BYTES]);
     salt
+}
+
+/// Generate an opaque session token (hex encoded OS randomness).
+pub fn generate_session_token() -> String {
+    crate::sigv4::hex_encode(&secure_random_bytes(SESSION_TOKEN_BYTES))
+}
+
+/// Hash a session token for storage/lookup (the plaintext token is only sent
+/// to the client once at login and never persisted).
+pub fn hash_session_token(token: &str) -> String {
+    crate::sigv4::hex_encode(&crate::sigv4::sha256(token.as_bytes()))
+}
+
+/// Server-side login session bound to one stored user with an absolute expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub token_hash: String,
+    pub user_identifier: String,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+    pub remember: bool,
+}
+
+impl Session {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_ms
+    }
+}
+
+/// Result of validating an opaque session token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLookup {
+    Valid(Session),
+    Expired,
+    Unknown,
+}
+
+/// Runtime-only server-side session table (not written to the state file, so
+/// a restart signs sessions out). Tokens are stored hashed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStore {
+    sessions: Vec<Session>,
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    pub fn list(&self) -> &[Session] {
+        &self.sessions
+    }
+
+    /// Drop expired sessions and return how many were removed.
+    pub fn prune_expired(&mut self, now_ms: u64) -> usize {
+        let before = self.sessions.len();
+        self.sessions.retain(|session| !session.is_expired(now_ms));
+        before - self.sessions.len()
+    }
+
+    /// Create a new session for a stored user identifier and return the
+    /// plaintext token plus the stored session record.
+    pub fn create(&mut self, user_identifier: &str, now_ms: u64, remember: bool) -> (String, Session) {
+        self.prune_expired(now_ms);
+        let ttl = if remember {
+            SESSION_REMEMBER_TTL_MS
+        } else {
+            SESSION_TTL_MS
+        };
+        let mut token = generate_session_token();
+        let mut token_hash = hash_session_token(&token);
+        while self.sessions.iter().any(|session| session.token_hash == token_hash) {
+            token = generate_session_token();
+            token_hash = hash_session_token(&token);
+        }
+        let session = Session {
+            token_hash,
+            user_identifier: user_identifier.to_string(),
+            created_ms: now_ms,
+            expires_ms: now_ms.saturating_add(ttl),
+            remember,
+        };
+        self.sessions.push(session.clone());
+        (token, session)
+    }
+
+    /// Validate a plaintext session token against the current time. Expired
+    /// sessions are removed and reported as `Expired`.
+    pub fn validate(&mut self, token: &str, now_ms: u64) -> SessionLookup {
+        if token.is_empty() {
+            return SessionLookup::Unknown;
+        }
+        let wanted = hash_session_token(token);
+        let Some(index) = self
+            .sessions
+            .iter()
+            .position(|session| session.token_hash == wanted)
+        else {
+            return SessionLookup::Unknown;
+        };
+        if self.sessions[index].is_expired(now_ms) {
+            self.sessions.remove(index);
+            return SessionLookup::Expired;
+        }
+        SessionLookup::Valid(self.sessions[index].clone())
+    }
+
+    /// Revoke one session by plaintext token; returns whether one was removed.
+    pub fn revoke(&mut self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let wanted = hash_session_token(token);
+        let before = self.sessions.len();
+        self.sessions.retain(|session| session.token_hash != wanted);
+        self.sessions.len() != before
+    }
+
+    /// Revoke every session belonging to a user; returns how many were removed.
+    pub fn revoke_user(&mut self, user_identifier: &str) -> usize {
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|session| session.user_identifier != user_identifier);
+        before - self.sessions.len()
+    }
 }
 
 /// HMAC-SHA1 (RFC 2104) using the crate's std-only SHA-1.
@@ -451,6 +631,31 @@ impl UserStore {
         Ok(user)
     }
 
+    /// Verify a username/password pair against the stored PBKDF2 hash.
+    pub fn verify_credentials(&self, name: &str, password: &str) -> Option<&User> {
+        let user = self.find_by_name(name)?;
+        verify_password(password, &user.password_hash).then_some(user)
+    }
+
+    /// Replace a stored user's password with a freshly salted PBKDF2 hash.
+    pub fn set_password(&mut self, identifier: &str, new_password: &str) -> Result<(), UserError> {
+        if new_password.is_empty() {
+            return Err(UserError::InvalidInput("Password required.".into()));
+        }
+        let wanted = parse_guid(identifier)
+            .ok_or_else(|| UserError::InvalidInput("User not found.".into()))?;
+        let Some(user) = self
+            .users
+            .iter_mut()
+            .find(|user| user.identifier == wanted)
+        else {
+            return Err(UserError::InvalidInput("User not found.".into()));
+        };
+        let salt = random_salt();
+        user.password_hash = hash_password(new_password, &salt);
+        Ok(())
+    }
+
     /// Check a `token` header value: must be a valid GUID of a stored user with
     /// the `ApiAccess` permission.
     pub fn authorize_token(&self, token: &str) -> TokenAuth<'_> {
@@ -615,6 +820,54 @@ mod tests {
         assert!(snapshot.to_string().contains("password_hash"));
         assert!(!admin.to_json().to_string().contains("password"));
         assert!(UserStore::from_snapshot_json(&json!([{"identifier": "bad"}])).is_err());
+    }
+
+    #[test]
+    fn credentials_password_update_and_session_expiry() {
+        let mut store = UserStore::new();
+        let user = store.create("admin", "old-pass", None, None).unwrap();
+        let id = user.identifier.clone();
+        assert!(store.verify_credentials("admin", "old-pass").is_some());
+        assert!(store.verify_credentials("admin", "wrong").is_none());
+        assert!(store.verify_credentials("missing", "old-pass").is_none());
+        store.set_password(&id, "new-pass").unwrap();
+        assert!(store.verify_credentials("admin", "old-pass").is_none());
+        let updated = store.verify_credentials("admin", "new-pass").unwrap().clone();
+        assert_eq!(updated.identifier, id);
+        assert_ne!(updated.password_hash, user.password_hash);
+        assert!(store.set_password(&id, "").is_err());
+        assert!(store.set_password("not-a-guid", "x").is_err());
+
+        // Session tokens are 64 hex chars, stored hashed, and expire exactly.
+        let mut sessions = SessionStore::new();
+        let (token, session) = sessions.create(&id, 1_000, false);
+        assert_eq!(token.len(), SESSION_TOKEN_BYTES * 2);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(session.token_hash, hash_session_token(&token));
+        assert!(!session.token_hash.contains(&token));
+        assert_eq!(session.expires_ms, 1_000 + SESSION_TTL_MS);
+        assert_eq!(sessions.validate(&token, 1_000), SessionLookup::Valid(session.clone()));
+        assert_eq!(sessions.validate(&token, session.expires_ms), SessionLookup::Expired);
+        assert_eq!(sessions.validate(&token, session.expires_ms), SessionLookup::Unknown);
+        assert!(sessions.is_empty());
+
+        let (remember_token, remember) = sessions.create(&id, 50, true);
+        assert_eq!(remember.expires_ms, 50 + SESSION_REMEMBER_TTL_MS);
+        assert!(remember.remember);
+        let (second, _) = sessions.create(&id, 60, false);
+        assert_ne!(remember_token, second);
+        assert_eq!(sessions.validate("", 60), SessionLookup::Unknown);
+        assert_eq!(sessions.validate("bogus", 60), SessionLookup::Unknown);
+        assert_eq!(sessions.revoke_user(&id), 2);
+        assert!(sessions.is_empty());
+        assert!(!sessions.revoke(&second));
+
+        // OS randomness produces distinct tokens and bytes.
+        let a = secure_random_bytes(32);
+        let b = secure_random_bytes(32);
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        assert_ne!(generate_session_token(), generate_session_token());
     }
 
     #[test]

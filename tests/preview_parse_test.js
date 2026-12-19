@@ -193,4 +193,74 @@ const notMpd = P.parseDash('<Playlist><Item/></Playlist>');
 assert.ok(notMpd.error.includes('root element is not MPD'));
 assert.ok(P.parseDash('').error.length > 0);
 
+/* ---------------- DASH XLink remote elements + EventStream/Event in-band events ---------------- */
+const xlinkDash = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xlink="http://www.w3.org/1999/xlink" type="dynamic" mediaPresentationDuration="PT20S" minBufferTime="PT2S">
+  <BaseURL>https://media.example/live/</BaseURL>
+  <Period id="p1" start="PT0S">
+    <EventStream schemeIdUri="urn:example:ad" value="1" timescale="1000">
+      <Event presentationTime="2000" duration="500" id="e1">hello</Event>
+      <Event presentationTime="4000" duration="250" id="e2"><messageData>world &amp; more</messageData></Event>
+    </EventStream>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000000" xlink:href="remote/rep.xml" xlink:actuate="onLoad"/>
+    </AdaptationSet>
+  </Period>
+  <Period id="p2" start="PT10S" xlink:href="period2.mpd" xlink:actuate="onRequest" xlink:show="replace">
+    <EventStream schemeIdUri="urn:example:remote" xlink:href="events.xml" xlink:actuate="onRequest"/>
+  </Period>
+</MPD>`;
+const xl = P.parseDash(xlinkDash);
+assert.strictEqual(xl.error, '');
+assert.strictEqual(xl.hasXlink, true);
+assert.strictEqual(xl.xlinks.length, 3, JSON.stringify(xl.xlinks));
+const repXlink = xl.xlinks.find((x) => x.element === 'Representation');
+assert.ok(repXlink, 'Representation xlink present');
+assert.strictEqual(repXlink.href, 'remote/rep.xml');
+assert.strictEqual(repXlink.actuate, 'onLoad');
+assert.strictEqual(repXlink.periodId, 'p1');
+assert.strictEqual(repXlink.representationId, 'v1');
+assert.strictEqual(repXlink.resolvedHref, 'https://media.example/live/remote/rep.xml');
+const periodXlink = xl.xlinks.find((x) => x.element === 'Period');
+assert.ok(periodXlink, 'Period xlink present');
+assert.strictEqual(periodXlink.href, 'period2.mpd');
+assert.strictEqual(periodXlink.actuate, 'onRequest');
+assert.strictEqual(periodXlink.show, 'replace');
+assert.strictEqual(periodXlink.resolvedHref, 'https://media.example/live/period2.mpd');
+const eventXlink = xl.xlinks.find((x) => x.element === 'EventStream');
+assert.ok(eventXlink, 'EventStream xlink present');
+assert.strictEqual(eventXlink.href, 'events.xml');
+assert.strictEqual(eventXlink.periodId, 'p2');
+assert.strictEqual(xl.periods[1].remote, true);
+assert.strictEqual(xl.periods[1].xlinkHref, 'period2.mpd');
+assert.strictEqual(xl.periods[1].xlinkActuate, 'onRequest');
+assert.strictEqual(xl.periods[1].xlinkResolvedHref, 'https://media.example/live/period2.mpd');
+assert.strictEqual(xl.periods[0].remote, false);
+const remoteRep = xl.representations.find((r) => r.id === 'v1');
+assert.strictEqual(remoteRep.remote, true);
+assert.strictEqual(remoteRep.xlinkHref, 'remote/rep.xml');
+assert.strictEqual(xl.eventStreams.length, 2, JSON.stringify(xl.eventStreams));
+const ads = xl.eventStreams.find((s) => s.schemeIdUri === 'urn:example:ad');
+assert.strictEqual(ads.periodId, 'p1');
+assert.strictEqual(ads.value, '1');
+assert.strictEqual(ads.timescale, '1000');
+assert.strictEqual(ads.events.length, 2);
+assert.strictEqual(ads.events[0].presentationTime, '2000');
+assert.strictEqual(ads.events[0].presentationTimeMs, 2000);
+assert.strictEqual(ads.events[0].duration, '500');
+assert.strictEqual(ads.events[0].id, 'e1');
+assert.strictEqual(ads.events[0].messageData, 'hello');
+assert.strictEqual(ads.events[1].presentationTimeMs, 4000);
+assert.strictEqual(ads.events[1].duration, '250');
+assert.strictEqual(ads.events[1].id, 'e2');
+assert.strictEqual(ads.events[1].messageData, 'world & more');
+const remoteEvents = xl.eventStreams.find((s) => s.schemeIdUri === 'urn:example:remote');
+assert.strictEqual(remoteEvents.periodId, 'p2');
+assert.strictEqual(remoteEvents.xlinkHref, 'events.xml');
+assert.strictEqual(remoteEvents.events.length, 0);
+// Local MPDs without XLink still report hasXlink=false and empty event streams.
+assert.strictEqual(parsed.hasXlink, false);
+assert.deepStrictEqual(parsed.xlinks, []);
+assert.deepStrictEqual(parsed.eventStreams, []);
+
 console.log('preview_parse_test OK');

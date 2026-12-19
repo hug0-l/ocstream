@@ -9,6 +9,8 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
+use chrono::{Datelike, Timelike};
+use chrono_tz::Tz;
 use serde_json::{json, Map, Value};
 
 /// Accepted capture source kinds.
@@ -640,6 +642,16 @@ pub struct ScheduledChannel {
     /// clamping (for example the 31st -> Feb 28/29 -> Mar 31) stays stable
     /// across re-arms. Defaults to the day of `start_ms` for legacy loads.
     pub month_day: Option<u8>,
+    /// Optional IANA timezone name (for example `America/New_York`) for local
+    /// wall-clock recurrence, weekday and event-window evaluation across DST.
+    /// When `None`, the legacy fixed `tz_offset_minutes` offset is used.
+    pub timezone: Option<String>,
+    /// Monthly recurrence mode: `anchor_day` (legacy), `nth_weekday` or
+    /// `all_matching_weekdays`.
+    pub monthly_mode: String,
+    /// Signed ordinal for `nth_weekday` (`1..=5` from month start, or
+    /// `-1..=-5` from month end).
+    pub ordinal: Option<i8>,
     /// Local timezone offset east of UTC in minutes (for example UTC+8 = 480).
     /// `time_start`/`time_end` and recurrence day/weekday/month-day matching are
     /// evaluated in local wall-clock time (`start_ms + tz_offset_minutes`);
@@ -671,6 +683,9 @@ impl ScheduledChannel {
             recurrence: "once".into(),
             weekdays: Vec::new(),
             month_day: None,
+            timezone: None,
+            monthly_mode: "anchor_day".into(),
+            ordinal: None,
             tz_offset_minutes: 0,
             end_ms: None,
             range_start_ms: None,
@@ -691,7 +706,10 @@ impl ScheduledChannel {
             "recurrence": self.recurrence,
             "weekdays": self.weekdays,
             "month_day": self.month_day,
+            "timezone": self.timezone,
             "tz_offset_minutes": self.tz_offset_minutes,
+            "monthly_mode": self.monthly_mode,
+            "ordinal": self.ordinal,
             "end_ms": self.end_ms,
             "range_start_ms": self.range_start_ms,
             "range_end_ms": self.range_end_ms,
@@ -703,7 +721,9 @@ impl ScheduledChannel {
 
     /// Restore a schedule from the shape produced by [`Self::to_json`].
     /// Unknown fields are ignored; a missing `fired` defaults to `false` and
-    /// missing event fields default to a one-off activation.
+    /// missing event fields default to a one-off activation. Legacy documents
+    /// without `timezone` use the fixed `tz_offset_minutes` offset (UTC by
+    /// default), and documents without `monthly_mode` use `anchor_day`.
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let obj = value
             .as_object()
@@ -750,6 +770,23 @@ impl ScheduledChannel {
                 .ok_or_else(|| "schedule: month_day must be an integer in 1..=31".to_string())?,
             Some(_) => return Err("schedule: month_day must be an integer in 1..=31".into()),
         };
+        let timezone = match obj.get("timezone") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.parse::<Tz>().is_err() {
+                        return Err(format!(
+                            "schedule: timezone must be a valid IANA timezone name (got '{trimmed}')"
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => return Err("schedule: timezone must be a string or null".into()),
+        };
         let tz_offset_minutes = match obj.get("tz_offset_minutes") {
             None | Some(Value::Null) => 0i32,
             Some(Value::Number(number)) => number
@@ -767,8 +804,22 @@ impl ScheduledChannel {
                 ))
             }
         };
-        if recurrence == "monthly" && month_day.is_none() {
-            month_day = Some(local_day_of_month(start_ms, tz_offset_minutes));
+        let monthly_mode = match obj.get("monthly_mode") {
+            None | Some(Value::Null) => "anchor_day".to_string(),
+            Some(raw) => {
+                parse_monthly_mode_value(raw).map_err(|err| format!("schedule: {err}"))?
+            }
+        };
+        let ordinal = match obj.get("ordinal") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(parse_ordinal_value(raw).map_err(|err| format!("schedule: {err}"))?),
+        };
+        if recurrence == "monthly" && monthly_mode == "anchor_day" && month_day.is_none() {
+            month_day = Some(local_day_of_month_zoned(
+                start_ms,
+                timezone.as_deref(),
+                tz_offset_minutes,
+            ));
         }
         let end_ms = parse_optional_epoch(obj.get("end_ms"), "end_ms")
             .map_err(|err| format!("schedule: {err}"))?;
@@ -790,6 +841,9 @@ impl ScheduledChannel {
             recurrence,
             weekdays,
             month_day,
+            timezone,
+            monthly_mode,
+            ordinal,
             tz_offset_minutes,
             end_ms,
             range_start_ms,
@@ -832,6 +886,38 @@ impl ScheduledChannel {
                 return Err("month_day must be an integer in 1..=31".into());
             }
         }
+        if let Some(tz_name) = &self.timezone {
+            let trimmed = tz_name.trim();
+            if trimmed.is_empty() || trimmed.parse::<Tz>().is_err() {
+                return Err(format!(
+                    "timezone must be a valid IANA timezone name (got '{tz_name}')"
+                ));
+            }
+            if trimmed != tz_name {
+                return Err("timezone must not have leading or trailing whitespace".into());
+            }
+        }
+        if !matches!(
+            self.monthly_mode.as_str(),
+            "anchor_day" | "nth_weekday" | "all_matching_weekdays"
+        ) {
+            return Err(format!(
+                "monthly_mode must be one of anchor_day, nth_weekday, all_matching_weekdays (got '{}')",
+                self.monthly_mode
+            ));
+        }
+        if let Some(ordinal) = self.ordinal {
+            let magnitude = i16::from(ordinal).abs();
+            if !(1..=5).contains(&magnitude) {
+                return Err("ordinal must be an integer in -5..=-1 or 1..=5".into());
+            }
+        }
+        if self.monthly_mode == "nth_weekday" && self.weekdays.len() > 1 {
+            return Err("monthly_mode nth_weekday allows at most one weekday".into());
+        }
+        if self.monthly_mode == "all_matching_weekdays" && self.weekdays.is_empty() {
+            return Err("monthly_mode all_matching_weekdays requires at least one weekday".into());
+        }
         if !(-MAX_TZ_OFFSET_MINUTES..=MAX_TZ_OFFSET_MINUTES).contains(&self.tz_offset_minutes) {
             return Err(format!(
                 "tz_offset_minutes must be an integer in -{MAX_TZ_OFFSET_MINUTES}..={MAX_TZ_OFFSET_MINUTES}"
@@ -840,24 +926,28 @@ impl ScheduledChannel {
         Ok(())
     }
 
-    /// Offset in milliseconds east of UTC for local wall-clock evaluation.
-    fn tz_offset_ms(&self) -> i64 {
-        i64::from(self.tz_offset_minutes) * 60_000
+    fn parsed_timezone(&self) -> Option<Tz> {
+        self.timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| name.parse::<Tz>().ok())
     }
 
-    /// Local wall-clock milliseconds (`ms + tz_offset`).
-    fn local_ms(&self, ms: u64) -> i64 {
-        ms as i64 + self.tz_offset_ms()
+    /// Local wall-clock `(day since 1970-01-01 local, time-of-day ms)` for an
+    /// epoch-ms instant. Uses the IANA zone when configured, otherwise the fixed
+    /// legacy UTC offset.
+    fn local_parts_for(&self, ms: u64) -> (i64, u64) {
+        if let Some(tz) = self.parsed_timezone() {
+            if let Some(parts) = local_parts_in_tz(tz, ms) {
+                return parts;
+            }
+        }
+        fixed_local_parts(ms, self.tz_offset_minutes)
     }
 
-    /// Local day number (days since 1970-01-01 local) of an epoch-ms instant.
-    pub(crate) fn local_day_of_ms(&self, ms: u64) -> i64 {
-        self.local_day_of(ms)
-    }
-
-    /// Local day number (days since 1970-01-01 local) of an epoch-ms instant.
-    fn local_day_of(&self, ms: u64) -> i64 {
-        self.local_ms(ms).div_euclid(DAY_MS as i64)
+    pub fn local_day_of_ms(&self, ms: u64) -> i64 {
+        self.local_parts_for(ms).0
     }
 
     /// Time-of-day (ms since local midnight) at which occurrences start:
@@ -867,51 +957,64 @@ impl ScheduledChannel {
         if let Some(minutes) = self.time_start.as_deref().and_then(clock_minutes) {
             return u64::from(minutes) * 60_000;
         }
-        self.local_ms(self.start_ms).rem_euclid(DAY_MS as i64) as u64
+        self.local_parts_for(self.start_ms).1
     }
 
-    /// UTC epoch ms for a local day number + local time-of-day.
-    fn local_to_utc(&self, local_day: i64, tod_ms: u64) -> Option<u64> {
-        let local = i128::from(local_day) * i128::from(DAY_MS) + i128::from(tod_ms);
-        let utc = local - i128::from(self.tz_offset_ms());
-        if utc < 0 || utc > i128::from(u64::MAX) {
-            None
-        } else {
-            Some(utc as u64)
-        }
+    fn resolve_local_day(&self, local_day: i64, tod_ms: u64, prefer_latest: bool) -> Option<u64> {
+        resolve_local_for_zone(
+            self.parsed_timezone(),
+            self.tz_offset_minutes,
+            local_day,
+            tod_ms,
+            prefer_latest,
+        )
     }
 
     /// The occurrence on the same local calendar day as `start_ms`, normalized
-    /// to the schedule's occurrence time-of-day (returned as UTC epoch ms).
-    pub(crate) fn normalized_occurrence_start(&self) -> u64 {
-        let day = self.local_day_of(self.start_ms);
-        self.local_to_utc(day, self.occurrence_tod_ms())
+    /// to the schedule's occurrence time-of-day (returned as UTC epoch ms). On
+    /// a fall-back overlap the earliest instant is chosen; a spring-forward
+    /// gap resolves to the first valid local instant after the gap.
+    pub fn normalized_occurrence_start(&self) -> u64 {
+        let (day, local_tod) = self.local_parts_for(self.start_ms);
+        let tod = if let Some(minutes) = self.time_start.as_deref().and_then(clock_minutes) {
+            u64::from(minutes) * 60_000
+        } else {
+            local_tod
+        };
+        self.resolve_local_day(day, tod, false)
             .unwrap_or(self.start_ms)
     }
 
     /// Inclusive end (UTC epoch ms) of the occurrence's local event-time
     /// window, when `time_end` is configured. A window whose local end is at or
-    /// before its local start wraps past local midnight (for example 22:00–02:00).
+    /// before its start wraps past local midnight (for example 22:00-02:00).
+    /// Ambiguous fall-back end times resolve to the later instant so the
+    /// window covers repeated local time.
     pub fn window_end_ms(&self, occurrence_start_ms: u64) -> Option<u64> {
         let end_minutes = self.time_end.as_deref().and_then(clock_minutes)?;
         let end_tod = u64::from(end_minutes) * 60_000;
-        let local = self.local_ms(occurrence_start_ms);
-        let local_day = local.div_euclid(DAY_MS as i64);
-        let start_tod = local.rem_euclid(DAY_MS as i64) as u64;
-        if end_tod > start_tod {
-            self.local_to_utc(local_day, end_tod)
+        let (local_day, start_tod) = self.local_parts_for(occurrence_start_ms);
+        let end_day = if end_tod > start_tod {
+            local_day
         } else {
-            self.local_to_utc(local_day + 1, end_tod)
-        }
+            local_day.checked_add(1)?
+        };
+        self.resolve_local_day(end_day, end_tod, true)
     }
 
-    /// Whether a local day number satisfies the recurrence rule and weekday
-    /// filter. `weekdays` applies to daily and weekly recurrence and acts as an
-    /// additional weekday filter on the anchor day for monthly recurrence
-    /// (empty means every day for daily, the local weekday of `start_ms` for
-    /// weekly, and every month for monthly).
+    /// Whether a local day number satisfies the recurrence rule and filters.
+    ///
+    /// Monthly modes:
+    /// - `anchor_day`: the anchor day (`month_day`, clamped to month end); a
+    ///   non-empty `weekdays` list additionally requires the anchor to fall on
+    ///   one of those weekdays.
+    /// - `nth_weekday`: the `ordinal`-th (1..=5 or -1..=-5 from month end)
+    ///   occurrence of the target weekday (first `weekdays` entry, otherwise
+    ///   the start date's weekday) in each month.
+    /// - `all_matching_weekdays`: every local day in the month whose weekday
+    ///   is listed in `weekdays`.
     pub(crate) fn matches_day(&self, local_day: i64) -> bool {
-        let start_day = self.local_day_of(self.start_ms);
+        let start_day = self.local_parts_for(self.start_ms).0;
         let weekday = weekday_of_local_day(local_day);
         match self.recurrence.as_str() {
             "daily" => self.weekdays.is_empty() || self.weekdays.contains(&weekday),
@@ -924,14 +1027,38 @@ impl ScheduledChannel {
             }
             "monthly" => {
                 let (year, month, dom) = civil_from_days(local_day);
-                let (_, _, sdom) = civil_from_days(start_day);
-                let anchor = self
-                    .month_day
-                    .map(u32::from)
-                    .unwrap_or(sdom.clamp(1, 31) as u32);
-                let on_anchor = u32::try_from(dom).ok()
-                    == Some(anchor.min(days_in_month(year, month) as u32));
-                on_anchor && (self.weekdays.is_empty() || self.weekdays.contains(&weekday))
+                let dim = days_in_month(year, month);
+                if !(1..=dim).contains(&dom) {
+                    return false;
+                }
+                match self.monthly_mode.as_str() {
+                    "nth_weekday" => {
+                        let target_weekday = self
+                            .weekdays
+                            .first()
+                            .copied()
+                            .unwrap_or_else(|| weekday_of_local_day(start_day));
+                        if weekday != target_weekday {
+                            return false;
+                        }
+                        let ordinal = i64::from(self.ordinal.unwrap_or(1));
+                        if ordinal > 0 {
+                            (dom - 1) / 7 + 1 == ordinal
+                        } else {
+                            (dim - dom) / 7 + 1 == -ordinal
+                        }
+                    }
+                    "all_matching_weekdays" => self.weekdays.contains(&weekday),
+                    _ => {
+                        let (_, _, sdom) = civil_from_days(start_day);
+                        let anchor = self
+                            .month_day
+                            .map(i64::from)
+                            .unwrap_or(sdom.clamp(1, 31));
+                        let on_anchor = dom == anchor.min(dim);
+                        on_anchor && (self.weekdays.is_empty() || self.weekdays.contains(&weekday))
+                    }
+                }
             }
             _ => false,
         }
@@ -939,8 +1066,8 @@ impl ScheduledChannel {
 
     /// Find the first occurrence at or after (`inclusive`) / strictly after
     /// `from_ms`, honoring recurrence, local weekdays/wall-clock time-of-day,
-    /// local month-end anchors and the `range_start_ms` / `range_end_ms` /
-    /// `end_ms` bounds.
+    /// configured IANA timezone/DST (or legacy fixed offset), monthly modes and
+    /// the `range_start_ms` / `range_end_ms` / `end_ms` bounds.
     fn find_occurrence(&self, from_ms: u64, inclusive: bool) -> Option<u64> {
         if self.recurrence == "once" {
             let after_ok = if inclusive {
@@ -975,11 +1102,12 @@ impl ScheduledChannel {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let mut local_day = self.local_day_of(from_ms);
-        // Searching day by day is exact for all recurrences (including local
-        // month-end clamping and weekday filters). 100 years is a safe bound.
+        let mut local_day = self.local_day_of_ms(from_ms);
+        // Searching day by day is exact for all recurrences and handles DST
+        // gaps/overlaps because each local day is resolved in the zone. 100
+        // years is a safe bound.
         for _ in 0..=36_600 {
-            let candidate = match self.local_to_utc(local_day, tod) {
+            let candidate = match self.resolve_local_day(local_day, tod, false) {
                 Some(candidate) => candidate,
                 None => {
                     local_day = local_day.checked_add(1)?;
@@ -1008,6 +1136,7 @@ impl ScheduledChannel {
         }
         None
     }
+
     /// Next occurrence strictly after `now_ms` for recurring schedules, or
     /// `None` when the schedule is one-off or its bounds are exhausted.
     pub fn next_occurrence_after(&self, now_ms: u64) -> Option<u64> {
@@ -1022,6 +1151,161 @@ impl ScheduledChannel {
     pub fn first_occurrence_at_or_after(&self, from_ms: u64) -> Option<u64> {
         self.find_occurrence(from_ms, true)
     }
+}
+
+fn utc_from_ms(ms: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let signed = i64::try_from(ms).ok()?;
+    chrono::DateTime::from_timestamp_millis(signed)
+}
+
+fn fixed_local_parts(ms: u64, tz_offset_minutes: i32) -> (i64, u64) {
+    let local = i128::from(ms) + i128::from(tz_offset_minutes) * 60_000;
+    let day = local.div_euclid(i128::from(DAY_MS)) as i64;
+    let tod = local.rem_euclid(i128::from(DAY_MS)) as u64;
+    (day, tod)
+}
+
+fn local_parts_in_tz(tz: Tz, ms: u64) -> Option<(i64, u64)> {
+    let local = utc_from_ms(ms)?.with_timezone(&tz).naive_local();
+    let day = days_from_civil(
+        i64::from(local.year()),
+        i64::from(local.month()),
+        i64::from(local.day()),
+    );
+    let tod = u64::from(local.hour()) * 3_600_000
+        + u64::from(local.minute()) * 60_000
+        + u64::from(local.second()) * 1_000
+        + u64::from(local.nanosecond() / 1_000_000);
+    Some((day, tod))
+}
+
+/// Resolve a local civil date + time-of-day in `zone` (or legacy fixed offset)
+/// to UTC epoch milliseconds. Nonexistent spring-forward times advance to the
+/// first valid instant; ambiguous fall-back times choose the earlier instant
+/// unless `prefer_latest` is set.
+fn resolve_local_for_zone(
+    zone: Option<Tz>,
+    tz_offset_minutes: i32,
+    local_day: i64,
+    tod_ms: u64,
+    prefer_latest: bool,
+) -> Option<u64> {
+    let (year, month, day) = civil_from_days(local_day);
+    if let Some(tz) = zone {
+        let date = chrono::NaiveDate::from_ymd_opt(
+            i32::try_from(year).ok()?,
+            u32::try_from(month).ok()?,
+            u32::try_from(day).ok()?,
+        )?;
+        let clamped_tod = tod_ms.min(DAY_MS - 1);
+        let total_seconds = clamped_tod / 1_000;
+        let hour = u32::try_from(total_seconds / 3_600).ok()?;
+        let minute = u32::try_from((total_seconds % 3_600) / 60).ok()?;
+        let second = u32::try_from(total_seconds % 60).ok()?;
+        let milli = u32::try_from(clamped_tod % 1_000).ok()?;
+        let naive = date.and_hms_milli_opt(hour, minute, second, milli)?;
+        use chrono::{LocalResult, TimeZone};
+        let resolved_ms = match tz.from_local_datetime(&naive) {
+            LocalResult::Single(dt) => dt.timestamp_millis(),
+            LocalResult::Ambiguous(earliest, latest) => {
+                if prefer_latest {
+                    latest.timestamp_millis()
+                } else {
+                    earliest.timestamp_millis()
+                }
+            }
+            LocalResult::None => {
+                // Spring-forward gap: find the first valid local instant after
+                // the nominal wall time (minute granularity).
+                let mut probe_date = date;
+                let mut probe_minutes = hour * 60 + minute + 1;
+                let mut found = None;
+                for _ in 0..=(48 * 60) {
+                    while probe_minutes >= 24 * 60 {
+                        probe_minutes -= 24 * 60;
+                        probe_date = probe_date.succ_opt()?;
+                    }
+                    let probe = probe_date.and_hms_opt(probe_minutes / 60, probe_minutes % 60, 0)?;
+                    match tz.from_local_datetime(&probe) {
+                        LocalResult::Single(dt) => {
+                            found = Some(dt.timestamp_millis());
+                            break;
+                        }
+                        LocalResult::Ambiguous(dt, _) => {
+                            found = Some(dt.timestamp_millis());
+                            break;
+                        }
+                        LocalResult::None => probe_minutes += 1,
+                    }
+                }
+                found?
+            }
+        };
+        if resolved_ms < 0 {
+            None
+        } else {
+            u64::try_from(resolved_ms).ok()
+        }
+    } else {
+        let local = i128::from(local_day) * i128::from(DAY_MS) + i128::from(tod_ms.min(DAY_MS - 1));
+        let utc = local - i128::from(tz_offset_minutes) * 60_000;
+        if utc < 0 || utc > i128::from(u64::MAX) {
+            None
+        } else {
+            Some(utc as u64)
+        }
+    }
+}
+
+/// Parse a monthly mode JSON value (`anchor_day`, `nth_weekday`,
+/// `all_matching_weekdays`, with short aliases `anchor`, `nth`, `all`).
+pub fn parse_monthly_mode_value(value: &Value) -> Result<String, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| "monthly_mode must be a string".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    match text.as_str() {
+        "anchor_day" | "anchor" | "anchor-day" => Ok("anchor_day".into()),
+        "nth_weekday" | "nth" | "nth-weekday" => Ok("nth_weekday".into()),
+        "all_matching_weekdays" | "all" | "all-weekdays" | "all-matching-weekdays" => {
+            Ok("all_matching_weekdays".into())
+        }
+        _ => Err(format!(
+            "monthly_mode must be one of anchor_day, nth_weekday, all_matching_weekdays (got '{text}')"
+        )),
+    }
+}
+
+/// Parse an ordinal JSON value: nonzero integer in -5..=-1 or 1..=5.
+pub fn parse_ordinal_value(value: &Value) -> Result<i8, String> {
+    let number = value
+        .as_i64()
+        .ok_or_else(|| "ordinal must be an integer in -5..=-1 or 1..=5".to_string())?;
+    if number == 0 || !(-5..=5).contains(&number) {
+        return Err("ordinal must be an integer in -5..=-1 or 1..=5".into());
+    }
+    Ok(number as i8)
+}
+
+/// Local wall-clock day-of-month for a timestamp in an IANA timezone when
+/// configured, otherwise using the legacy fixed UTC offset.
+pub fn local_day_of_month_zoned(
+    ms: u64,
+    timezone: Option<&str>,
+    tz_offset_minutes: i32,
+) -> u8 {
+    if let Some(tz) = timezone
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .and_then(|name| name.parse::<Tz>().ok())
+    {
+        if let Some((day, _)) = local_parts_in_tz(tz, ms) {
+            let (_, _, dom) = civil_from_days(day);
+            return dom.clamp(1, 31) as u8;
+        }
+    }
+    local_day_of_month(ms, tz_offset_minutes)
 }
 
 /// Largest accepted local timezone offset magnitude east/west of UTC (minutes).

@@ -9,6 +9,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/preview.css">
   <script src="/ui/preview-parse.js" defer></script>
+  <script src="/ui/vendor/dash.all.min.js" defer></script>
   <script src="/ui/preview.js" defer></script>
 </head>
 <body data-preview-kind="dash">
@@ -38,6 +39,11 @@
         <a href="/#/live/packages">Back to control room</a>
       </div>
       <p class="preview-fallback" id="preview-fallback">No stream given. Append <code>?stream=/packages/&lt;id&gt;/manifest.mpd</code> (a same-origin manifest path) to preview it here.</p>
+      <div class="preview-renditions-wrap" id="preview-renditions" hidden>
+        <h2>Playback selection</h2>
+        <div class="preview-controls" id="preview-rendition-controls"></div>
+        <p class="preview-note" id="preview-rendition-note"></p>
+      </div>
       <div class="preview-details-wrap" id="preview-details-wrap" hidden>
         <h2>Manifest details</h2>
         <dl class="preview-kv" id="preview-details"></dl>

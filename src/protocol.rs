@@ -2005,6 +2005,9 @@ fn apply_protocol_schedule_fields(
         ("time_start", &["TimeStart", "time_start"][..]),
         ("time_end", &["TimeEnd", "time_end"][..]),
         ("title", &["Title", "title"][..]),
+        ("timezone", &["Timezone", "timezone", "TimeZone"][..]),
+        ("monthly_mode", &["MonthlyMode", "monthly_mode"][..]),
+        ("ordinal", &["Ordinal", "ordinal", "MonthlyOrdinal", "monthly_ordinal"][..]),
     ] {
         if let Some(value) = pick_value(data, aliases) {
             obj.insert(canonical.to_string(), value.clone());

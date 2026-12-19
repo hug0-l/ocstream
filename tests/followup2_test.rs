@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ocstream::http::{route, route_http, AppState, ResponseBody};
-use ocstream::packages::PACKAGE_DIR_ENV;
+use ocstream::packages::{probe_variant_media, PACKAGE_DIR_ENV};
 use ocstream::protocol::handle_command;
 use ocstream::qr::{self, Ecc};
 use ocstream::store::ScheduledChannel;
@@ -557,7 +557,7 @@ fn captions_scc_vtt_metadata_and_live_channel_preview_route() {
 
     // SCC upload → CEA-608 text decoded into cues. Erase Displayed Memory at
     // 00:00:03:00 closes the first cue and opens the next line for the second.
-    let scc = "Scenarist_SCC V1.0\n\n00:00:01:00\t9420 c8c9\n00:00:03:00\t942c 9420 c8c5 4c4c 4f20\n00:00:05:00\t942c\n";
+    let scc = "Scenarist_SCC V1.0\n\n00:00:01:00\t9420 c8c9 942f\n00:00:03:00\t942c 9420 c8c5 4c4c 4f20 942f\n00:00:05:00\t942c\n";
     let (status, value) = route(
         &mut state,
         "PUT",
@@ -737,12 +737,40 @@ fn variant_ladder_transcoding_and_protocol_package_schedule_commands() {
             assert!(files.iter().any(|path| path.ends_with("master.m3u8")));
             let pkg_root = pkg_dir.join(pkg_id.to_string());
             let master = fs::read_to_string(pkg_root.join("master.m3u8")).unwrap();
+            // Master attributes come from post-encode ffprobe of each generated
+            // variant playlist: actual resolution, codec tags and measured
+            // media bandwidth (not the configured target bitrate).
             assert!(master.contains("RESOLUTION=320x180"), "{master}");
-            assert!(master.contains("BANDWIDTH=500000"), "{master}");
-            assert!(master.contains("NAME=\"High 320x180\""), "{master}");
             assert!(master.contains("RESOLUTION=160x90"), "{master}");
-            assert!(master.contains("BANDWIDTH=150000"), "{master}");
+            assert!(master.contains("NAME=\"High 320x180\""), "{master}");
             assert!(master.contains("NAME=\"Low 160x90\""), "{master}");
+            let high_info = probe_variant_media(&pkg_root.join("variants/1")).expect("probe high variant");
+            let low_info = probe_variant_media(&pkg_root.join("variants/2")).expect("probe low variant");
+            assert_eq!((high_info.width, high_info.height), (320, 180));
+            assert_eq!((low_info.width, low_info.height), (160, 90));
+            assert_eq!(high_info.codec_name, "h264");
+            assert_eq!(low_info.codec_name, "h264");
+            assert_eq!(high_info.audio_codec_name, "aac");
+            assert!(high_info.codec_string().starts_with("avc1."), "{}", high_info.codec_string());
+            assert!(high_info.codec_string().ends_with(",mp4a.40.2"), "{}", high_info.codec_string());
+            // Measured bandwidth is derived from the real segment bytes and the
+            // probed duration (including audio + MPEG-TS overhead), not the
+            // configured target bitrate.
+            let measured = |info: &ocstream::packages::EncodedVariantInfo| -> u64 {
+                ((info.media_bytes as f64 * 8.0) / (info.duration_ms as f64 / 1000.0)).round() as u64
+            };
+            assert!(high_info.bandwidth_bps > 0 && low_info.bandwidth_bps > 0);
+            assert!((high_info.bandwidth_bps as i64 - measured(&high_info) as i64).abs() <= 2);
+            assert!((low_info.bandwidth_bps as i64 - measured(&low_info) as i64).abs() <= 2);
+            assert_ne!(high_info.bandwidth_bps, 500_000, "configured 500 kbps target must not be advertised verbatim");
+            assert_ne!(low_info.bandwidth_bps, 150_000, "configured 150 kbps target must not be advertised verbatim");
+            assert!(high_info.bandwidth_bps > low_info.bandwidth_bps);
+            assert!(master.contains(&format!("BANDWIDTH={}", high_info.bandwidth_bps)), "{master}");
+            assert!(master.contains(&format!("BANDWIDTH={}", low_info.bandwidth_bps)), "{master}");
+            assert!(master.contains(&format!("CODECS=\"{}\"", high_info.codec_string())), "{master}");
+            assert!(master.contains(&format!("CODECS=\"{}\"", low_info.codec_string())), "{master}");
+            assert!(!master.contains("BANDWIDTH=500000"), "configured target must not be advertised when ffprobe succeeded: {master}");
+            assert!(!master.contains("BANDWIDTH=150000"), "configured target must not be advertised when ffprobe succeeded: {master}");
             // ffprobe confirms the rendered ladder resolutions/codec.
             let high = ffprobe_video(&pkg_root.join("variants/1/index.m3u8")).expect("ffprobe high variant");
             let low = ffprobe_video(&pkg_root.join("variants/2/index.m3u8")).expect("ffprobe low variant");

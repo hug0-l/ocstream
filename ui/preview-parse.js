@@ -10,8 +10,10 @@
  * MPD/Period/AdaptationSet/Representation attributes, BaseURL chains,
  * SegmentTemplate (duration/timescale, startNumber, SegmentTimeline, $Number$,
  * $Time$, $RepresentationID$, $Bandwidth$), SegmentList/SegmentURL,
- * SegmentBase/Initialization ranges, multi-Period timelines and generic
- * ContentProtection (DRM) detection.
+ * SegmentBase/Initialization ranges, multi-Period timelines, generic
+ * ContentProtection (DRM) detection, XLink references (`xlink:href` on
+ * Period/AdaptationSet/Representation/EventStream/segment containers) and
+ * EventStream/Event in-band events (schemeIdUri, value, timescale, messageData).
  */
 (function (root) {
   'use strict';
@@ -169,6 +171,13 @@
         }
         continue;
       }
+      if (token.indexOf('<![CDATA[') === 0) {
+        var cdataTop = stack[stack.length - 1];
+        if (cdataTop) {
+          cdataTop.text = (cdataTop.text || '') + token.slice(9, -3);
+        }
+        continue;
+      }
       if (token.indexOf('<!--') === 0 || token.indexOf('<?') === 0 || token.indexOf('<!') === 0) {
         continue;
       }
@@ -294,6 +303,49 @@
     return result;
   }
 
+  function elementFullText(node) {
+    if (!node) {
+      return '';
+    }
+    var out = String(node.text || '');
+    (node.children || []).forEach(function (child) {
+      out += elementFullText(child);
+    });
+    return out;
+  }
+
+  /* XLink attributes on DASH elements (`xlink:href`, `xlink:actuate`, ...). */
+  function xlinkOf(element, baseChain, context) {
+    if (!element || !element.attrs) {
+      return null;
+    }
+    var keys = Object.keys(element.attrs);
+    function pick(local) {
+      for (var i = 0; i < keys.length; i += 1) {
+        var lower = keys[i].toLowerCase();
+        if (lower === 'xlink:' + local) {
+          return element.attrs[keys[i]];
+        }
+      }
+      return '';
+    }
+    var href = pick('href');
+    if (!href || !String(href).trim()) {
+      return null;
+    }
+    href = String(href).trim();
+    return {
+      element: (element.local || element.name || '').replace(/^.*:/, ''),
+      context: context || '',
+      href: href,
+      actuate: pick('actuate'),
+      type: pick('type'),
+      show: pick('show'),
+      role: pick('role'),
+      resolvedHref: baseChain ? resolveWithBases(baseChain, href) : href,
+    };
+  }
+
   function parseDash(text) {
     var result = {
       type: '',
@@ -308,6 +360,9 @@
       segmentLists: [],
       segmentBases: [],
       baseUrls: [],
+      xlinks: [],
+      eventStreams: [],
+      hasXlink: false,
       error: '',
     };
     var source = String(text || '');
@@ -360,6 +415,11 @@
 
     var mpdBases = baseUrlsOf(mpd);
     result.baseUrls = mpdBases.slice();
+    var mpdXlink = xlinkOf(mpd, mpdBases, 'MPD');
+    if (mpdXlink) {
+      mpdXlink.periodId = '';
+      result.xlinks.push(mpdXlink);
+    }
     var periods = childElements(mpd, 'Period');
     if (!periods.length) {
       periods = [{ local: 'Period', name: 'Period', attrs: {}, children: [], text: '' }];
@@ -367,6 +427,11 @@
     var totalRepresentations = 0;
     periods.forEach(function (period, periodIndex) {
       var periodId = attr(period, ['id']) || String(periodIndex + 1);
+      var periodXlink = xlinkOf(period, mpdBases, 'Period ' + periodId);
+      if (periodXlink) {
+        periodXlink.periodId = periodId;
+        result.xlinks.push(periodXlink);
+      }
       var periodRecord = {
         id: periodId,
         index: periodIndex,
@@ -374,12 +439,68 @@
         duration: attr(period, ['duration']) || (periods.length === 1 ? result.duration : ''),
         baseUrls: baseUrlsOf(period),
         representations: 0,
+        remote: Boolean(periodXlink),
+        xlinkHref: periodXlink ? periodXlink.href : '',
+        xlinkActuate: periodXlink ? periodXlink.actuate : '',
+        xlinkResolvedHref: periodXlink ? periodXlink.resolvedHref : '',
       };
       result.periods.push(periodRecord);
       var periodBases = mpdBases.concat(periodRecord.baseUrls);
+      // EventStream / Event (in-band DASH events; remote streams may use XLink).
+      childElements(period, 'EventStream').forEach(function (streamNode) {
+        var schemeIdUri = attr(streamNode, ['schemeIdUri']) || '';
+        var eventValue = attr(streamNode, ['value']) || '';
+        var timescaleText = attr(streamNode, ['timescale']) || '1';
+        var timescale = Number(timescaleText);
+        if (!isFinite(timescale) || timescale <= 0) {
+          timescale = 1;
+        }
+        var ptoText = attr(streamNode, ['presentationTimeOffset']) || '0';
+        var pto = Number(ptoText);
+        if (!isFinite(pto)) {
+          pto = 0;
+        }
+        var streamXlink = xlinkOf(streamNode, periodBases, 'EventStream ' + schemeIdUri + ' in period ' + periodId);
+        if (streamXlink) {
+          streamXlink.periodId = periodId;
+          result.xlinks.push(streamXlink);
+        }
+        var events = childElements(streamNode, 'Event').map(function (eventNode) {
+          var ptText = attr(eventNode, ['presentationTime']) || '0';
+          var pt = Number(ptText);
+          if (!isFinite(pt)) {
+            pt = 0;
+          }
+          var durationText = attr(eventNode, ['duration']);
+          var duration = durationText === null ? '' : durationText;
+          var message = elementFullText(eventNode).trim();
+          return {
+            presentationTime: ptText,
+            presentationTimeMs: (pt / timescale) * 1000,
+            duration: duration,
+            id: attr(eventNode, ['id']) || '',
+            messageData: message,
+          };
+        });
+        result.eventStreams.push({
+          periodId: periodId,
+          schemeIdUri: schemeIdUri,
+          value: eventValue,
+          timescale: String(timescale),
+          presentationTimeOffset: String(pto),
+          xlinkHref: streamXlink ? streamXlink.href : '',
+          xlinkResolvedHref: streamXlink ? streamXlink.resolvedHref : '',
+          events: events,
+        });
+      });
       var adaptations = childElements(period, 'AdaptationSet');
       adaptations.forEach(function (adaptation) {
         var adaptationBases = baseUrlsOf(adaptation);
+        var adaptationXlink = xlinkOf(adaptation, periodBases, 'AdaptationSet in period ' + periodId);
+        if (adaptationXlink) {
+          adaptationXlink.periodId = periodId;
+          result.xlinks.push(adaptationXlink);
+        }
         var adaptationTemplate = firstChild(adaptation, 'SegmentTemplate');
         var adaptationList = firstChild(adaptation, 'SegmentList');
         var adaptationBase = firstChild(adaptation, 'SegmentBase');
@@ -407,9 +528,27 @@
           var height = attr(rep, ['height']) || attr(adaptation, ['height']) || '';
           var repBases = baseUrlsOf(rep);
           var baseChain = periodBases.concat(adaptationBases, repBases);
+          var repXlink = xlinkOf(rep, baseChain, 'Representation ' + repId + ' in period ' + periodId);
+          if (repXlink) {
+            repXlink.periodId = periodId;
+            repXlink.representationId = repId;
+            result.xlinks.push(repXlink);
+          }
           var templateNode = firstChild(rep, 'SegmentTemplate') || adaptationTemplate;
           var listNode = firstChild(rep, 'SegmentList') || adaptationList;
           var baseNode = firstChild(rep, 'SegmentBase') || adaptationBase;
+          [templateNode, listNode, baseNode].forEach(function (container, containerIndex) {
+            if (!container) {
+              return;
+            }
+            var kind = ['SegmentTemplate', 'SegmentList', 'SegmentBase'][containerIndex];
+            var containerXlink = xlinkOf(container, baseChain, kind + ' of Representation ' + repId + ' in period ' + periodId);
+            if (containerXlink) {
+              containerXlink.periodId = periodId;
+              containerXlink.representationId = repId;
+              result.xlinks.push(containerXlink);
+            }
+          });
           var fill = function (pattern, number, time) {
             return String(pattern || '')
               .replace(/\$RepresentationID\$/g, repId)
@@ -431,6 +570,8 @@
             audioSamplingRate: attr(rep, ['audioSamplingRate']) || attr(adaptation, ['audioSamplingRate']) || '',
             baseUrls: baseChain.filter(Boolean),
             baseUrl: baseChain.reduce(function (acc, item) { return joinUrl(acc, item); }, ''),
+            xlinkHref: repXlink ? repXlink.href : '',
+            remote: Boolean(repXlink),
             segmentKind: 'none',
             template: '',
             segmentCount: 0,
@@ -569,6 +710,7 @@
       });
     });
     result.totalRepresentations = totalRepresentations;
+    result.hasXlink = result.xlinks.length > 0;
     return result;
   }
 
@@ -576,7 +718,7 @@
   parser.parseHls = parseHls;
   parser.parseDash = parseDash;
   parser.localName = localName;
-  parser.version = 1;
+  parser.version = 2;
 
   root.OCPreviewParse = parser;
   if (typeof module !== 'undefined' && module.exports) {

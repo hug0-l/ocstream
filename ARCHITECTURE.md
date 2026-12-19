@@ -46,17 +46,17 @@ Design boundaries for this slice:
 | `src/worker.rs` | Hidden `ocstream worker` child loop: JSON ready line, 500 ms heartbeats, stdin-EOF/broken-pipe/kill exit | `parse_kind()`, `run_worker()`, `HEARTBEAT_INTERVAL` |
 | `src/packages.rs` | `PackageType` vocabulary, `Package` + `PackageVariant`, in-memory `PackageStore` (package/variant CRUD, copy, monotonic ids), JSON snapshot, top-level + per-variant materialization (`variants/<vid>/index.m3u8`+segment, `manifest.mpd`, `descriptor.json`, MP4 output) plus HLS `master.m3u8` with computed `BANDWIDTH`/`RESOLUTION`/`CODECS`; ffmpeg transcodes variants to configured width/height/`video_bitrate_kbps`/`video_codec` (`-vf scale`, `-b:v`, `-c:v`, AAC) with `copy:true`/`transcode:false` remux opt-out, per-variant `source_file` override and placeholder fallback when no source is readable | `PackageType`, `Package`, `PackageVariant`, `VariantUpdate`, `PackageError`, `PackageStore` (`add_variant`, `update_variant`, `remove_variant`, `copy_variant`, `copy_package`), `PackageUpdate`, `PACKAGE_DIR`, `PACKAGE_DIR_ENV`, `packages_dir()`, `hls_playlist()`, `dash_manifest()`, `dash_manifest_for_variant()`, `variant_resolution()`, `variant_video_codec()`, `variant_video_bitrate_kbps()`, `variant_bandwidth_bps()`, `variant_codecs()`, `Package::materialize()`, `Package::materialize_in()`, `Package::hls_master_playlist()` |
 | `src/encoders.rs` | Encoder model (`Encoder`, `EncoderStream`), built-in stream presets, real codec/bitrate/audio validation (H.264/HEVC/AV1 + AAC/Opus/MP3/AC-3/audio-only), `EncoderStore` CRUD/copy/streams/snapshot | `Encoder`, `EncoderStream`, `EncoderStore`, `EncoderError`, `StreamPatch`, `presets()`, `preset_by_name()`, `VIDEO_CODECS`, `AUDIO_CODECS` |
-| `src/captions.rs` | Caption cue model (`start_ms`, `end_ms`, `text`, optional WebVTT `settings`/`region`/`speaker`, validation/limits) and WebVTT (regions/settings/voice tags) / SRT / SCC (CEA-608 basic + special characters, backspace, CR, EDM) / inline / cues-JSON parsers; stored per channel in `caption_cues` | `CaptionCue` (`new`, `with_webvtt_meta`), `parse_captions()`, `parse_timestamp()`, `cues_to_json()`, `cues_from_json()`, `validate_cues()`, `MAX_CUES`, `MAX_CAPTION_BYTES` |
+| `src/captions.rs` | Caption cue model (`start_ms`, `end_ms`, `text`, optional WebVTT `settings`/`region`/`speaker` and sanitized `style`) and WebVTT (regions/settings/voice tags, `STYLE`/`::cue`/class allowlist) / SRT / SCC (CEA-608 pop-on RCL/EOC/EDM/ENM, direct/roll-up RDC/RU/CR, backspace, mid-row + background colors, special North American and extended Spanish/French/Portuguese/German/Danish characters) / inline / cues-JSON parsers plus SCC (`export_scc`/`export_cea608`), WebVTT and SRT exporters; stored per channel in `caption_cues` | `CaptionCue` (`new`, `with_webvtt_meta`, `with_style`), `parse_captions()`, `parse_timestamp()`, `sanitize_cue_style()`, `export_scc()`, `export_cea608()`, `export_webvtt()`, `export_srt()`, `cues_to_json()`, `cues_from_json()`, `validate_cues()`, `MAX_CUES`, `MAX_CAPTION_BYTES` |
 | `src/qr.rs` | Pure-std standards-compliant QR Code (Model 2) byte-mode encoder: ECC levels L/M/Q/H, versions 1..=40 (21x21..177x177), GF(256) Reed-Solomon, block interleaving, function patterns (alignment positions computed for all versions, version info for >= 7), UTF-8 ECI assignment 26 for non-ASCII payloads, 8-mask penalty selection, BCH(15,5) format bits, matrix strings + SVG renderer | `Ecc`, `QrCode`, `QrError`, `encode_text()`, `encode_text_with_ecc()`, `ECC_LEVEL`, `MAX_VERSION`, `MAX_BYTES` |
 | `src/outputs.rs` | S3-compatible push/deploy output config shape (incl. configurable `region`, default `us-east-1`) and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError`, `DEFAULT_REGION` |
 | `src/sigv4.rs` | Pure-std SHA-256, HMAC-SHA256, AWS URI encoding, AMZ timestamps and AWS Signature Version 4 request signing | `sha256()`, `hmac_sha256()`, `hex_encode()`, `uri_encode()`, `format_amz_date()`, `SigningInput`, `SignedRequest`, `sign_request()`, `signing_key()` |
 | `src/s3push.rs` | `S3PushState` push model + built-in path-style SigV4 HTTP `PUT` client over `TcpStream` (http only) and retry/failure recording | `S3PushState`, `PushError`, `HttpPushResult`, `put_object()`, `push_file()`, `validate_object_key()`, `build_canonical_uri()`, `MAX_PUSH_FILE_BYTES` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
-| `src/store.rs` | Source/program stores (incl. program copy and structured rendition editing through `ProgramStore::update`), schedule model with structured recurrence event fields, weekday/month-day anchors, persisted local `tz_offset_minutes`, local wall-clock occurrence search (overnight windows, monthly anchor-day weekday filter), seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel` (event fields incl. `tz_offset_minutes`, `validate_event`, `next_occurrence_after`, `first_occurrence_at_or_after`, `window_end_ms`, `matches_day`, `month_day`), `advance_occurrence()`, `utc_day_of_month()`, `local_day_of_month()`, `MAX_TZ_OFFSET_MINUTES`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
+| `src/store.rs` | Source/program stores (incl. program copy and structured rendition editing through `ProgramStore::update`), schedule model with structured recurrence event fields, weekday/month-day anchors, optional IANA `timezone` (chrono-tz DST-aware; spring-forward gaps / fall-back overlaps) with legacy `tz_offset_minutes` fallback, monthly modes `anchor_day` / `nth_weekday` with signed `ordinal` / `all_matching_weekdays`, local occurrence search (overnight windows, month-end clamping, leap years), seven-section settings defaults/merge/validation, safe-name base64 asset storage under `data/assets/`, store snapshots | `SourceStore`, `ProgramStore`, `ScheduledChannel` (event fields incl. `tz_offset_minutes`, `validate_event`, `next_occurrence_after`, `first_occurrence_at_or_after`, `window_end_ms`, `matches_day`, `month_day`), `advance_occurrence()`, `utc_day_of_month()`, `local_day_of_month()`, `MAX_TZ_OFFSET_MINUTES`, `default_settings()`, `merge_settings()`, `decode_base64()`, `list_assets()`, `write_asset()`, `delete_asset()`, `SourceStore::snapshot_json`/`from_snapshot_json`, `ProgramStore::snapshot_json`/`from_snapshot_json`, `ScheduledChannel::from_json` |
 | `src/http.rs` | `AppState` + state-file load/save/atomic write, routing (channels incl. preview with `preview_available`/`preview_url` + captions upload/parse/clear, sources, programs incl. copy/conditions/audio-tracks, encoders + streams/presets, packages + variants/preview/materialization + materialize, assets, schedules + edit/tick + `tz_offset_minutes`, settings, outputs config + push, import, command, `POST /api/qr` with `ecc`), per-variant materialized artifact serving (`/packages/<id>/variants/<vid>/<file>`), live channel preview serving (`/channels/<id>/live/<file>`), caption route SPA fallback, schedule executor honoring local wall-clock recurrence/weekdays/overnight windows/misses/range bounds, HTTP/1.1 parser/writer, non-blocking polling listener loop | `AppState` (incl. `packages`, `encoders`, `last_push`), `route()`, `route_http()`, `HttpResponse`, `ResponseBody` (incl. `File`), `serve()`, `handle_connection()`, `AppState::load_or_new`, `save()`, `tick_schedules()`, `apply_schedule_fields()`, `package_status_json()`, `default_state_path()`, `now_epoch_ms()` |
 | `src/protocol.rs` | Command protocol handlers for channels (incl. captions), sources, programs + program depth, encoders/streams, packages + variants, schedules (incl. structured `AddSchedule`/`UpdateSchedule`/`UpdateCalendarEvent`), package materialize/preview/status and `GenerateQr`/`CreateQr`, settings/version/auth; extended command dispatch + persistence for every mutating command | `handle_command()`, `extended_command()`, `MUTATING_COMMANDS` (all base + extended mutating commands) |
 | `src/ws.rs` | Standalone std-only WebSocket command listener (`serve-ws`) | `serve()`, `serve_shared()` |
-| `src/ui.rs` | Embedded Web GUI + standalone preview assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `PREVIEW_HLS_HTML`, `PREVIEW_DASH_HTML`, `PREVIEW_JS`, `PREVIEW_PARSE_JS`, `PREVIEW_CSS`, `INDEX`, `APP`, `STYLE`, `PREVIEW_HLS`, `PREVIEW_DASH`, `PREVIEW_SCRIPT`, `PREVIEW_PARSE_SCRIPT`, `PREVIEW_STYLE`, `asset_for()` |
+| `src/ui.rs` | Embedded Web GUI + standalone preview assets (`include_str!`), content types, asset lookup; locally vendored hls.js 1.7.5 / dash.js 5.3.0 under `ui/vendor/` with license notices in `THIRD_PARTY_NOTICES.md` and `licenses/` | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `PREVIEW_HLS_HTML`, `PREVIEW_DASH_HTML`, `PREVIEW_JS`, `PREVIEW_PARSE_JS`, `PREVIEW_CSS`, `VENDOR_HLS_JS`, `VENDOR_DASH_JS`, `INDEX`, `APP`, `STYLE`, `PREVIEW_HLS`, `PREVIEW_DASH`, `PREVIEW_SCRIPT`, `PREVIEW_PARSE_SCRIPT`, `PREVIEW_STYLE`, `VENDOR_HLS`, `VENDOR_DASH`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `serve-ws <port>`, `gen-config <path>`, hidden `worker --kind program\|encode\|preview --channel <id> [--id <guid>]` |
 | `ui/index.html`, `ui/app.js`, `ui/style.css`, `ui/preview-hls.html`, `ui/preview-dash.html`, `ui/preview-parse.js`, `ui/preview.js`, `ui/preview.css` | Handwritten control-room SPA markup (nested Programs editor, Encoder streams/presets, Package variants/preview with standards-compliant QR canvas + ECC selector, caption track SCC/WebVTT import/timeline dialog with styled overlay + live HLS preview binding, captioning screen, structured schedule event editor sending local timezone offset, English/zh-Hant dictionary + dynamic rewrite rules incl. common errors/statuses, persistent `localStorage` session fallback), vanilla JS and CSS, plus shared pure-JS HLS/DASH manifest parsers (`OCPreviewParse`: HLS `EXT-X-MEDIA` alternate renditions; DASH BaseURL/SegmentTemplate/Timeline/SegmentList/SegmentBase/multi-Period/DRM) and the two standalone preview pages with parsed details/segment/variant/period fallback (no external assets) | - |
 | `tests/ui_features_test.rs`, `tests/followup_test.rs`, `tests/followup2_test.rs`, `tests/preview_parse_test.js` | Integration coverage for program depth routes, encoders/streams, package variants/preview/materialization/artifact serving, preview pages, caption route, structured recurring schedules; follow-up coverage for weekday/time-window recurrence, per-variant materialization + source_file fallback, QR endpoint, caption upload/preview and extended protocol commands + persistence; final follow-up coverage for timezone recurrence, monthly weekday filters, all-ECC/version-40 QR + UTF-8 ECI, SCC + WebVTT metadata captions + live channel preview route, variant ladder transcode checks, structured schedule/package protocol commands and Node-run preview parser fixtures | - |
@@ -393,8 +393,10 @@ through to `route()`. `route()` itself stays JSON-only and reports asset paths a
    size limits). IO timeouts/resets mid-request simply close the connection.
 
 `serve(state, listener)` accepts connections sequentially and preserves `state` across them.
-Connections are handled one at a time on the calling thread; there are no worker threads, TLS,
-authentication, keep-alive, chunked bodies, or HTTP/2 in this slice.
+Connections are handled one at a time on the calling thread; there are no worker threads, TLS
+listeners, keep-alive, chunked bodies, or HTTP/2 in this slice. Optional token authentication
+(`require_api_token`) and server-side login sessions are implemented in `users.rs`/`http.rs`;
+TLS listeners remain a documented remaining gap.
 
 ### 5.4 Embedded Web GUI (`ui.rs` + `ui/`)
 
@@ -408,14 +410,17 @@ navigation align with the reference streaming service SPA structure in
 `cleanroom-spec/evidence/livestream-ui-screens.md` using own branding, visuals and generic
 screen/panel/field labels only.
 
-**Auth gate and routing.** The document starts on the brand-only Sign In view (`#/signin`). Sign In
-is a local gate (`admin` + any non-empty password) whose session is stored in `sessionStorage`
-under `ocstream.demo.session` and mirrored to `localStorage` (`ocstream.demo.session.persist`,
-8-hour expiry, cleared on `Log Out`) so a new tab opened directly on `/live/captions/...` restores
-the demo session and lands on the captioning screen; `Remember Me` keeps only the username for the
-tab. Signing in navigates to the intended pending `#/live/*` route (or `#/live/sources`);
-signed-out access to any `#/live/*` hash redirects to `#/signin` while retaining the pending route.
-`Log Out` clears both session stores. `applyRoute()` maps `ROUTES` to the seven screen sections and
+**Auth gate and routing.** The document starts on the brand-only Sign In view (`#/signin`).
+Sign In uses `POST /api/login` when the user store is non-empty (PBKDF2 verification, expiring
+server-side session token sent in the `token` header; 8 h or 7 days with Remember Me) and falls
+back to the local demo gate (`admin` + any non-empty password) while the store is empty. The
+signed-in session is kept in `sessionStorage` and mirrored to `localStorage` so a new tab opened
+directly on `/live/captions/...` restores the session and lands on the captioning screen;
+`Remember Me` extends the session expiry and remembers the account name. Signing in navigates to
+the intended pending `#/live/*` route (or `#/live/sources`); signed-out access to any `#/live/*`
+hash redirects to `#/signin` while retaining the pending route. `Log Out` calls `POST /api/logout`
+and clears both session stores; expired/rejected tokens trigger the same sign-out path.
+`applyRoute()` maps `ROUTES` to the seven screen sections and
 toggles `hidden`; `showScreen()` updates the active `.nav-link` and the document title. The
 `/live/captions/{machine}/{id}` pathname is mapped onto `#/live/captions/{machine}/{id}` on load.
 
@@ -436,7 +441,7 @@ group with `Workers`, `SNMP` and `Protocol Console` (opens the command console d
 | Settings | `/api/settings` (GET/POST) | Seven editable tabs: Network Configuration (interface/ports + reference port map), External Resources (draft list + asset Browse), Notifications, Thumbnails, Social Media Accounts (draft list), Audio Descriptions (draft list), Advanced (log level/debug, live SNMP, console/screen shortcuts). Save validates and posts the complete document; no demo-only behavior |
 | Schedule Channel Activation / Configure Channel Event | `/api/schedules` (GET/POST/DELETE) | Clickable month calendar with schedule markers and selected-day note, quick add form (channel/date/time/note), live `Scheduled Streams` list with Delete, and a functional Configure Channel Event dialog (channel, Start/End, Title, Schedule repeat, Weekdays, Event Time, Range) that validates ranges, sends structured recurrence fields and `tz_offset_minutes` derived from the browser timezone offset, and displays the offset label for non-UTC schedules |
 | Assets dialog | `/api/assets` (GET/POST/DELETE) | File input read with `FileReader.readAsDataURL`, base64 sent to POST, live asset list with sizes and per-item Remove; opened from the overflow menu, Programs → Browse and Settings → External Resources |
-| Change Password / About | session, live counts | Local password form (no password backend); About shows own product/version/service, runtime counts, license note and local documents |
+| Change Password / About | `/api/password`, `/api/session`, `/api/auth`, live counts | Server password change for stored accounts (verifies current password, stores fresh PBKDF2 hash, revokes all sessions and adopts the new token; explains the demo fallback when the user store is empty); About shows own product/version/service, runtime counts, live auth mode and session status, license note and local documents |
 | Command Protocol Console | `POST /api/command` | Sends the request envelope same-origin and displays the real reply frame/error envelope returned by `protocol.rs`; does not open a WebSocket from the browser |
 
 **Polling and safety.** `refreshAll()` polls the nine data routes every 1.5 s (`REFRESH_MS = 1500`,
@@ -625,13 +630,16 @@ Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
 ## 8. Clean-room invariants
 
 - All user-visible names start with OpenCapture; the executable is `ocstream` / `ocstream.exe`.
-- The only external crate is `serde_json`, which is used for JSON values and serialization.
+- Rust dependencies in `Cargo.lock` are `serde_json` plus `chrono`/`chrono-tz` (with their
+  transitive dependencies) for IANA timezone/DST math; every crate and license text is listed in
+  `THIRD_PARTY_NOTICES.md` and `licenses/rust/`.
 - No vendor endpoint, SDK, service name, MIB object number or binary is embedded.
 - The shared persistence role `OpenCapture Persistence Service` is a string identity constant
   only; this crate does not implement the persistence service.
 - The Web GUI (`ui/`) is handwritten HTML/CSS/JS with an own inline SVG logo and system font
-  stacks; it embeds no third-party assets, fonts, CDNs or vendor names and makes no external
-  network requests.
+  stacks; the only third-party browser code is the locally vendored hls.js/dash.js under
+  `ui/vendor/` (versions/licenses in `THIRD_PARTY_NOTICES.md`), served same-origin, with own
+  fallbacks; no external CDNs, fonts or network requests are made.
 - The output default endpoint is loopback (`127.0.0.1:9000`); SNMP uses documentation enterprise
   number `32473` as an explicitly replaceable placeholder.
 
@@ -707,3 +715,35 @@ Generated outputs and SNMP sections round-trip through `from_json` + `validate`.
 | `tests/followup_test.rs` | `recurrence_math_honors_weekdays_time_windows_month_end_and_legacy_schedules`, `tick_schedules_only_fires_on_matching_days_and_handles_windows_misses_and_ranges`, `per_variant_materialization_writes_serves_and_reports_status`, `qr_route_returns_standard_qr_matrix_and_svg_for_preview_urls`, `caption_upload_parses_webvtt_srt_inline_and_drives_preview`, `protocol_extended_commands_cover_encoders_variants_and_program_depth` | Weekday/time-window/month-end recurrence + tick edge cases; per-variant HLS/DASH/descriptor outputs, master playlist, nested serving, source_file ffmpeg error and placeholder fallback; QR matrix/SVG structure & validation; caption upload formats + preview cue source + protocol captions; all extended protocol commands with state-file persistence |
 | `tests/followup2_test.rs`, `tests/preview_parse_test.js`, `ui/preview-parse.js` | `recurrence_evaluates_windows_and_weekdays_in_local_timezone`, `tick_schedules_uses_timezone_offsets_for_windows_and_misses`, `monthly_recurrence_honors_weekday_filters_with_anchor_day`, `qr_http_and_protocol_cover_all_ecc_levels_large_payloads_and_utf8`, `captions_scc_vtt_metadata_and_live_channel_preview_route`, `variant_ladder_transcoding_and_protocol_package_schedule_commands`, `preview_parser_fixture_suite_runs_under_node` | Non-zero UTC offsets (+480, -300), overnight/missed windows, legacy UTC default and offset bounds; monthly anchor-day weekday filter with month-end clamping; QR ECC L/M/Q/H, UTF-8 ECI, version 40 and protocol QR; SCC CEA-608 import, WebVTT region/settings/voice metadata, live `/channels/{id}/live/index.m3u8` preview serving + `preview_available`/`preview_url`; per-variant ffmpeg ladder transcoding verified by ffprobe/decode/size with graceful skip without ffmpeg; structured schedule and package materialize/preview/QR protocol commands + state persistence; Node fixture assertions for HLS `EXT-X-MEDIA`/segments and DASH BaseURL/SegmentTemplate+SegmentTimeline/SegmentList/SegmentBase/multi-Period/ContentProtection, plus `node --check` on UI/preview scripts |
 | `src/qr.rs`, `src/captions.rs` | `encoder_round_trips_known_and_multi_version_payloads`, `all_ecc_levels_round_trip_and_choose_expected_versions`, `utf8_eci_header_is_emitted_for_non_ascii_payloads`, `alignment_patterns_and_high_versions_are_valid`, `format_bits_match_qr_spec_vectors`, `gf_and_rs_helpers_are_consistent`, `rejects_empty_and_emits_svg`; `parses_webvtt_with_header_note_tags_and_entities`, `parses_srt_indexes_and_comma_timestamps`, `parses_inline_lines_and_explicit_millisecond_cues`, `parses_json_cues_and_validates_errors`, `cue_json_round_trip_and_validation`, `webvtt_regions_settings_and_voice_are_preserved`, `parses_scc_with_basic_cea608_text_special_chars_and_backspace` | Independent QR decoder round-trip across ECC levels/versions, format BCH vectors, UTF-8 ECI capacity/header, capacity checks for version 40; WebVTT region/settings/voice, SCC CEA-608 decoding and JSON round-trip validation |
+
+## Final gap-fill round (2026-12-19)
+
+- **`src/users.rs` + `src/http.rs` auth**: `UserStore::verify_credentials` / `set_password`,
+  CSPRNG-backed salts and 32-byte opaque session tokens (`SessionStore`, SHA-256 hashed at rest,
+  8 h / 7 d expiry, runtime-only), `POST /api/login`, `POST /api/logout`, `POST /api/password`,
+  `GET /api/session`, `route_with_token`, header token injection in `route_http_with_headers`, and
+  `ApiAccess` enforcement for both static GUID tokens and session tokens when `require_api_token`
+  is enabled. `GET /api/auth` remains public and reports `users_configured` / `demo_fallback`.
+- **`src/store.rs` + HTTP/protocol schedules**: IANA `timezone` (chrono-tz) with DST gap/overlap
+  resolution, legacy fixed-offset fallback, `monthly_mode`/`ordinal`, anchor/derived month-day
+  semantics, and protocol aliases `Timezone` / `MonthlyMode` / `Ordinal`.
+- **`src/qr.rs`**: numeric / alphanumeric / byte mode selection with optimized bit packing,
+  capacity limits, mask selection tested against independent `qrcode` reference matrices and the
+  independent matrix decoder; `POST /api/qr` returns `mode`.
+- **`src/captions.rs`**: dump-style SCC parsing (pop-on/direct/roll-up, colors, extended chars),
+  SCC/WebVTT/SRT exporters, sanitized WebVTT STYLE subset and export routes; UI overlay applies the
+  sanitized style properties individually with XSS safety tests.
+- **`src/packages.rs`**: `probe_variant_media` (ffprobe resolution/profile/level/video+audio codec,
+  duration, segment bytes) feeds real `BANDWIDTH`/`RESOLUTION`/`CODECS` into `master.m3u8`.
+- **`ui/preview-parse.js` + `ui/preview.js` + vendored players**: XLink and EventStream/Event
+  parsing, HLS variant/audio/subtitle switching and DASH Representation selection through
+  `/ui/vendor/hls.min.js` and `/ui/vendor/dash.all.min.js`, with native/parser fallbacks and
+  fixtures in `tests/preview_parse_test.js`.
+- **`tests/final_pass_test.rs`**: final coverage for DST/monthly modes, auth/session/password/
+  role enforcement, caption export and QR modes, plus embedded vendor/UI contract checks.
+- **Licensing**: `THIRD_PARTY_NOTICES.md`, `licenses/hls.js/`, `licenses/dash.js/`,
+  `licenses/rust/`; `Cargo.toml` adds `chrono = "0.4"` and `chrono-tz = "0.10"`.
+- **Remaining gaps**: TLS listeners for the REST/guest WebSocket endpoints are not implemented
+  (plain loopback HTTP/WS only; outbound S3 push still rejects `https://` with a clear error);
+  vendored player playback/rendition switching is implemented and parser/UI-contract tested but not
+  exercised against a live browser/network stream in this test run.

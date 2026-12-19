@@ -1,0 +1,5 @@
+hls.js 1.7.5
+Source: npm package hls.js@1.7.5 (dist/hls.min.js)
+License: Apache-2.0 (see LICENSE)
+Bundled at ui/vendor/hls.min.js
+
