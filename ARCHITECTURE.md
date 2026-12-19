@@ -5,7 +5,7 @@
 OpenCapture Stream is the `stream` product of the OpenCapture suite. This crate (`ocstream`) is a
 self-contained initial product slice built only on the Rust standard library and `serde_json`.
 It provides an own-brand identity, a channel/worker model, pure configuration validation, a
-std-only HTTP/1.1 JSON control API, and a CLI.
+std-only HTTP/1.1 control API with an embedded Web GUI dashboard, and a CLI.
 
 Design boundaries for this slice:
 
@@ -27,8 +27,10 @@ Design boundaries for this slice:
 | `src/channel.rs` | State machine, worker flags, channel operations, in-memory manager, worker snapshot | `ChannelState`, `Workers`, `WorkerKind`, `Channel`, `ChannelManager`, `ChannelError` |
 | `src/outputs.rs` | S3-compatible push/deploy output config shape and pure validation | `S3OutputConfig`, `OutputMode`, `OutputConfigError` |
 | `src/snmp.rs` | SNMP agent config validation and configurable placeholder OID map | `SnmpAgentConfig`, `OidMap`, `SnmpConfigError`, `PLACEHOLDER_ENTERPRISE_BASE` |
-| `src/http.rs` | `AppState`, routing, HTTP/1.1 parser/writer, listener loop | `AppState`, `route()`, `serve()`, `handle_connection()` |
+| `src/http.rs` | `AppState`, routing, HTTP/1.1 parser/writer, listener loop | `AppState`, `route()`, `route_http()`, `HttpResponse`, `ResponseBody`, `serve()`, `handle_connection()` |
+| `src/ui.rs` | Embedded Web GUI assets (`include_str!`), content types, asset lookup | `UiAsset`, `INDEX_HTML`, `APP_JS`, `STYLE_CSS`, `INDEX`, `APP`, `STYLE`, `asset_for()` |
 | `src/main.rs` | CLI entry point | `version`, `serve <port>`, `gen-config <path>` |
+| `ui/index.html`, `ui/app.js`, `ui/style.css` | Handwritten control-room dashboard markup, vanilla JS and CSS (no external assets) | – |
 | `tests/cli.rs` | Binary-level CLI integration tests | – |
 
 Dependency graph (all arrows point from higher-level modules to lower-level ones):
@@ -37,12 +39,13 @@ Dependency graph (all arrows point from higher-level modules to lower-level ones
 main.rs ──> http.rs ──> channel.rs
    │           ├──────> identity.rs
    │           ├──────> outputs.rs
-   │           └──────> snmp.rs
+   │           ├──────> snmp.rs
+   │           └──────> ui.rs (embedded ui/* assets via include_str!)
    └──────────────────> identity.rs, outputs.rs, snmp.rs
 ```
 
-There is no I/O in `identity`, `channel`, `outputs` or `snmp`; file and socket I/O live only in
-`main.rs` and `http.rs`.
+There is no runtime I/O in `identity`, `channel`, `outputs`, `snmp` or `ui`; `ui.rs` only embeds
+static text at compile time. File and socket I/O live only in `main.rs` and `http.rs`.
 
 ## 3. Identity (LV-ID-01, LV-SVC-01)
 
@@ -126,7 +129,10 @@ ids produce `ChannelError::NotFound(id)`. `workers_json` emits one row per chann
 - `oids: OidMap` (`Default`: clean-room placeholder).
 
 `route()` is a pure function over `(&mut AppState, method, path, body)` returning
-`(status, serde_json::Value)`, which makes every route testable without sockets.
+`(status, serde_json::Value)` for the JSON API, which makes every JSON route testable without
+sockets. `route_http()` is the full router used by `handle_connection()`: it resolves the embedded
+GUI asset paths first and otherwise delegates to `route()`, returning an `HttpResponse` whose body
+is either `ResponseBody::Json(Value)` or `ResponseBody::Asset(UiAsset)`.
 
 ### 5.2 Routing table and status mapping
 
@@ -139,12 +145,19 @@ ids produce `ChannelError::NotFound(id)`. `workers_json` emits one row per chann
 | `POST /api/channels/{id}/start\|stop\|complete` | Parse u32 id; apply matching manager operation; return `{"ok":true,"state":...,"channel":...}` | 200; 400 bad id; 404 missing channel; 409 illegal transition |
 | `GET /api/workers` | `ChannelManager::workers_json()` | 200 |
 | `GET /api/outputs/config` | `{"outputs": state.outputs.to_json()}` | 200 |
+| `GET /api/snmp` | `{"snmp","snmp_oids","valid","error"}` from `AppState` with combined validation | 200 |
+| `GET /` (and `/index.html`) | Embedded `ui/index.html` (`text/html; charset=utf-8`) via `route_http()` | 200 |
+| `GET /ui/app.js` | Embedded `ui/app.js` (`text/javascript; charset=utf-8`) via `route_http()` | 200 |
+| `GET /ui/style.css` | Embedded `ui/style.css` (`text/css; charset=utf-8`) via `route_http()` | 200 |
 | Unknown path/action | `{"error":"not found"}` | 404 |
-| Known path, wrong method | `{"error":"method not allowed"}` | 405 |
+| Known path, wrong method (JSON or asset route) | `{"error":"method not allowed"}` | 405 |
 
-Path matching strips the query string, trims leading/trailing `/`, and compares segments. Channel
-names and sources are trimmed and required to be non-empty; the manager is the single validation
-point. Action routes ignore any body.
+Path matching strips the query string and trims leading/trailing `/`. For JSON routes it then
+splits segments and compares them; channel names and sources are trimmed and required to be
+non-empty, with the manager as the single validation point. Action routes ignore any body. Asset
+lookup in `route_http()` normalizes the root path to an empty segment list so `[]`, `["index.html"]`,
+`["ui","app.js"]` and `["ui","style.css"]` map to the three embedded assets; everything else falls
+through to `route()`. `route()` itself stays JSON-only and reports asset paths as 404.
 
 ### 5.3 Request parsing and response writing
 
@@ -162,18 +175,34 @@ point. Action routes ignore any body.
    - take any body bytes already buffered after the header terminator, truncate to
      `Content-Length` (one request per connection), and `read_exact` the remainder if needed;
    - require UTF-8 body and headers, then return `Request { method, target, body }`.
-3. Call `route(state, &request.method, &request.target, &request.body)`.
-4. Serialize the JSON value and write:
+3. Call `route_http(state, &request.method, &request.target, &request.body)`.
+4. Write the response:
+   - JSON bodies are serialized and sent as:
 
-   ```http
-   HTTP/1.1 <status> <reason>\r\n
-   Content-Type: application/json; charset=utf-8\r\n
-   Content-Length: <body byte length>\r\n
-   Cache-Control: no-store\r\n
-   Connection: close\r\n
-   \r\n
-   <JSON body>
-   ```
+     ```http
+     HTTP/1.1 <status> <reason>\r\n
+     Content-Type: application/json; charset=utf-8\r\n
+     Content-Length: <body byte length>\r\n
+     Cache-Control: no-store\r\n
+     Connection: close\r\n
+     \r\n
+     <JSON body>
+     ```
+
+   - Embedded GUI assets are sent as:
+
+     ```http
+     HTTP/1.1 200 OK\r\n
+     Content-Type: <asset content type>\r\n
+     Content-Length: <body byte length>\r\n
+     Cache-Control: no-cache\r\n
+     X-Content-Type-Options: nosniff\r\n
+     Referrer-Policy: no-referrer\r\n
+     Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n
+     Connection: close\r\n
+     \r\n
+     <asset body>
+     ```
 
 5. Map parse failures to JSON error responses (400 for malformed/incomplete requests, 413 for
    size limits). IO timeouts/resets mid-request simply close the connection.
@@ -181,6 +210,33 @@ point. Action routes ignore any body.
 `serve(state, listener)` accepts connections sequentially and preserves `state` across them.
 Connections are handled one at a time on the calling thread; there are no worker threads, TLS,
 authentication, keep-alive, chunked bodies, or HTTP/2 in this slice.
+
+### 5.4 Embedded Web GUI (`ui.rs` + `ui/`)
+
+`ui.rs` embeds `ui/index.html`, `ui/app.js` and `ui/style.css` with `include_str!` as `UiAsset`
+values (`path`, `content_type`, `body`). The browser loads `GET /`, then `/ui/style.css` and
+`/ui/app.js`; the script performs same-origin `fetch` calls only (`/health`, `/api/version`,
+`/api/channels`, `/api/workers`, `/api/outputs/config`, `/api/snmp`) and never contacts an external
+origin.
+
+| Panel | Data source | Notes |
+|---|---|---|
+| Header | `/health`, `/api/version`, `/api/workers` | Own product/service/version; live worker count `active / total`; tally lit while any worker runs; connection indicator |
+| Channels | `/api/channels`, `POST /api/channels`, `POST /api/channels/{id}/{action}` | State badge, Program/Encode/Preview chips, New channel form, Start/Stop/Complete enabled only for the legal next action |
+| Workers | `/api/workers` | Active / idle / total counts and grouped rows per channel |
+| Outputs | `/api/outputs/config` | Mode, bucket, endpoint, access key; secret is reported only as configured/hidden; client-side validation mirrors `outputs.rs` rules |
+| SNMP | `/api/snmp` | Agent state, community, trap destination, enterprise base, OID count, `valid`/`error`; a 404 shows the route-absent message |
+| Command protocol console | client-side snapshot | Simulates `protocol.rs` replies for the documented commands from the latest channel snapshot; never opens a WebSocket and labels mutating commands as not applied |
+
+The dashboard polls the four data routes every 1.5 s (1500 ms timer, paused while hidden). Each
+panel has a content signature so unchanged responses do not touch the DOM; form fields and the
+console output therefore survive refreshes. Dynamic text is only inserted via `textContent` /
+text nodes (no `innerHTML`). Mutations briefly mark the channel busy, call the REST endpoint, toast
+the outcome (including server error text), and trigger a refresh.
+
+`ui::tests` prove the asset table mapping and that none of the three assets reference external
+URLs, fonts, CDNs or `WebSocket`/`XMLHttpRequest`; `http.rs` tests cover `route_http()` and the real
+TCP response headers/bodies.
 
 ## 6. Configuration models
 
@@ -244,6 +300,9 @@ file. Generated outputs and SNMP sections round-trip through `from_json` + `vali
 - No vendor endpoint, SDK, service name, MIB object number or binary is embedded.
 - The shared persistence role `OpenCapture Persistence Service` is a string identity constant
   only; this crate does not implement the persistence service.
+- The Web GUI (`ui/`) is handwritten HTML/CSS/JS with an own inline SVG logo and system font
+  stacks; it embeds no third-party assets, fonts, CDNs or vendor names and makes no external
+  network requests.
 - The output default endpoint is loopback (`127.0.0.1:9000`); SNMP uses documentation enterprise
   number `32473` as an explicitly replaceable placeholder.
 
@@ -276,5 +335,9 @@ file. Generated outputs and SNMP sections round-trip through `from_json` + `vali
 | `src/snmp.rs` | `numeric_oid_syntax` | Dotted numeric OID grammar |
 | `src/http.rs` | `route_covers_health_version_channels_workers_outputs_and_errors` | Every route, JSON shapes, creation validation, full lifecycle, 400/404/405/409 outcomes |
 | `src/http.rs` | `tcp_listener_round_trip_parses_content_length_and_routes_json` | Real `TcpListener` round-trips: GET, split Content-Length POST body, Content-Length 0 action, state persistence, 400 malformed/413 oversized Content-Length, response headers/Content-Length |
+| `src/http.rs` | `web_gui_routes_and_snmp_route_are_served` | `route_http()` serves `/`, `/ui/app.js`, `/ui/style.css` as 200 assets with expected content types and markers, ignores query strings, returns 405 on non-GET and 404 on unknown asset paths, keeps JSON routes working, and `GET /api/snmp` reports valid/invalid config |
+| `src/http.rs` | `tcp_listener_serves_web_gui_assets_with_correct_headers` | Real `TcpListener` round-trip for the three GUI assets: status 200, HTML/JS/CSS content types, `Content-Length`, `Connection: close`, `nosniff`, CSP header and exact embedded bodies; `POST /` returns JSON 405 |
+| `src/ui.rs` | `asset_table_maps_documented_paths_only` | `asset_for()` maps only `/`, `/index.html`, `/ui/app.js`, `/ui/style.css`; assets are non-empty with expected content types |
+| `src/ui.rs` | `assets_are_self_contained_and_own_branded` | Index contains own product name, SVG logo and asset links; no external URLs/fonts/CDNs/`@import`; vanilla same-origin `fetch`, 1500 ms polling, no `WebSocket`/`XMLHttpRequest` |
 | `tests/cli.rs` | `cli_version_reports_own_version_and_usage_errors` | Binary version output, `--version`, usage exit code 64 |
 | `tests/cli.rs` | `cli_gen_config_writes_valid_config_document` | Binary writes valid JSON config whose product/outputs/SNMP/OID sections validate |

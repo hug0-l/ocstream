@@ -13,6 +13,10 @@
 //! | POST   | `/api/channels/{id}/complete` | `Pending -> Complete`, exit encode |
 //! | GET    | `/api/workers` | per-channel worker snapshot |
 //! | GET    | `/api/outputs/config` | current S3 push/deploy output configuration |
+//! | GET    | `/api/snmp` | current SNMP agent + OID map configuration and validation |
+//! | GET    | `/` | embedded Web GUI (`text/html`) |
+//! | GET    | `/ui/app.js` | embedded Web GUI script (`text/javascript`) |
+//! | GET    | `/ui/style.css` | embedded Web GUI stylesheet (`text/css`) |
 //!
 //! The server is intentionally dependency-free beyond `serde_json`: one request
 //! per connection, `Content-Length` bodies only, bounded header/body sizes and
@@ -28,6 +32,7 @@ use crate::channel::{ChannelError, ChannelManager};
 use crate::identity;
 use crate::outputs::S3OutputConfig;
 use crate::snmp::{OidMap, SnmpAgentConfig};
+use crate::ui::{self, UiAsset};
 
 /// Read timeout applied to accepted connections.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,11 +70,13 @@ impl AppState {
     }
 }
 
-/// Route one request and return `(HTTP status, JSON body)`.
+/// Route one JSON API request and return `(HTTP status, JSON body)`.
 ///
 /// `path` may include a query string; it is ignored for matching. Request method
 /// matching is ASCII case-insensitive for direct callers, while the HTTP parser
-/// accepts standard uppercase tokens.
+/// accepts standard uppercase tokens. Static Web GUI routes (`/`, `/ui/app.js`,
+/// `/ui/style.css`) are served by [`route_http`]; this function only produces
+/// JSON and reports them as `404`.
 pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16, Value) {
     let path_only = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path_only.trim_matches('/').split('/').collect();
@@ -100,6 +107,7 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
         ("GET", ["api", "outputs", "config"]) => {
             (200, json!({ "outputs": state.outputs.to_json() }))
         }
+        ("GET", ["api", "snmp"]) => (200, snmp_json(state)),
         _ => {
             if known_path(parts.as_slice()) {
                 (405, json!({ "error": "method not allowed" }))
@@ -118,12 +126,79 @@ fn known_path(parts: &[&str]) -> bool {
             | ["api", "channels"]
             | ["api", "workers"]
             | ["api", "outputs", "config"]
+            | ["api", "snmp"]
     ) || matches!(
         parts,
         ["api", "channels", id, action]
             if id.parse::<u32>().is_ok()
                 && matches!(*action, "start" | "stop" | "complete")
     )
+}
+
+/// Current SNMP agent + OID map configuration with a combined validation verdict.
+fn snmp_json(state: &AppState) -> Value {
+    let error = state
+        .snmp
+        .validate()
+        .err()
+        .map(|err| err.to_string())
+        .or_else(|| state.oids.validate().err().map(|err| err.to_string()));
+    json!({
+        "snmp": state.snmp.to_json(),
+        "snmp_oids": state.oids.to_json(),
+        "valid": error.is_none(),
+        "error": error,
+    })
+}
+
+/// Body of one response produced by [`route_http`]: either JSON or an embedded
+/// Web GUI asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseBody {
+    Json(Value),
+    Asset(UiAsset),
+}
+
+/// Complete logical response for one request, before wire formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: ResponseBody,
+}
+
+impl HttpResponse {
+    fn json(status: u16, value: Value) -> Self {
+        Self {
+            status,
+            body: ResponseBody::Json(value),
+        }
+    }
+}
+
+/// Full HTTP router: serves the embedded Web GUI on `GET /`, `GET /ui/app.js`
+/// and `GET /ui/style.css`, and delegates every other path to [`route`].
+///
+/// Non-GET requests to an asset path return `405` with a JSON error body, like
+/// any other known route called with the wrong method.
+pub fn route_http(state: &mut AppState, method: &str, path: &str, body: &str) -> HttpResponse {
+    let path_only = path.split('?').next().unwrap_or(path);
+    let trimmed = path_only.trim_matches('/');
+    let parts: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    if let Some(asset) = ui::asset_for(parts.as_slice()) {
+        if method.eq_ignore_ascii_case("GET") {
+            return HttpResponse {
+                status: 200,
+                body: ResponseBody::Asset(asset),
+            };
+        }
+        return HttpResponse::json(405, json!({ "error": "method not allowed" }));
+    }
+    let (status, value) = route(state, method, path, body);
+    HttpResponse::json(status, value)
 }
 
 fn create_channel(state: &mut AppState, body: &str) -> (u16, Value) {
@@ -240,8 +315,8 @@ pub fn handle_connection(mut stream: TcpStream, state: &mut AppState) {
 
     match read_request(&mut stream) {
         Ok(request) => {
-            let (status, body) = route(state, &request.method, &request.target, &request.body);
-            let _ = write_json_response(&mut stream, status, &body);
+            let response = route_http(state, &request.method, &request.target, &request.body);
+            let _ = write_http_response(&mut stream, &response);
         }
         Err(RequestError::TooLarge(message)) => {
             let _ = write_json_response(&mut stream, 413, &json!({ "error": message }));
@@ -410,6 +485,29 @@ fn reason_phrase(status: u16) -> &'static str {
         500 => "Internal Server Error",
         _ => "Unknown",
     }
+}
+
+fn write_http_response(stream: &mut TcpStream, response: &HttpResponse) -> io::Result<()> {
+    match &response.body {
+        ResponseBody::Json(value) => write_json_response(stream, response.status, value),
+        ResponseBody::Asset(asset) => write_asset_response(stream, response.status, asset),
+    }
+}
+
+/// Content-Security-Policy for the embedded GUI: same-origin assets and API
+/// calls only, no inline script/style and no framing.
+const UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+fn write_asset_response(stream: &mut TcpStream, status: u16, asset: &UiAsset) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {UI_CSP}\r\nConnection: close\r\n\r\n",
+        reason_phrase(status),
+        asset.content_type,
+        asset.body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(asset.body.as_bytes())?;
+    stream.flush()
 }
 
 fn write_json_response(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
@@ -807,5 +905,231 @@ mod tests {
         assert_eq!(channel.name, "TCP Studio");
         assert_eq!(channel.state, ChannelState::Recording);
         assert!(channel.workers.all());
+    }
+
+    #[test]
+    fn web_gui_routes_and_snmp_route_are_served() {
+        let mut state = AppState::new();
+
+        // GET / -> embedded HTML dashboard.
+        let response = route_http(&mut state, "GET", "/", "");
+        assert_eq!(response.status, 200);
+        match &response.body {
+            ResponseBody::Asset(asset) => {
+                assert_eq!(asset.path, "/");
+                assert!(asset.content_type.starts_with("text/html"));
+                assert!(asset.body.contains("OpenCapture Stream"));
+                assert!(asset.body.contains("/ui/app.js"));
+                assert!(asset.body.contains("/ui/style.css"));
+            }
+            other => panic!("expected HTML asset, got {other:?}"),
+        }
+
+        // Query strings are ignored for asset routing too.
+        let response = route_http(&mut state, "GET", "/?tab=channels", "");
+        assert_eq!(response.status, 200);
+        assert!(matches!(response.body, ResponseBody::Asset(asset) if asset.path == "/"));
+
+        // GET /ui/app.js -> embedded script.
+        let response = route_http(&mut state, "GET", "/ui/app.js", "");
+        assert_eq!(response.status, 200);
+        match &response.body {
+            ResponseBody::Asset(asset) => {
+                assert_eq!(asset.path, "/ui/app.js");
+                assert!(asset.content_type.starts_with("text/javascript"));
+                assert!(asset.body.contains("fetch("));
+                assert!(asset.body.contains("/api/channels"));
+                assert!(asset.body.contains("/api/workers"));
+                assert!(asset.body.contains("/api/outputs/config"));
+                assert!(asset.body.contains("/api/snmp"));
+            }
+            other => panic!("expected JS asset, got {other:?}"),
+        }
+
+        // GET /ui/style.css -> embedded stylesheet.
+        let response = route_http(&mut state, "GET", "/ui/style.css?v=1", "");
+        assert_eq!(response.status, 200);
+        match &response.body {
+            ResponseBody::Asset(asset) => {
+                assert_eq!(asset.path, "/ui/style.css");
+                assert!(asset.content_type.starts_with("text/css"));
+                assert!(asset.body.contains(".panel"));
+            }
+            other => panic!("expected CSS asset, got {other:?}"),
+        }
+
+        // Non-GET on an asset path is 405 JSON, like any other known route.
+        for method in ["POST", "PUT", "DELETE"] {
+            for path in ["/", "/ui/app.js", "/ui/style.css"] {
+                let response = route_http(&mut state, method, path, "");
+                assert_eq!(response.status, 405, "{method} {path}");
+                assert!(matches!(
+                    &response.body,
+                    ResponseBody::Json(value) if value["error"] == "method not allowed"
+                ));
+            }
+        }
+
+        // Unknown asset paths stay 404 JSON.
+        for path in ["/ui/missing.js", "/ui/", "/favicon.ico", "/index.htm"] {
+            let response = route_http(&mut state, "GET", path, "");
+            assert_eq!(response.status, 404, "GET {path}");
+            assert!(matches!(
+                &response.body,
+                ResponseBody::Json(value) if value["error"] == "not found"
+            ));
+        }
+
+        // JSON API routes flow through route_http unchanged.
+        let response = route_http(&mut state, "GET", "/api/version", "");
+        assert_eq!(response.status, 200);
+        assert!(matches!(
+            &response.body,
+            ResponseBody::Json(value) if value["id"] == "stream"
+        ));
+        let response = route_http(
+            &mut state,
+            "POST",
+            "/api/channels",
+            r#"{"name":"GUI Studio","source":"sdi://7"}"#,
+        );
+        assert_eq!(response.status, 201);
+        let response = route_http(&mut state, "GET", "/api/channels", "");
+        assert!(matches!(
+            &response.body,
+            ResponseBody::Json(value) if value["channels"][0]["name"] == "GUI Studio"
+        ));
+
+        // GET /api/snmp reflects AppState defaults and validates.
+        let (status, value) = route(&mut state, "GET", "/api/snmp", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["snmp"]["enabled"], false);
+        assert_eq!(value["snmp"]["community"], "opencapture");
+        assert_eq!(value["snmp"]["trap_destination"], "");
+        assert_eq!(
+            value["snmp_oids"]["enterprise_base"],
+            crate::snmp::PLACEHOLDER_ENTERPRISE_BASE
+        );
+        assert_eq!(value["snmp_oids"]["objects"].as_object().unwrap().len(), 6);
+        assert_eq!(value["valid"], true);
+        assert!(value["error"].is_null());
+
+        // Invalid SNMP state is surfaced with valid=false and an error string.
+        state.snmp.enabled = true;
+        state.snmp.community = "bad community".into();
+        let (status, value) = route(&mut state, "GET", "/api/snmp?probe=1", "");
+        assert_eq!(status, 200);
+        assert_eq!(value["valid"], false);
+        assert!(value["error"].as_str().unwrap().contains("community"));
+
+        // Known route, wrong method -> 405 JSON.
+        let (status, value) = route(&mut state, "POST", "/api/snmp", "");
+        assert_eq!(status, 405);
+        assert_eq!(value["error"], "method not allowed");
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn get_asset(addr: SocketAddr, target: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let raw = send_raw(addr, &[request.as_bytes()]);
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response has header terminator");
+        let head = std::str::from_utf8(&raw[..split]).expect("response headers are UTF-8");
+        let mut lines = head.split("\r\n");
+        let status: u16 = lines
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status code");
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| {
+                line.split_once(':').map(|(name, value)| {
+                    (name.trim().to_ascii_lowercase(), value.trim().to_string())
+                })
+            })
+            .collect();
+        (status, headers, raw[split + 4..].to_vec())
+    }
+
+    #[test]
+    fn tcp_listener_serves_web_gui_assets_with_correct_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut state = AppState::new();
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().expect("accept connection");
+                handle_connection(stream, &mut state);
+            }
+        });
+
+        // 1. Dashboard document.
+        let (status, headers, body) = get_asset(addr, "/");
+        assert_eq!(status, 200);
+        assert!(header(&headers, "content-type")
+            .unwrap()
+            .starts_with("text/html"));
+        assert_eq!(header(&headers, "connection"), Some("close"));
+        assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+        assert!(header(&headers, "content-security-policy")
+            .unwrap()
+            .contains("default-src 'none'"));
+        assert_eq!(
+            header(&headers, "content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            body.len()
+        );
+        assert_eq!(body, crate::ui::INDEX_HTML.as_bytes());
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("OpenCapture Stream"));
+
+        // 2. Script.
+        let (status, headers, body) = get_asset(addr, "/ui/app.js");
+        assert_eq!(status, 200);
+        assert!(header(&headers, "content-type")
+            .unwrap()
+            .starts_with("text/javascript"));
+        assert_eq!(
+            header(&headers, "content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            body.len()
+        );
+        assert_eq!(body, crate::ui::APP_JS.as_bytes());
+
+        // 3. Stylesheet.
+        let (status, headers, body) = get_asset(addr, "/ui/style.css");
+        assert_eq!(status, 200);
+        assert!(header(&headers, "content-type")
+            .unwrap()
+            .starts_with("text/css"));
+        assert_eq!(body, crate::ui::STYLE_CSS.as_bytes());
+
+        // 4. Wrong method on an asset path is a JSON 405 over real TCP too.
+        let raw = send_raw(
+            addr,
+            &[b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+        );
+        let (status, value) = parse_response(&raw);
+        assert_eq!(status, 405);
+        assert_eq!(value["error"], "method not allowed");
+
+        server.join().expect("server thread joins");
     }
 }

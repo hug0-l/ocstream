@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="OpenCapture Stream control room: channels, workers, outputs, SNMP and the command protocol envelope.">
+  <title>OpenCapture Stream · Control Room</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to dashboard</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 48 48" role="img" aria-label="OpenCapture Stream logo">
+        <defs>
+          <linearGradient id="oc-mark-warm" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ffbe63"/>
+            <stop offset="1" stop-color="#ff4b3e"/>
+          </linearGradient>
+        </defs>
+        <rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="#0d141f" stroke="#243349" stroke-width="1.5"/>
+        <circle cx="24" cy="24" r="5.2" fill="url(#oc-mark-warm)"/>
+        <path d="M15.2 15.2a12.4 12.4 0 0 0 0 17.6" fill="none" stroke="url(#oc-mark-warm)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M32.8 15.2a12.4 12.4 0 0 1 0 17.6" fill="none" stroke="url(#oc-mark-warm)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M10.4 10.4a19.2 19.2 0 0 0 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+        <path d="M37.6 10.4a19.2 19.2 0 0 1 0 27.2" fill="none" stroke="#5aa9ff" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+      </svg>
+      <div class="brand-text">
+        <h1>OpenCapture <span>Stream</span></h1>
+        <p class="service" id="service-name">OpenCapture Stream Service</p>
+      </div>
+      <span class="version-pill" id="version-pill" title="Product version">v0.1.0</span>
+    </div>
+
+    <div class="topbar-right">
+      <div class="tally" id="tally" title="Lights up while at least one worker is running">
+        <span class="tally-dot" aria-hidden="true"></span>
+        <span id="tally-label">IDLE</span>
+      </div>
+      <div class="header-stat">
+        <span class="label">Live workers</span>
+        <span class="value"><strong id="worker-count">0</strong><small> / <span id="worker-total">0</span></small></span>
+      </div>
+      <div class="conn" id="conn" role="status" aria-live="polite">
+        <span class="conn-dot" aria-hidden="true"></span>
+        <span id="conn-label">Connecting…</span>
+      </div>
+      <button class="btn btn-ghost" id="refresh-button" type="button" title="Poll every API route now">Refresh</button>
+    </div>
+  </header>
+
+  <main class="dashboard" id="main">
+    <!-- Channels -->
+    <section class="panel panel-channels" aria-labelledby="channels-title">
+      <header class="panel-head">
+        <div>
+          <p class="panel-kicker">01 · Routing</p>
+          <h2 id="channels-title">Channels</h2>
+        </div>
+        <div class="panel-meta">
+          <span class="pill" id="channel-count">0 channels</span>
+          <span class="pill pill-quiet" id="last-updated" title="Last successful API poll">Updated —</span>
+        </div>
+      </header>
+
+      <form class="new-channel" id="channel-form" autocomplete="off" novalidate>
+        <div class="field">
+          <label for="channel-name">Channel name</label>
+          <input id="channel-name" name="name" type="text" placeholder="Studio A" maxlength="120" required>
+        </div>
+        <div class="field">
+          <label for="channel-source">Source</label>
+          <input id="channel-source" name="source" type="text" placeholder="sdi://1" maxlength="200" required>
+        </div>
+        <button class="btn btn-primary" type="submit" id="channel-submit">Create channel</button>
+        <p class="form-msg" id="channel-form-msg" role="status" aria-live="polite"></p>
+      </form>
+
+      <div class="table-wrap">
+        <table class="channel-table">
+          <colgroup>
+            <col class="col-id">
+            <col class="col-name">
+            <col class="col-source">
+            <col class="col-state">
+            <col class="col-workers">
+            <col class="col-actions">
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col" class="col-id">ID</th>
+              <th scope="col">Name</th>
+              <th scope="col">Source</th>
+              <th scope="col">State</th>
+              <th scope="col">Workers</th>
+              <th scope="col" class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="channel-rows">
+            <tr class="empty-row"><td colspan="6">Loading channels…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Workers -->
+    <section class="panel panel-workers" aria-labelledby="workers-title">
+      <header class="panel-head">
+        <div>
+          <p class="panel-kicker">02 · Processes</p>
+          <h2 id="workers-title">Workers</h2>
+        </div>
+        <div class="panel-meta">
+          <span class="pill" id="workers-pill">0 active / 0 total</span>
+        </div>
+      </header>
+
+      <div class="worker-summary" id="worker-summary">
+        <div class="stat-box active"><span>Active</span><strong id="workers-active">0</strong></div>
+        <div class="stat-box idle"><span>Idle</span><strong id="workers-idle">0</strong></div>
+        <div class="stat-box total"><span>Slots</span><strong id="workers-total">0</strong></div>
+      </div>
+
+      <ul class="worker-list" id="worker-list" aria-label="Worker rows per channel"></ul>
+      <div class="empty" id="worker-empty" hidden>
+        <strong>No worker slots yet</strong>
+        Every channel owns three slots — Program, Encode and Preview — shown here as soon as a channel exists.
+      </div>
+    </section>
+
+    <!-- Outputs -->
+    <section class="panel panel-outputs" aria-labelledby="outputs-title">
+      <header class="panel-head">
+        <div>
+          <p class="panel-kicker">03 · Delivery</p>
+          <h2 id="outputs-title">Outputs</h2>
+        </div>
+        <div class="panel-meta">
+          <span class="pill" id="outputs-pill">Loading…</span>
+        </div>
+      </header>
+
+      <dl class="kv" id="outputs-kv"></dl>
+      <p class="status-line" id="outputs-note">Loading output configuration…</p>
+      <noscript><p class="status-line bad">JavaScript is required to load the configuration panels.</p></noscript>
+    </section>
+
+    <!-- SNMP -->
+    <section class="panel panel-snmp" aria-labelledby="snmp-title">
+      <header class="panel-head">
+        <div>
+          <p class="panel-kicker">04 · Telemetry</p>
+          <h2 id="snmp-title">SNMP</h2>
+        </div>
+        <div class="panel-meta">
+          <span class="pill" id="snmp-pill">Loading…</span>
+        </div>
+      </header>
+
+      <dl class="kv" id="snmp-kv"></dl>
+      <p class="status-line" id="snmp-note">Loading SNMP configuration…</p>
+    </section>
+
+    <!-- Command protocol console -->
+    <section class="panel panel-console" aria-labelledby="console-title">
+      <header class="panel-head">
+        <div>
+          <p class="panel-kicker">05 · Protocol</p>
+          <h2 id="console-title">Command protocol console</h2>
+        </div>
+        <div class="panel-meta">
+          <span class="pill pill-warn">Client-side simulation</span>
+        </div>
+      </header>
+
+      <p class="panel-sub">
+        Envelope: request <code>{"command","data","context"?,"identifier"}</code> → reply
+        <code>{"command","identifier","data"}</code>; errors use <code>data: {"Description":"…"}</code>.
+        The WebSocket transport is not attached to this server yet, so this console never opens a socket:
+        it shows the envelope shape using the same command rules and the channel snapshot fetched over REST.
+      </p>
+
+      <div class="command-presets" id="command-presets" role="group" aria-label="Command presets"></div>
+
+      <form class="console-form" id="console-form" autocomplete="off" novalidate>
+        <div class="field field-cmd">
+          <label for="console-command">Command</label>
+          <input id="console-command" list="command-list" value="GetLiveStreamVersion" spellcheck="false" required>
+        </div>
+        <div class="field field-ident">
+          <label for="console-identifier">Identifier <span class="label-hint">(JSON or text)</span></label>
+          <input id="console-identifier" value="ui-demo-1" spellcheck="false">
+        </div>
+        <div class="field field-data">
+          <label for="console-data">Data (JSON)</label>
+          <textarea id="console-data" rows="3" spellcheck="false">{}</textarea>
+        </div>
+        <button class="btn btn-primary" type="submit">Simulate reply</button>
+      </form>
+
+      <datalist id="command-list"></datalist>
+      <p class="form-msg" id="console-msg" role="status" aria-live="polite"></p>
+
+      <div class="console-out">
+        <div class="frame-block">
+          <h3>Request frame</h3>
+          <pre id="console-request" tabindex="0" aria-label="Request envelope">—</pre>
+        </div>
+        <div class="frame-block reply-block">
+          <h3>Reply frame</h3>
+          <pre id="console-reply" tabindex="0" aria-label="Simulated reply envelope">—</pre>
+        </div>
+      </div>
+      <p class="console-hint" id="console-hint"></p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>OpenCapture Stream · broadcast control room</span>
+    <span>Auto-refresh every 1.5 s · same-origin REST only · no external requests</span>
+  </footer>
+
+  <div class="toasts" id="toast-region" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>
