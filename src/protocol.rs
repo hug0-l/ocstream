@@ -5,11 +5,13 @@
 //! `SubscribeChannels`, `SyncAndGetChannel`, `RequestChannelPreview`,
 //! `GetLiveStreamVersion`).  Envelope (evidence): request
 //! `{command, data, context?, identifier}`; reply `{command, identifier, data}`.
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
+use crate::captions::{self, CaptionCue};
 use crate::channel::{ChannelDetails, ChannelUpdate};
+use crate::encoders::{self, Encoder, EncoderStream, StreamPatch};
 use crate::http::AppState;
-use crate::packages::{self, PackageType, PackageUpdate};
+use crate::packages::{self, PackageType, PackageUpdate, VariantUpdate};
 use crate::store::{self, ProgramPatch, ScheduledChannel, SourcePatch};
 
 /// Deterministic own user id (not a vendor value).
@@ -149,9 +151,1702 @@ fn optional_data_bool(data: &Value, keys: &[&str]) -> Result<Option<bool>, Strin
     Ok(None)
 }
 
+fn pick_value<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| data.get(*key))
+}
+
+fn data_u32(data: &Value, keys: &[&str]) -> Option<u32> {
+    pick_value(data, keys).and_then(|value| {
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<u32>().ok()))
+    })
+}
+
+fn data_usize(data: &Value, keys: &[&str]) -> Option<usize> {
+    pick_value(data, keys).and_then(|value| {
+        value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<usize>().ok()))
+    })
+}
+
+fn encoder_ref(data: &Value) -> Option<u32> {
+    data_u32(
+        data,
+        &["EncoderId", "encoder_id", "Encoder", "encoder", "value", "Id", "id"],
+    )
+}
+
+fn stream_ref(data: &Value) -> Option<u32> {
+    data_u32(
+        data,
+        &["StreamId", "stream_id", "Stream", "stream", "value", "Id", "id"],
+    )
+}
+
+fn variant_ref(data: &Value) -> Option<u32> {
+    data_u32(
+        data,
+        &["VariantId", "variant_id", "Variant", "variant", "value", "Id", "id"],
+    )
+}
+
+fn program_ref(data: &Value) -> Option<u32> {
+    data_u32(
+        data,
+        &["ProgramId", "program_id", "Program", "program", "value", "Id", "id"],
+    )
+}
+
+fn rendition_ref(data: &Value) -> Option<usize> {
+    data_usize(
+        data,
+        &["RenditionIndex", "rendition_index", "Rendition", "rendition", "Index", "index"],
+    )
+}
+
+fn segment_ref(data: &Value) -> Option<usize> {
+    data_usize(
+        data,
+        &["SegmentIndex", "segment_index", "Segment", "segment", "Index", "index"],
+    )
+}
+
+fn material_ref(data: &Value) -> Option<usize> {
+    data_usize(
+        data,
+        &["MaterialIndex", "material_index", "Material", "material", "Index", "index"],
+    )
+}
+
+/* ---------- Extended protocol helpers: captions / encoders / variants / program depth ---------- */
+
+fn default_condition() -> Value {
+    json!({ "type": "manual", "value": "", "offset_ms": 0 })
+}
+
+fn default_segment(name: &str) -> Value {
+    json!({
+        "name": name,
+        "start_condition": default_condition(),
+        "end_condition": default_condition(),
+        "materials": [],
+    })
+}
+
+fn structured_segment(value: &Value, index: usize) -> Value {
+    let mut segment = match value {
+        Value::Object(obj) => obj.clone(),
+        _ => Map::new(),
+    };
+    let name = segment
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Segment {}", index + 1));
+    segment.insert("name".into(), Value::String(name));
+    if !segment.contains_key("start_condition") {
+        segment.insert("start_condition".into(), default_condition());
+    }
+    if !segment.contains_key("end_condition") {
+        segment.insert("end_condition".into(), default_condition());
+    }
+    if !segment.get("materials").is_some_and(Value::is_array) {
+        segment.insert("materials".into(), Value::Array(Vec::new()));
+    }
+    Value::Object(segment)
+}
+
+fn structured_rendition(value: &Value, index: usize) -> Value {
+    let base_name = match value {
+        Value::String(text) if !text.trim().is_empty() => text.trim().to_string(),
+        Value::Object(obj) => obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Rendition {}", index + 1)),
+        _ => format!("Rendition {}", index + 1),
+    };
+    let mut rendition = match value {
+        Value::Object(obj) => obj.clone(),
+        _ => Map::new(),
+    };
+    rendition.insert("name".into(), Value::String(base_name));
+    let tracks = rendition
+        .get("audio_tracks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    rendition.insert("audio_tracks".into(), Value::Array(tracks));
+    // Object renditions keep an explicitly empty `segments` array; string
+    // renditions (legacy shorthand) and objects without `segments` receive one
+    // default primary segment.
+    let explicit_segments = matches!(value, Value::Object(_)) && rendition.contains_key("segments");
+    let segments: Vec<Value> = if explicit_segments {
+        rendition
+            .get("segments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, segment)| structured_segment(segment, i))
+            .collect()
+    } else {
+        vec![default_segment("Primary Segment")]
+    };
+    rendition.insert("segments".into(), Value::Array(segments));
+    Value::Object(rendition)
+}
+
+fn structured_renditions(program: &crate::store::Program) -> Vec<Value> {
+    program
+        .renditions
+        .iter()
+        .enumerate()
+        .map(|(index, rendition)| structured_rendition(rendition, index))
+        .collect()
+}
+
+fn load_program_renditions(state: &AppState, program_id: u32) -> Result<(Value, Vec<Value>), String> {
+    let program = state
+        .programs
+        .get(program_id)
+        .ok_or_else(|| format!("program {program_id} not found"))?;
+    let json = program.to_json();
+    Ok((json, structured_renditions(program)))
+}
+
+fn save_program_renditions(
+    state: &mut AppState,
+    program_id: u32,
+    renditions: Vec<Value>,
+) -> Result<Value, String> {
+    state
+        .programs
+        .update(
+            program_id,
+            ProgramPatch {
+                renditions: Some(renditions),
+                ..Default::default()
+            },
+        )
+        .map(|program| program.to_json())
+        .map_err(|err| err.to_string())
+}
+
+fn rendition_mut<'a>(
+    renditions: &'a mut [Value],
+    index: usize,
+) -> Result<&'a mut Map<String, Value>, String> {
+    renditions
+        .get_mut(index)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| format!("rendition index {index} is out of range"))
+}
+
+fn segments_of<'a>(rendition: &'a mut Map<String, Value>) -> Result<&'a mut Vec<Value>, String> {
+    rendition
+        .get_mut("segments")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "rendition has no segments array".to_string())
+}
+
+fn segment_mut<'a>(
+    rendition: &'a mut Map<String, Value>,
+    index: usize,
+) -> Result<&'a mut Map<String, Value>, String> {
+    segments_of(rendition)?
+        .get_mut(index)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| format!("segment index {index} is out of range"))
+}
+
+fn materials_of<'a>(segment: &'a mut Map<String, Value>) -> Result<&'a mut Vec<Value>, String> {
+    segment
+        .get_mut("materials")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "segment has no materials array".to_string())
+}
+
+fn normalize_condition_lenient(raw: &Value) -> Result<Value, String> {
+    let mapped = match raw {
+        Value::Object(obj) => {
+            let mut map = obj.clone();
+            if !map.contains_key("type") {
+                if let Some(value) = map.remove("Type") {
+                    map.insert("type".into(), value);
+                }
+            }
+            if !map.contains_key("value") {
+                if let Some(value) = map.remove("Value") {
+                    map.insert("value".into(), value);
+                }
+            }
+            if !map.contains_key("offset_ms") {
+                if let Some(value) = map.remove("OffsetMs").or_else(|| map.remove("Offset")) {
+                    map.insert("offset_ms".into(), value);
+                }
+            }
+            Value::Object(map)
+        }
+        other => other.clone(),
+    };
+    crate::http::normalize_condition(&mapped, "Condition")
+}
+
+fn condition_from_data(data: &Value) -> Result<Value, String> {
+    if let Some(raw) = pick_value(data, &["Condition", "condition"]) {
+        return normalize_condition_lenient(raw);
+    }
+    let mut map = Map::new();
+    if let Some(kind) = str_field(data, &["Type", "type", "ConditionType", "condition_type"]) {
+        map.insert("type".into(), Value::String(kind.trim().to_string()));
+    }
+    if let Some(value) = pick_value(data, &["Value", "value"]) {
+        if !value.is_null() {
+            map.insert("value".into(), value.clone());
+        }
+    }
+    if let Some(offset) = pick_value(data, &["OffsetMs", "offset_ms", "Offset", "offset"]) {
+        map.insert("offset_ms".into(), offset.clone());
+    }
+    normalize_condition_lenient(&Value::Object(map))
+}
+
+fn normalize_audio_tracks_lenient(raw: &Value) -> Result<Vec<Value>, String> {
+    let items = raw
+        .as_array()
+        .ok_or_else(|| "field 'AudioTracks' must be an array".to_string())?;
+    let mut mapped = Vec::with_capacity(items.len());
+    for item in items {
+        let mut object = match item {
+            Value::Object(obj) => obj.clone(),
+            _ => {
+                return Err("AudioTracks entries must be JSON objects".into());
+            }
+        };
+        for (canonical, aliases) in [
+            ("name", &["Name", "Title"][..]),
+            ("language", &["Language", "Lang"][..]),
+            ("channels", &["Channels"][..]),
+            ("description", &["Description"][..]),
+        ] {
+            if !object.contains_key(canonical) {
+                if let Some(value) = aliases.iter().find_map(|key| object.get(*key)).cloned() {
+                    object.insert(canonical.into(), value);
+                }
+            }
+            for alias in aliases {
+                object.remove(*alias);
+            }
+        }
+        mapped.push(Value::Object(object));
+    }
+    crate::http::normalize_audio_tracks(&Value::Array(mapped))
+}
+
+fn apply_material_patch(map: &mut Map<String, Value>, data: &Value) -> Result<(), String> {
+    if let Some(Value::Object(patch)) = pick_value(data, &["Material", "material"]) {
+        for (key, value) in patch {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(name) = str_field(data, &["Name", "name"]) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("material name must not be empty".into());
+        }
+        map.insert("name".into(), Value::String(trimmed.to_string()));
+    }
+    if let Some(kind) = str_field(data, &["Kind", "kind"]) {
+        let trimmed = kind.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return Err("material kind must not be empty".into());
+        }
+        map.insert("kind".into(), Value::String(trimmed));
+    }
+    for (key, aliases) in [
+        ("resource", &["Resource", "resource"][..]),
+        ("label", &["Label", "label"][..]),
+    ] {
+        if let Some(value) = pick_value(data, aliases) {
+            match value {
+                Value::String(text) => {
+                    map.insert(key.into(), Value::String(text.clone()));
+                }
+                Value::Null => {
+                    map.insert(key.into(), Value::String(String::new()));
+                }
+                _ => return Err(format!("material {key} must be a string")),
+            }
+        }
+    }
+    for (key, aliases) in [
+        ("x", &["x", "X"][..]),
+        ("y", &["y", "Y"][..]),
+        ("width", &["width", "Width"][..]),
+        ("height", &["height", "Height"][..]),
+        ("opacity", &["opacity", "Opacity"][..]),
+        ("z", &["z", "Z", "z_order", "ZOrder"][..]),
+    ] {
+        if let Some(value) = pick_value(data, aliases) {
+            if value.is_null() {
+                continue;
+            }
+            if !value.is_number() {
+                return Err(format!("material {key} must be a number"));
+            }
+            map.insert(key.into(), value.clone());
+        }
+    }
+    Ok(())
+}
+
+fn material_from_data(data: &Value) -> Result<Value, String> {
+    let mut map = Map::new();
+    apply_material_patch(&mut map, data)?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if name.is_empty() {
+        return Err("material name is required".into());
+    }
+    map.insert("name".into(), Value::String(name.to_string()));
+    let kind = map
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("image")
+        .to_string();
+    map.insert("kind".into(), Value::String(kind));
+    for (key, default) in [
+        ("resource", json!("")),
+        ("label", json!("")),
+        ("x", json!(10.0)),
+        ("y", json!(10.0)),
+        ("width", json!(40.0)),
+        ("height", json!(30.0)),
+        ("opacity", json!(1.0)),
+        ("z", json!(0)),
+    ] {
+        if !map.contains_key(key) {
+            map.insert(key.into(), default);
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+fn stream_patch_from_data(data: &Value) -> Result<StreamPatch, String> {
+    let mut map = Map::new();
+    for (canonical, aliases) in [
+        ("name", &["name", "Name"][..]),
+        ("video_codec", &["video_codec", "VideoCodec"][..]),
+        ("video_profile", &["video_profile", "VideoProfile"][..]),
+        ("width", &["width", "Width"][..]),
+        ("height", &["height", "Height"][..]),
+        ("framerate", &["framerate", "Framerate", "FrameRate"][..]),
+        ("video_bitrate_kbps", &["video_bitrate_kbps", "VideoBitrateKbps", "VideoBitrate", "video_bitrate"][..]),
+        ("rate_control", &["rate_control", "RateControl"][..]),
+        ("keyframe_interval", &["keyframe_interval", "KeyframeInterval", "Keyframe"][..]),
+        ("audio_codec", &["audio_codec", "AudioCodec"][..]),
+        ("audio_bitrate_kbps", &["audio_bitrate_kbps", "AudioBitrateKbps", "AudioBitrate", "audio_bitrate"][..]),
+        ("audio_sample_rate", &["audio_sample_rate", "AudioSampleRate", "SampleRate"][..]),
+        ("audio_channels", &["audio_channels", "AudioChannels", "Channels"][..]),
+        ("preset", &["preset", "Preset"][..]),
+    ] {
+        if let Some(value) = pick_value(data, aliases) {
+            map.insert(canonical.to_string(), value.clone());
+        }
+    }
+    StreamPatch::from_obj(&map)
+}
+
+fn encoder_stream_from_data(data: &Value) -> Result<EncoderStream, String> {
+    let mut map = Map::new();
+    for (canonical, aliases) in [
+        ("name", &["name", "Name"][..]),
+        ("video_codec", &["video_codec", "VideoCodec"][..]),
+        ("video_profile", &["video_profile", "VideoProfile"][..]),
+        ("width", &["width", "Width"][..]),
+        ("height", &["height", "Height"][..]),
+        ("framerate", &["framerate", "Framerate", "FrameRate"][..]),
+        ("video_bitrate_kbps", &["video_bitrate_kbps", "VideoBitrateKbps", "VideoBitrate", "video_bitrate"][..]),
+        ("rate_control", &["rate_control", "RateControl"][..]),
+        ("keyframe_interval", &["keyframe_interval", "KeyframeInterval", "Keyframe"][..]),
+        ("audio_codec", &["audio_codec", "AudioCodec"][..]),
+        ("audio_bitrate_kbps", &["audio_bitrate_kbps", "AudioBitrateKbps", "AudioBitrate", "audio_bitrate"][..]),
+        ("audio_sample_rate", &["audio_sample_rate", "AudioSampleRate", "SampleRate"][..]),
+        ("audio_channels", &["audio_channels", "AudioChannels", "Channels"][..]),
+        ("preset", &["preset", "Preset"][..]),
+    ] {
+        if let Some(value) = pick_value(data, aliases) {
+            if !value.is_null() {
+                map.insert(canonical.to_string(), value.clone());
+            }
+        }
+    }
+    EncoderStream::from_json(&Value::Object(map))
+}
+
+fn encoder_streams_json(state: &AppState, encoder_id: u32) -> (Vec<Value>, Value) {
+    match state.encoders.get(encoder_id) {
+        Some(encoder) => (
+            encoder
+                .streams
+                .iter()
+                .map(EncoderStream::to_json)
+                .collect(),
+            encoder.to_json(),
+        ),
+        None => (Vec::new(), Value::Null),
+    }
+}
+
+fn stream_reply(state: &AppState, encoder_id: u32, stream: &EncoderStream) -> Value {
+    let (streams, encoder) = encoder_streams_json(state, encoder_id);
+    json!({
+        "value": stream.id.to_string(),
+        "Stream": stream.to_json(),
+        "Streams": streams,
+        "Encoder": encoder,
+    })
+}
+
+fn add_preset_stream(state: &mut AppState, encoder_id: u32, preset_name: &str) -> Result<Value, String> {
+    let name = preset_name.trim();
+    let lower = name.to_ascii_lowercase();
+    if name == "*" || matches!(lower.as_str(), "all" | "all-presets" | "all_presets") {
+        return add_all_presets(state, encoder_id);
+    }
+    let Some(preset) = encoders::preset_by_name(name) else {
+        return Err(format!("preset '{name}' not found"));
+    };
+    let stream = state
+        .encoders
+        .add_stream(encoder_id, preset)
+        .map_err(|err| err.to_string())?;
+    Ok(stream_reply(state, encoder_id, &stream))
+}
+
+fn add_all_presets(state: &mut AppState, encoder_id: u32) -> Result<Value, String> {
+    let all = encoders::presets();
+    {
+        let encoder = state
+            .encoders
+            .get(encoder_id)
+            .ok_or_else(|| format!("encoder {encoder_id} not found"))?;
+        for preset in &all {
+            if encoder.streams.iter().any(|stream| stream.name == preset.name) {
+                return Err(format!(
+                    "stream name '{}' is already used on this encoder",
+                    preset.name
+                ));
+            }
+        }
+    }
+    let mut added = Vec::with_capacity(all.len());
+    for preset in all {
+        added.push(
+            state
+                .encoders
+                .add_stream(encoder_id, preset)
+                .map_err(|err| err.to_string())?,
+        );
+    }
+    let (_, encoder) = encoder_streams_json(state, encoder_id);
+    Ok(json!({
+        "Added": added.len(),
+        "Streams": added.iter().map(EncoderStream::to_json).collect::<Vec<_>>(),
+        "Encoder": encoder,
+    }))
+}
+
+fn variant_reply(state: &AppState, package_id: u32, variant: &packages::PackageVariant) -> Value {
+    let package = state
+        .packages
+        .get(package_id)
+        .map(|pkg| pkg.to_json())
+        .unwrap_or(Value::Null);
+    json!({
+        "value": variant.id.to_string(),
+        "Variant": variant.to_json(),
+        "Package": package,
+    })
+}
+
+fn reorder_values(list: &mut Vec<Value>, data: &Value) -> Result<(), String> {
+    if let Some(Value::Array(order)) = pick_value(data, &["Order", "order"]) {
+        let mut indexes = Vec::with_capacity(order.len());
+        for item in order {
+            let index = item
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "Order entries must be non-negative integers".to_string())?;
+            if index >= list.len() {
+                return Err(format!("Order index {index} is out of range"));
+            }
+            indexes.push(index);
+        }
+        let mut sorted = indexes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if indexes.len() != list.len() || sorted.len() != list.len() {
+            return Err("Order must list every index exactly once".into());
+        }
+        let original = list.clone();
+        for (slot, &source) in indexes.iter().enumerate() {
+            list[slot] = original[source].clone();
+        }
+        return Ok(());
+    }
+    if let (Some(from), Some(to)) = (
+        data_usize(data, &["From", "from", "FromIndex", "from_index"]),
+        data_usize(data, &["To", "to", "ToIndex", "to_index"]),
+    ) {
+        if from >= list.len() || to >= list.len() {
+            return Err(format!(
+                "From/To indexes must be in 0..{}",
+                list.len().saturating_sub(1)
+            ));
+        }
+        let item = list.remove(from);
+        list.insert(to, item);
+        return Ok(());
+    }
+    Err("provide Order (full index permutation) or From/To indexes".into())
+}
+
+/// Extended command dispatch for captions, encoders/streams, package variants
+/// and program-depth entities (programs, renditions, segments, materials,
+/// audio tracks and trigger conditions). Returns `None` for command names that
+/// are not part of this extended set.
+fn extended_command(state: &mut AppState, c: &str, data: &Value) -> Option<Result<Value, String>> {
+    let result: Result<Value, String> = match c {
+        /* ---------- Encoders ---------- */
+        "GetEncoders" | "GetEncoderInventory" => {
+            let encoders_json: Vec<Value> = state
+                .encoders
+                .list()
+                .iter()
+                .map(Encoder::to_json)
+                .collect();
+            let presets_json: Vec<Value> = encoders::presets()
+                .iter()
+                .map(EncoderStream::to_json)
+                .collect();
+            Ok(json!({ "Encoders": encoders_json, "Presets": presets_json }))
+        }
+        "GetEncoder" => {
+            let Some(id) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let encoder = match state.encoders.get(id) {
+                Some(encoder) => encoder,
+                None => return Some(Err(format!("encoder {id} not found"))),
+            };
+            Ok(json!({ "Encoder": encoder.to_json() }))
+        }
+        "DescribeEncoder" => {
+            let Some(id) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let encoder = match state.encoders.get(id) {
+                Some(encoder) => encoder,
+                None => return Some(Err(format!("encoder {id} not found"))),
+            };
+            Ok(json!({
+                "Name": encoder.name,
+                "Description": encoder.encoder_type,
+                "Parameters": [],
+                "ParameterSelections": [],
+                "Categories": [],
+                "Encoder": encoder.to_json(),
+            }))
+        }
+        "AddEncoder" => {
+            let Some(name) = str_field(data, &["Name", "name"]) else {
+                return Some(Err("field 'Name' is required".into()));
+            };
+            let kind = str_field(data, &["EncoderType", "encoder_type", "Type", "type"])
+                .unwrap_or("software");
+            match state.encoders.create(name, kind) {
+                Ok(id) => {
+                    let encoder = state
+                        .encoders
+                        .get(id)
+                        .map(Encoder::to_json)
+                        .unwrap_or(Value::Null);
+                    Ok(json!({ "value": id.to_string(), "Encoder": encoder }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "UpdateEncoder" => {
+            let Some(id) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let name = match optional_data_string(data, &["Name", "name"]) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let kind =
+                match optional_data_string(data, &["EncoderType", "encoder_type", "Type", "type"]) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+            if name.is_none() && kind.is_none() {
+                return Some(Err("provide Name and/or EncoderType to update".into()));
+            }
+            match state.encoders.update(id, name.as_deref(), kind.as_deref()) {
+                Ok(encoder) => Ok(json!({ "Encoder": encoder.to_json() })),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "CopyEncoder" => {
+            let Some(id) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            match state.encoders.copy(id) {
+                Ok(new_id) => {
+                    let encoder = state
+                        .encoders
+                        .get(new_id)
+                        .map(Encoder::to_json)
+                        .unwrap_or(Value::Null);
+                    Ok(json!({ "value": new_id.to_string(), "Encoder": encoder }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "RemoveEncoder" => {
+            let Some(id) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            match state.encoders.remove(id) {
+                Ok(_) => Ok(json!({ "value": id.to_string() })),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "GetEncoderStreams" | "SubscribeEncoderStreams" => {
+            let Some(id) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            if state.encoders.get(id).is_none() {
+                return Some(Err(format!("encoder {id} not found")));
+            }
+            let (streams, encoder) = encoder_streams_json(state, id);
+            Ok(json!({ "Streams": streams, "Encoder": encoder }))
+        }
+        "GetEncoderStream" | "GetStream" | "DescribeStream" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let Some(sid) = stream_ref(data) else {
+                return Some(Err("stream id is required".into()));
+            };
+            match state
+                .encoders
+                .get(eid)
+                .and_then(|encoder| encoder.streams.iter().find(|stream| stream.id == sid))
+            {
+                Some(stream) => {
+                    if c == "DescribeStream" {
+                        Ok(json!({
+                            "Name": stream.name,
+                            "Description": stream.video_codec,
+                            "EncoderId": eid.to_string(),
+                            "StreamId": sid.to_string(),
+                            "Stream": stream.to_json(),
+                        }))
+                    } else {
+                        Ok(json!({ "Stream": stream.to_json() }))
+                    }
+                }
+                None => Err(format!("stream {sid} not found on encoder {eid}")),
+            }
+        }
+        "AddEncoderStream" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            if state.encoders.get(eid).is_none() {
+                return Some(Err(format!("encoder {eid} not found")));
+            }
+            if let Some(preset_name) = pick_value(data, &["Preset", "preset", "PresetName", "preset_name"])
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                add_preset_stream(state, eid, preset_name)
+            } else {
+                match encoder_stream_from_data(data) {
+                    Ok(stream) => state
+                        .encoders
+                        .add_stream(eid, stream)
+                        .map(|stored| stream_reply(state, eid, &stored))
+                        .map_err(|err| err.to_string()),
+                    Err(message) => Err(message),
+                }
+            }
+        }
+        "AddEncoderStreamFromPreset" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let Some(preset_name) = str_field(
+                data,
+                &["Preset", "preset", "PresetName", "preset_name", "Name", "name"],
+            ) else {
+                return Some(Err("field 'Preset' is required".into()));
+            };
+            if preset_name.trim().is_empty() {
+                return Some(Err("field 'Preset' must not be empty".into()));
+            }
+            add_preset_stream(state, eid, preset_name)
+        }
+        "AddEncoderStreamFromAllPresets" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            if state.encoders.get(eid).is_none() {
+                return Some(Err(format!("encoder {eid} not found")));
+            }
+            add_all_presets(state, eid)
+        }
+        "UpdateEncoderStream" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let Some(sid) = stream_ref(data) else {
+                return Some(Err("stream id is required".into()));
+            };
+            let patch = match stream_patch_from_data(data) {
+                Ok(patch) => patch,
+                Err(message) => return Some(Err(message)),
+            };
+            match state.encoders.update_stream(eid, sid, &patch) {
+                Ok(stream) => Ok(stream_reply(state, eid, &stream)),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "CopyEncoderStream" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let Some(sid) = stream_ref(data) else {
+                return Some(Err("stream id is required".into()));
+            };
+            match state.encoders.copy_stream(eid, sid) {
+                Ok(stream) => Ok(stream_reply(state, eid, &stream)),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "RemoveEncoderStream" => {
+            let Some(eid) = encoder_ref(data) else {
+                return Some(Err("encoder id is required".into()));
+            };
+            let Some(sid) = stream_ref(data) else {
+                return Some(Err("stream id is required".into()));
+            };
+            match state.encoders.remove_stream(eid, sid) {
+                Ok(_) => {
+                    let (_, encoder) = encoder_streams_json(state, eid);
+                    Ok(json!({ "value": sid.to_string(), "Encoder": encoder }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+
+        /* ---------- Packages: get / copy / variants ---------- */
+        "GetPackage" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            match state.packages.get(pid) {
+                Some(package) => Ok(json!({ "Package": package.to_json() })),
+                None => Err(format!("package {pid} not found")),
+            }
+        }
+        "CopyPackage" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            match state.packages.copy_package(pid) {
+                Ok(new_id) => {
+                    let package = state
+                        .packages
+                        .get(new_id)
+                        .map(|pkg| pkg.to_json())
+                        .unwrap_or(Value::Null);
+                    Ok(json!({ "value": new_id.to_string(), "Package": package }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "GetPackageVariants" | "SubscribePackageVariants" | "GetPackageVariantInventory" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let package = match state.packages.get(pid) {
+                Some(package) => package,
+                None => return Some(Err(format!("package {pid} not found"))),
+            };
+            let variants: Vec<Value> = package
+                .variants
+                .iter()
+                .map(packages::PackageVariant::to_json)
+                .collect();
+            Ok(json!({
+                "PackageId": pid.to_string(),
+                "Variants": variants,
+                "Package": package.to_json(),
+            }))
+        }
+        "GetPackageVariant" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(vid) = variant_ref(data) else {
+                return Some(Err("variant id is required".into()));
+            };
+            let package = match state.packages.get(pid) {
+                Some(package) => package,
+                None => return Some(Err(format!("package {pid} not found"))),
+            };
+            let variant = match package.variants.iter().find(|variant| variant.id == vid) {
+                Some(variant) => variant,
+                None => {
+                    return Some(Err(format!(
+                        "variant {vid} not found on package {pid}"
+                    )))
+                }
+            };
+            Ok(json!({ "Variant": variant.to_json(), "Package": package.to_json() }))
+        }
+        "DescribeVariant" => {
+            if let (Some(pid), Some(vid)) = (package_id(data), variant_ref(data)) {
+                if let Some(variant) = state
+                    .packages
+                    .get(pid)
+                    .and_then(|package| package.variants.iter().find(|variant| variant.id == vid))
+                {
+                    return Some(Ok(json!({
+                        "Name": variant.name,
+                        "Description": variant.rendition,
+                        "Parameters": [],
+                        "ParameterSelections": [],
+                        "Categories": [],
+                        "Variant": variant.to_json(),
+                    })));
+                }
+            }
+            Ok(json!({
+                "Name": "Variant",
+                "Description": "",
+                "Parameters": [],
+                "ParameterSelections": [],
+                "Categories": [],
+            }))
+        }
+        "AddPackageVariant" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(name) = str_field(data, &["Name", "name"]) else {
+                return Some(Err("field 'Name' is required".into()));
+            };
+            let text = |keys: &[&str]| -> Result<String, String> {
+                optional_data_string(data, keys).map(|value| value.unwrap_or_default())
+            };
+            let rendition = match text(&["Rendition", "rendition"]) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let video_stream = match text(&["VideoStream", "video_stream"]) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let audio_stream = match text(&["AudioStream", "audio_stream"]) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let config = match packages::parse_config_value(pick_value(data, &["Config", "config"])) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            match state.packages.add_variant(
+                pid,
+                name,
+                &rendition,
+                &video_stream,
+                &audio_stream,
+                config,
+            ) {
+                Ok(variant) => Ok(variant_reply(state, pid, &variant)),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "UpdatePackageVariant" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(vid) = variant_ref(data) else {
+                return Some(Err("variant id is required".into()));
+            };
+            let mut update = VariantUpdate::default();
+            for (keys, slot) in [
+                (&["Name", "name"][..], &mut update.name),
+                (&["Rendition", "rendition"][..], &mut update.rendition),
+                (&["VideoStream", "video_stream"][..], &mut update.video_stream),
+                (&["AudioStream", "audio_stream"][..], &mut update.audio_stream),
+            ] {
+                match optional_data_string(data, keys) {
+                    Ok(value) => *slot = value,
+                    Err(message) => return Some(Err(message)),
+                }
+            }
+            if let Some(raw_config) = pick_value(data, &["Config", "config"]) {
+                match packages::parse_config_value(Some(raw_config)) {
+                    Ok(value) => update.config = Some(value),
+                    Err(message) => return Some(Err(message)),
+                }
+            }
+            match state.packages.update_variant(pid, vid, update) {
+                Ok(variant) => Ok(variant_reply(state, pid, &variant)),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "CopyPackageVariant" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(vid) = variant_ref(data) else {
+                return Some(Err("variant id is required".into()));
+            };
+            match state.packages.copy_variant(pid, vid) {
+                Ok(variant) => Ok(variant_reply(state, pid, &variant)),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "RemovePackageVariant" => {
+            let Some(pid) = package_id(data) else {
+                return Some(Err("package id is required".into()));
+            };
+            let Some(vid) = variant_ref(data) else {
+                return Some(Err("variant id is required".into()));
+            };
+            match state.packages.remove_variant(pid, vid) {
+                Ok(removed) => {
+                    let package = state
+                        .packages
+                        .get(pid)
+                        .map(|pkg| pkg.to_json())
+                        .unwrap_or(Value::Null);
+                    Ok(json!({
+                        "value": removed.id.to_string(),
+                        "Removed": removed.to_json(),
+                        "Package": package,
+                    }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+
+        /* ---------- Programs: depth entities ---------- */
+        "GetProgram" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            match state.programs.get(pid) {
+                Some(program) => Ok(json!({ "Program": program.to_json() })),
+                None => Err(format!("program {pid} not found")),
+            }
+        }
+        "CopyProgram" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            match state.programs.copy(pid) {
+                Ok(new_id) => {
+                    let program = state
+                        .programs
+                        .get(new_id)
+                        .map(|program| program.to_json())
+                        .unwrap_or(Value::Null);
+                    Ok(json!({ "value": new_id.to_string(), "Program": program }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "GetRenditionDetail" | "GetRenditionInventory" | "DescribeRendition" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let (program, renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let Some(rendition) = renditions.get(ri).cloned() else {
+                return Some(Err(format!("rendition index {ri} is out of range")));
+            };
+            if c == "DescribeRendition" {
+                let name = rendition
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Rendition");
+                return Some(Ok(json!({
+                    "Name": name,
+                    "Description": "",
+                    "Parameters": [],
+                    "ParameterSelections": [],
+                    "Categories": [],
+                    "Rendition": rendition,
+                    "Index": ri,
+                    "Program": program,
+                })));
+            }
+            Ok(json!({ "Rendition": rendition, "Index": ri, "Program": program }))
+        }
+        "AddRendition" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let name = str_field(data, &["Name", "name"])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Rendition {}", renditions.len() + 1));
+            if let Some(raw_tracks) =
+                pick_value(data, &["AudioTracks", "audio_tracks", "Tracks", "tracks"])
+            {
+                match normalize_audio_tracks_lenient(raw_tracks) {
+                    Ok(tracks) => {
+                        let rendition = json!({
+                            "name": name,
+                            "audio_tracks": tracks,
+                            "segments": [],
+                        });
+                        renditions.push(rendition);
+                    }
+                    Err(message) => return Some(Err(message)),
+                }
+            } else {
+                renditions.push(json!({ "name": name, "audio_tracks": [], "segments": [] }));
+            }
+            let new_index = renditions.len() - 1;
+            let rendition = renditions[new_index].clone();
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": new_index.to_string(),
+                    "Rendition": rendition,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "UpdateRendition" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let updated = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if let Some(name) = str_field(data, &["Name", "name"]) {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Some(Err("rendition name must not be empty".into()));
+                    }
+                    rendition.insert("name".into(), Value::String(trimmed.to_string()));
+                }
+                if let Some(raw_tracks) =
+                    pick_value(data, &["AudioTracks", "audio_tracks", "Tracks", "tracks"])
+                {
+                    match normalize_audio_tracks_lenient(raw_tracks) {
+                        Ok(tracks) => {
+                            rendition.insert("audio_tracks".into(), Value::Array(tracks));
+                        }
+                        Err(message) => return Some(Err(message)),
+                    }
+                }
+                Value::Object(rendition.clone())
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({ "Rendition": updated, "Index": ri, "Program": program })),
+                Err(message) => Err(message),
+            }
+        }
+        "CopyRendition" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let Some(source) = renditions.get(ri).cloned() else {
+                return Some(Err(format!("rendition index {ri} is out of range")));
+            };
+            let mut clone = source;
+            if let Some(obj) = clone.as_object_mut() {
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("Rendition");
+                let copied = format!("{name} copy");
+                let clamped: String = copied.chars().take(120).collect();
+                obj.insert("name".into(), Value::String(clamped));
+            }
+            let new_index = ri + 1;
+            renditions.insert(new_index, clone.clone());
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": new_index.to_string(),
+                    "Rendition": clone,
+                    "Program": program,
+                    "Index": new_index,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "RemoveRendition" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            if ri >= renditions.len() {
+                return Some(Err(format!("rendition index {ri} is out of range")));
+            }
+            let removed = renditions.remove(ri);
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": ri.to_string(),
+                    "Removed": removed,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "SetRenditionAudioTracks" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let Some(raw_tracks) =
+                pick_value(data, &["AudioTracks", "audio_tracks", "Tracks", "tracks"])
+            else {
+                return Some(Err("field 'AudioTracks' is required".into()));
+            };
+            let tracks = match normalize_audio_tracks_lenient(raw_tracks) {
+                Ok(tracks) => tracks,
+                Err(message) => return Some(Err(message)),
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                rendition.insert("audio_tracks".into(), Value::Array(tracks.clone()));
+            }
+            let rendition = renditions[ri].clone();
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "AudioTracks": tracks,
+                    "Rendition": rendition,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "AddRenditionSegment" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let segment = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segments = match segments_of(rendition) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let name = str_field(data, &["Name", "name"])
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Segment {}", segments.len() + 1));
+                let segment = default_segment(&name);
+                segments.push(segment.clone());
+                (segments.len() - 1, segment)
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": segment.0.to_string(),
+                    "Segment": segment.1,
+                    "RenditionIndex": ri,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "UpdateRenditionSegment" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si)) = (rendition_ref(data), segment_ref(data)) else {
+                return Some(Err("rendition and segment indexes are required".into()));
+            };
+            let Some(name) = str_field(data, &["Name", "name"]) else {
+                return Some(Err("field 'Name' is required".into()));
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                return Some(Err("segment name must not be empty".into()));
+            }
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let segment = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segment = match segment_mut(rendition, si) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                segment.insert("name".into(), Value::String(name.to_string()));
+                Value::Object(segment.clone())
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({ "Segment": segment, "Program": program })),
+                Err(message) => Err(message),
+            }
+        }
+        "RemoveRenditionSegment" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si)) = (rendition_ref(data), segment_ref(data)) else {
+                return Some(Err("rendition and segment indexes are required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let removed = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segments = match segments_of(rendition) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if si >= segments.len() {
+                    return Some(Err(format!("segment index {si} is out of range")));
+                }
+                segments.remove(si)
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": si.to_string(),
+                    "Removed": removed,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "PrioritizeRenditionSegments" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let Some(ri) = rendition_ref(data) else {
+                return Some(Err("rendition index is required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let segments_json = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segments = match segments_of(rendition) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if let Err(message) = reorder_values(segments, data) {
+                    return Some(Err(message));
+                }
+                Value::Array(segments.clone())
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({ "Segments": segments_json, "Program": program })),
+                Err(message) => Err(message),
+            }
+        }
+        "SetSegmentStartCondition" | "SetSegmentEndCondition" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si)) = (rendition_ref(data), segment_ref(data)) else {
+                return Some(Err("rendition and segment indexes are required".into()));
+            };
+            let condition = match condition_from_data(data) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let segment = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segment = match segment_mut(rendition, si) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if c == "SetSegmentStartCondition" {
+                    segment.insert("start_condition".into(), condition);
+                } else {
+                    segment.insert("end_condition".into(), condition);
+                }
+                segment
+                    .entry("start_condition".to_string())
+                    .or_insert_with(default_condition);
+                segment
+                    .entry("end_condition".to_string())
+                    .or_insert_with(default_condition);
+                Value::Object(segment.clone())
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({ "Segment": segment, "Program": program })),
+                Err(message) => Err(message),
+            }
+        }
+        "SetActiveSegmentCommand" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si)) = (rendition_ref(data), segment_ref(data)) else {
+                return Some(Err("rendition and segment indexes are required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let mut found = false;
+            for (r_index, rendition) in renditions.iter_mut().enumerate() {
+                if let Some(segments) = rendition.get_mut("segments").and_then(Value::as_array_mut) {
+                    for (s_index, segment) in segments.iter_mut().enumerate() {
+                        if let Some(obj) = segment.as_object_mut() {
+                            let active = r_index == ri && s_index == si;
+                            if active {
+                                found = true;
+                            }
+                            obj.insert("active".into(), Value::Bool(active));
+                        }
+                    }
+                }
+            }
+            if !found {
+                return Some(Err(format!(
+                    "segment index {si} is out of range for rendition {ri}"
+                )));
+            }
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "Active": { "rendition_index": ri, "segment_index": si },
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "AddSegmentMaterial" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si)) = (rendition_ref(data), segment_ref(data)) else {
+                return Some(Err("rendition and segment indexes are required".into()));
+            };
+            let material = match material_from_data(data) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let index = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segment = match segment_mut(rendition, si) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let materials = match materials_of(segment) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                materials.push(material.clone());
+                materials.len() - 1
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": index.to_string(),
+                    "Material": material,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "UpdateSegmentMaterial" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si), Some(mi)) =
+                (rendition_ref(data), segment_ref(data), material_ref(data))
+            else {
+                return Some(Err(
+                    "rendition, segment and material indexes are required".into(),
+                ));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let material = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segment = match segment_mut(rendition, si) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let materials = match materials_of(segment) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let Some(existing) = materials.get_mut(mi).and_then(Value::as_object_mut) else {
+                    return Some(Err(format!("material index {mi} is out of range")));
+                };
+                if let Err(message) = apply_material_patch(existing, data) {
+                    return Some(Err(message));
+                }
+                let name = existing
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    return Some(Err("material name must not be empty".into()));
+                }
+                Value::Object(existing.clone())
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({ "Material": material, "Program": program })),
+                Err(message) => Err(message),
+            }
+        }
+        "RemoveSegmentMaterial" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si), Some(mi)) =
+                (rendition_ref(data), segment_ref(data), material_ref(data))
+            else {
+                return Some(Err(
+                    "rendition, segment and material indexes are required".into(),
+                ));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let removed = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segment = match segment_mut(rendition, si) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let materials = match materials_of(segment) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if mi >= materials.len() {
+                    return Some(Err(format!("material index {mi} is out of range")));
+                }
+                materials.remove(mi)
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({
+                    "value": mi.to_string(),
+                    "Removed": removed,
+                    "Program": program,
+                })),
+                Err(message) => Err(message),
+            }
+        }
+        "ReorderSegmentMaterials" => {
+            let Some(pid) = program_ref(data) else {
+                return Some(Err("program id is required".into()));
+            };
+            let (Some(ri), Some(si)) = (rendition_ref(data), segment_ref(data)) else {
+                return Some(Err("rendition and segment indexes are required".into()));
+            };
+            let (_, mut renditions) = match load_program_renditions(state, pid) {
+                Ok(value) => value,
+                Err(message) => return Some(Err(message)),
+            };
+            let materials_json = {
+                let rendition = match rendition_mut(&mut renditions, ri) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let segment = match segment_mut(rendition, si) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                let materials = match materials_of(segment) {
+                    Ok(value) => value,
+                    Err(message) => return Some(Err(message)),
+                };
+                if let Err(message) = reorder_values(materials, data) {
+                    return Some(Err(message));
+                }
+                Value::Array(materials.clone())
+            };
+            match save_program_renditions(state, pid, renditions) {
+                Ok(program) => Ok(json!({ "Materials": materials_json, "Program": program })),
+                Err(message) => Err(message),
+            }
+        }
+
+        /* ---------- Channel captions ---------- */
+        "GetChannelCaptions" => {
+            let Some(cid) = entity_id(data) else {
+                return Some(Err("channel id is required".into()));
+            };
+            match state.channels.get(cid) {
+                Some(channel) => Ok(json!({
+                    "ChannelId": cid.to_string(),
+                    "Captioning": channel.captioning,
+                    "Count": channel.caption_cues.len(),
+                    "Cues": captions::cues_to_json(&channel.caption_cues),
+                })),
+                None => Err(format!("channel {cid} not found")),
+            }
+        }
+        "SetChannelCaptions" => {
+            let Some(cid) = entity_id(data) else {
+                return Some(Err("channel id is required".into()));
+            };
+            if state.channels.get(cid).is_none() {
+                return Some(Err(format!("channel {cid} not found")));
+            }
+            let cues: Vec<CaptionCue> = if let Some(raw_cues) = pick_value(data, &["Cues", "cues", "CaptionCues", "caption_cues"]) {
+                match captions::cues_from_json(raw_cues).and_then(captions::validate_cues) {
+                    Ok(cues) => cues,
+                    Err(message) => return Some(Err(message)),
+                }
+            } else {
+                let Some(content) = str_field(data, &["Content", "content", "Text", "text"]) else {
+                    return Some(Err("field 'Content' or 'Cues' is required".into()));
+                };
+                let format = str_field(data, &["Format", "format"]);
+                match captions::parse_captions(content, format) {
+                    Ok(cues) => cues,
+                    Err(message) => return Some(Err(message)),
+                }
+            };
+            let update = ChannelUpdate {
+                caption_cues: Some(cues.clone()),
+                ..Default::default()
+            };
+            match state.channels.update(cid, update) {
+                Ok(()) => {
+                    let channel = state
+                        .channels
+                        .get(cid)
+                        .map(|channel| channel.to_json())
+                        .unwrap_or(Value::Null);
+                    Ok(json!({
+                        "ChannelId": cid.to_string(),
+                        "Count": cues.len(),
+                        "Cues": captions::cues_to_json(&cues),
+                        "Channel": channel,
+                    }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
 /// Protocol commands that change `AppState` and therefore trigger a state-file
 /// save (when the state is bound to a state file).
-pub const MUTATING_COMMANDS: [&str; 14] = [
+pub const MUTATING_COMMANDS: &[&str] = &[
     "AddChannel",
     "UpdateChannel",
     "RemoveChannel",
@@ -166,6 +1861,41 @@ pub const MUTATING_COMMANDS: [&str; 14] = [
     "RemovePackage",
     "AddSchedule",
     "RemoveSchedule",
+    // Extended 2026-12-19: captions, encoders/streams, package variants,
+    // program-depth entities.
+    "SetChannelCaptions",
+    "AddEncoder",
+    "UpdateEncoder",
+    "RemoveEncoder",
+    "CopyEncoder",
+    "AddEncoderStream",
+    "AddEncoderStreamFromPreset",
+    "AddEncoderStreamFromAllPresets",
+    "UpdateEncoderStream",
+    "CopyEncoderStream",
+    "RemoveEncoderStream",
+    "CopyPackage",
+    "AddPackageVariant",
+    "UpdatePackageVariant",
+    "RemovePackageVariant",
+    "CopyPackageVariant",
+    "CopyProgram",
+    "AddRendition",
+    "UpdateRendition",
+    "CopyRendition",
+    "RemoveRendition",
+    "SetRenditionAudioTracks",
+    "AddRenditionSegment",
+    "UpdateRenditionSegment",
+    "RemoveRenditionSegment",
+    "PrioritizeRenditionSegments",
+    "AddSegmentMaterial",
+    "UpdateSegmentMaterial",
+    "RemoveSegmentMaterial",
+    "ReorderSegmentMaterials",
+    "SetSegmentStartCondition",
+    "SetSegmentEndCondition",
+    "SetActiveSegmentCommand",
 ];
 
 /// Handle one incoming command text frame.
@@ -317,6 +2047,7 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
                     .or_else(|| data.get("captioning"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                caption_cues: Vec::new(),
                 package: str_field(&data, &["Package", "package"])
                     .unwrap_or("")
                     .trim()
@@ -806,6 +2537,12 @@ fn dispatch_command(state: &mut AppState, text: &str) -> Vec<Value> {
         "RequestChannelPreview" => vec![reply(c, &identifier, json!({ "ok": true }))],
 
         _ => {
+            if let Some(result) = extended_command(state, c, &data) {
+                return match result {
+                    Ok(value) => vec![reply(c, &identifier, value)],
+                    Err(message) => vec![error_reply(c, &identifier, &message)],
+                };
+            }
             if let Some(handled) = crate::live_domain::handle(&command, &data, &context) {
                 return vec![reply(c, &identifier, handled)];
             }

@@ -345,7 +345,36 @@ impl Package {
         let dir = base_dir.join(self.id.to_string());
         fs::create_dir_all(&dir)
             .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-        if let Some(result) = self.materialize_with_ffmpeg(&dir) {
+        // Top-level package output (unchanged layout for packages without variants).
+        let mut written = self.materialize_into(&dir, None)?;
+        // Per-variant outputs below `<id>/variants/<variant id>/`.
+        for variant in &self.variants {
+            let variant_dir = dir.join("variants").join(variant.id.to_string());
+            fs::create_dir_all(&variant_dir)
+                .map_err(|err| format!("cannot create {}: {err}", variant_dir.display()))?;
+            let files = self.materialize_into(&variant_dir, Some(variant))?;
+            written.extend(files);
+        }
+        // Master playlist for HLS packages with variants (references the
+        // per-variant playlists; the top-level index.m3u8 stays available).
+        if self.package_type == PackageType::Hls && !self.variants.is_empty() {
+            let master = dir.join("master.m3u8");
+            fs::write(&master, self.hls_master_playlist().as_bytes())
+                .map_err(|err| format!("cannot write {}: {err}", master.display()))?;
+            written.push(master);
+        }
+        Ok(written)
+    }
+
+    /// Materialize one target directory: either the package itself (`variant`
+    /// is `None`) or one variant. Uses ffmpeg when a readable `source_file` is
+    /// configured, otherwise writes minimal valid placeholder files.
+    fn materialize_into(
+        &self,
+        dir: &Path,
+        variant: Option<&PackageVariant>,
+    ) -> Result<Vec<PathBuf>, String> {
+        if let Some(result) = self.materialize_with_ffmpeg(dir, variant) {
             return result;
         }
         let mut written = Vec::new();
@@ -362,13 +391,21 @@ impl Package {
             }
             PackageType::Dash => {
                 let manifest = dir.join("manifest.mpd");
-                fs::write(&manifest, dash_manifest().as_bytes())
+                let text = match variant {
+                    Some(variant) => dash_manifest_for_variant(variant),
+                    None => dash_manifest().to_string(),
+                };
+                fs::write(&manifest, text.as_bytes())
                     .map_err(|err| format!("cannot write {}: {err}", manifest.display()))?;
                 written.push(manifest);
             }
             _ => {
                 let descriptor = dir.join("descriptor.json");
-                let mut text = serde_json::to_string_pretty(&self.descriptor_json())
+                let payload = match variant {
+                    Some(variant) => self.variant_descriptor_json(variant),
+                    None => self.descriptor_json(),
+                };
+                let mut text = serde_json::to_string_pretty(&payload)
                     .map_err(|err| format!("cannot serialize descriptor: {err}"))?;
                 text.push('\n');
                 fs::write(&descriptor, text.as_bytes())
@@ -379,14 +416,53 @@ impl Package {
         Ok(written)
     }
 
-    /// Run ffmpeg to build a real HLS/DASH/MP4 package when `config.source_file`
-    /// points at an existing file. Returns `None` when no usable source is set
-    /// (caller falls back to placeholder files).
-    fn materialize_with_ffmpeg(&self, dir: &Path) -> Option<Result<Vec<PathBuf>, String>> {
-        let src = self.config.get("source_file").and_then(Value::as_str)?.trim();
-        if src.is_empty() || !Path::new(src).is_file() {
-            return None;
+    /// Master HLS playlist referencing every variant playlist in order.
+    pub fn hls_master_playlist(&self) -> String {
+        let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        for variant in &self.variants {
+            let (width, height) = variant_resolution(variant);
+            let bandwidth = variant
+                .config
+                .get("bandwidth_bps")
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0)
+                .unwrap_or(3_000_000);
+            let name = variant
+                .name
+                .replace(['"', '\r', '\n'], " ")
+                .trim()
+                .to_string();
+            out.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height},NAME=\"{name}\"\nvariants/{}/index.m3u8\n",
+                variant.id
+            ));
         }
+        out
+    }
+
+    /// Run ffmpeg to build a real HLS/DASH/MP4 output when a readable
+    /// `source_file` (variant config first, then package config) is set.
+    /// Returns `None` when no usable source is configured, so the caller falls
+    /// back to placeholder files.
+    fn materialize_with_ffmpeg(
+        &self,
+        dir: &Path,
+        variant: Option<&PackageVariant>,
+    ) -> Option<Result<Vec<PathBuf>, String>> {
+        let variant_source = variant
+            .and_then(|variant| variant.config.get("source_file"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|src| !src.is_empty());
+        let package_source = self
+            .config
+            .get("source_file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|src| !src.is_empty());
+        let src = variant_source
+            .filter(|src| Path::new(src).is_file())
+            .or_else(|| package_source.filter(|src| Path::new(src).is_file()))?;
         let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
         let output = match self.package_type {
             PackageType::Hls => {
@@ -402,10 +478,15 @@ impl Package {
                 .arg(dir.join("manifest.mpd"))
                 .output(),
             PackageType::Mp4 => {
-                let safe: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                let base_name = match variant {
+                    Some(variant) => variant.name.as_str(),
+                    None => self.name.as_str(),
+                };
+                let safe: String = base_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                let file_name = if safe.is_empty() { "output.mp4".to_string() } else { format!("{safe}.mp4") };
                 std::process::Command::new(&ffmpeg)
                     .args(["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-c", "copy"])
-                    .arg(dir.join(format!("{safe}.mp4")))
+                    .arg(dir.join(file_name))
                     .output()
             }
             _ => return None,
@@ -434,7 +515,29 @@ impl Package {
             "package_type": self.package_type.as_str(),
             "channel_id": self.channel_id,
             "config": self.config,
+            "variants": self.variants.iter().map(PackageVariant::to_json).collect::<Vec<_>>(),
             "descriptor": format!("{} package descriptor (clean-room placeholder)", self.package_type),
+        })
+    }
+
+    fn variant_descriptor_json(&self, variant: &PackageVariant) -> Value {
+        json!({
+            "id": self.id,
+            "variant_id": variant.id,
+            "name": self.name,
+            "variant_name": variant.name,
+            "package_type": self.package_type.as_str(),
+            "channel_id": self.channel_id,
+            "rendition": variant.rendition,
+            "video_stream": variant.video_stream,
+            "audio_stream": variant.audio_stream,
+            "config": variant.config,
+            "package_config": self.config,
+            "variant": variant.to_json(),
+            "descriptor": format!(
+                "{} variant '{}' descriptor (clean-room placeholder)",
+                self.package_type, variant.name
+            ),
         })
     }
 }
@@ -471,6 +574,60 @@ pub fn dash_manifest() -> &'static str {
      <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT0S\" minBufferTime=\"PT2S\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\">\n\
        <Period id=\"1\" start=\"PT0S\"/>\n\
      </MPD>\n"
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Minimal valid static MPD for one package variant (identifies the variant in
+/// the Period id and ProgramInformation title).
+pub fn dash_manifest_for_variant(variant: &PackageVariant) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT0S\" minBufferTime=\"PT2S\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\">\n\
+           <ProgramInformation><Title>{}</Title></ProgramInformation>\n\
+           <Period id=\"variant-{}\" start=\"PT0S\"/>\n\
+         </MPD>\n",
+        xml_escape(&variant.name),
+        variant.id
+    )
+}
+
+/// Best-effort resolution for a variant from explicit config `width`/`height`
+/// or a rendition/name like `1080p`, `720p`, `2160p` or `4K` (default 1920x1080).
+pub fn variant_resolution(variant: &PackageVariant) -> (u32, u32) {
+    let width = variant.config.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).filter(|v| *v >= 16);
+    let height = variant.config.get("height").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).filter(|v| *v >= 16);
+    if let (Some(w), Some(h)) = (width, height) {
+        return (w, h);
+    }
+    let infer = |text: &str| -> Option<(u32, u32)> {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("4k") || lower.contains("2160p") {
+            return Some((3840, 2160));
+        }
+        if lower.contains("8k") || lower.contains("4320p") {
+            return Some((7680, 4320));
+        }
+        for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if let Some(digits) = token.strip_suffix('p') {
+                if let Ok(h) = digits.parse::<u32>() {
+                    if (144..=4320).contains(&h) {
+                        let w = (((h as f64 * 16.0 / 9.0) / 2.0).round() as u32) * 2;
+                        return Some((w.max(16), (h + 1) & !1));
+                    }
+                }
+            }
+        }
+        None
+    };
+    infer(&variant.rendition)
+        .or_else(|| infer(&variant.name))
+        .unwrap_or((width.unwrap_or(1920), height.unwrap_or(1080)))
 }
 
 /// Partial update for an existing package. `None` leaves a field unchanged;

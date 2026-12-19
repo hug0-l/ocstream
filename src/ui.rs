@@ -296,11 +296,49 @@ mod tests {
             "captions-progress-bar",
             "channel-captioning-button",
             "channel-packages-list",
+            "caption-file",
+            "caption-format",
+            "caption-text",
+            "caption-save",
+            "caption-clear",
+            "caption-track-pill",
+            "caption-preview-timeline",
             "program-copy-button",
             "rendition-add-button",
             "segment-material-add",
         ] {
             assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "index.html is missing id={id}");
+        }
+        // Dynamic i18n rules/helpers + toast/status localization; real QR via API.
+        assert!(APP_JS.contains("const DYNAMIC_RULES = {"));
+        assert!(APP_JS.contains("function translateDynamic("));
+        assert!(APP_JS.contains("function setLocalizedText("));
+        assert!(APP_JS.contains("function localizeElementAttrs("));
+        assert!(APP_JS.contains("translateDynamic(message)"));
+        assert!(APP_JS.contains("已儲存。"));
+        assert!(APP_JS.contains("即時 · $1 個節目"));
+        assert!(APP_JS.contains("renderPackageQr"));
+        assert!(APP_JS.contains("fetchJson('/api/qr'"));
+        assert!(APP_JS.contains("/captions`"));
+        assert!(!APP_JS.contains("drawOfflineScanCode"));
+        // Standalone preview pages parse manifests and render details/segments.
+        for html in [PREVIEW_HLS_HTML, PREVIEW_DASH_HTML] {
+            assert!(html.contains("id=\"preview-details\""));
+            assert!(html.contains("id=\"preview-segments\""));
+        }
+        for needle in [
+            "function parseHls(",
+            "function parseDash(",
+            "#EXT-X-STREAM-INF",
+            "#EXT-X-ENDLIST",
+            "SegmentTemplate",
+            "DOMParser",
+            "renderDetails",
+            "renderSegments",
+            "preview-segments",
+            "playback is not available",
+        ] {
+            assert!(PREVIEW_JS.contains(needle), "preview.js is missing {needle:?}");
         }
         for label in [
             "Trigger Conditions",
@@ -313,7 +351,11 @@ mod tests {
             "Package configuration",
             "Materialization status",
             "Channel Captioning Preview",
-            "Offline scan code",
+            "QR code",
+            "Caption Track",
+            "Import WebVTT / SRT file",
+            "Save Captions",
+            "Clear Captions",
             "StartPreview",
             "Make this segment active.",
             "Edit Segment",

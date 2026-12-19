@@ -57,6 +57,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::captions;
 use crate::channel::{ChannelDetails, ChannelError, ChannelManager, ChannelState, ChannelUpdate};
 use crate::encoders::{self, EncoderError, EncoderStore, StreamPatch};
 use crate::identity;
@@ -453,12 +454,24 @@ impl AppState {
         }
     }
 
-    /// Run due schedules at `now_ms`: for every not-yet-fired schedule whose
-    /// `start_ms <= now_ms`, if its channel exists and is `Waiting`, start the
-    /// channel, mark the schedule fired and record the channel id. Channels in
-    /// any other state are skipped and their schedules stay unfired.
+    /// Run due schedules at `now_ms`.
     ///
-    /// Returns the ids of channels actually started, in schedule order.
+    /// For every not-yet-fired schedule whose `start_ms <= now_ms`:
+    /// - recurring schedules are normalized to their occurrence time-of-day
+    ///   (`time_start` when set) and skipped forward to `range_start_ms` when
+    ///   their stored start precedes the range;
+    /// - occurrences whose event-time window (`time_start`..`time_end`) has
+    ///   already closed by `now_ms` are treated as missed: they are advanced to
+    ///   the next matching occurrence (or marked fired when exhausted) and do
+    ///   not start the channel;
+    /// - otherwise, if the channel exists and is `Waiting`, the channel starts,
+    ///   one-off schedules become fired and recurring schedules re-arm on their
+    ///   next matching occurrence (recurrence, weekdays, time-of-day and
+    ///   end/range bounds all honored).
+    ///
+    /// Channels in any other state are skipped and their schedules stay
+    /// unfired. Returns the ids of channels actually started, in schedule
+    /// order.
     pub fn tick_schedules(&mut self, now_ms: u64) -> Vec<u32> {
         let mut started = Vec::new();
         let due: Vec<usize> = self
@@ -469,27 +482,85 @@ impl AppState {
             .map(|(index, _)| index)
             .collect();
         for index in due {
-            let channel_id = self.schedules[index].channel_id;
+            let mut schedule = self.schedules[index].clone();
+            if schedule.fired {
+                continue;
+            }
+            // Normalize recurring occurrences to their configured time-of-day.
+            if schedule.recurrence != "once" {
+                let normalized = schedule.normalized_occurrence_start();
+                if normalized != schedule.start_ms {
+                    schedule.start_ms = normalized;
+                }
+                // A stored start that does not fall on a matching weekday/
+                // recurrence day is skipped forward without starting anything.
+                if !schedule.matches_day(schedule.start_ms / 86_400_000) {
+                    match schedule.first_occurrence_at_or_after(schedule.start_ms) {
+                        Some(next) => schedule.start_ms = next,
+                        None => {
+                            schedule.fired = true;
+                            self.schedules[index] = schedule;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Skip forward to the range start when the stored start precedes it.
+            if let Some(range_start) = schedule.range_start_ms {
+                if schedule.start_ms < range_start {
+                    match schedule.first_occurrence_at_or_after(range_start) {
+                        Some(next) => schedule.start_ms = next,
+                        None => {
+                            schedule.fired = true;
+                            self.schedules[index] = schedule;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if schedule.start_ms > now_ms {
+                self.schedules[index] = schedule;
+                continue;
+            }
+            // Missed event-time window: advance without starting the channel.
+            if let Some(window_end) = schedule.window_end_ms(schedule.start_ms) {
+                if now_ms > window_end {
+                    if schedule.recurrence == "once" {
+                        schedule.fired = true;
+                    } else if let Some(next) = schedule.next_occurrence_after(now_ms) {
+                        schedule.start_ms = next;
+                        schedule.fired = false;
+                    } else {
+                        schedule.fired = true;
+                    }
+                    self.schedules[index] = schedule;
+                    continue;
+                }
+            }
+            let channel_id = schedule.channel_id;
             let waiting = self
                 .channels
                 .get(channel_id)
                 .is_some_and(|channel| channel.state == ChannelState::Waiting);
             if !waiting {
+                self.schedules[index] = schedule;
                 continue;
             }
             if self.channels.start(channel_id).is_ok() {
-                let schedule = &mut self.schedules[index];
                 if schedule.recurrence == "once" {
                     schedule.fired = true;
                 } else if let Some(next_ms) = schedule.next_occurrence_after(now_ms) {
-                    // Recurring schedule re-arms on its next occurrence.
+                    // Recurring schedule re-arms on its next matching occurrence.
                     schedule.start_ms = next_ms;
                     schedule.fired = false;
                 } else {
                     // Recurrence exhausted (end/range bound reached).
                     schedule.fired = true;
                 }
+                self.schedules[index] = schedule;
                 started.push(channel_id);
+            } else {
+                self.schedules[index] = schedule;
             }
         }
         started
@@ -593,6 +664,7 @@ pub fn route(state: &mut AppState, method: &str, path: &str, body: &str) -> (u16
             | ["api", "snmp", "agent", "start"]
             | ["api", "snmp", "agent", "stop"]
             | ["api", "push", "queue", "process"]
+            | ["api", "qr"]
     );
     let is_tick = matches!(
         (method_upper.as_str(), parts.as_slice()),
@@ -654,7 +726,13 @@ fn route_inner(state: &mut AppState, method: &str, path: &str, body: &str) -> (u
         }
         ("POST", ["api", "channels"]) => create_channel(state, body),
         ("PUT", ["api", "channels", id]) => update_channel(state, id, body),
+        ("GET", ["api", "channels", id, "captions"]) => get_channel_captions(state, id),
+        ("PUT", ["api", "channels", id, "captions"]) | ("POST", ["api", "channels", id, "captions"]) => {
+            put_channel_captions(state, id, body)
+        }
+        ("DELETE", ["api", "channels", id, "captions"]) => delete_channel_captions(state, id),
         ("POST", ["api", "channels", id, action]) => channel_action(state, id, action),
+        ("POST", ["api", "qr"]) => qr_route(body),
         ("GET", ["api", "workers"]) => (200, state.channels.workers_json()),
         ("GET", ["api", "pipelines"]) => (200, state.channels.pipelines_json()),
         ("GET", ["api", "hwaccel"]) => (200, crate::hwaccel::capabilities_json(false)),
@@ -793,6 +871,7 @@ fn known_path(parts: &[&str]) -> bool {
         ["health"]
             | ["api", "version"]
             | ["api", "channels"]
+            | ["api", "qr"]
             | ["api", "workers"]
             | ["api", "pipelines"]
             | ["api", "hwaccel"]
@@ -825,9 +904,12 @@ fn known_path(parts: &[&str]) -> bool {
         ["api", "users", id] if !id.is_empty()
     ) || matches!(
         parts,
+        ["api", "channels", id, "captions"] if id.parse::<u32>().is_ok()
+    ) || matches!(
+        parts,
         ["api", "channels", id, action]
             if id.parse::<u32>().is_ok()
-                && matches!(*action, "start" | "stop" | "complete" | "preview")
+                && matches!(*action, "start" | "stop" | "complete" | "preview" | "captions")
     ) || matches!(
         parts,
         ["api", "channels", id] if id.parse::<u32>().is_ok()
@@ -1321,9 +1403,10 @@ pub fn route_http_with_headers(
     }
     // Materialized package artifacts (`/packages/<id>/<file>`) are served
     // read-only from `<packages dir>/<id>/` with an allow-listed file name.
-    if parts.len() == 3 && parts[0] == "packages" {
+    if (3..=5).contains(&parts.len()) && parts[0] == "packages" {
+        let relative = parts[2..].join("/");
         if method.eq_ignore_ascii_case("GET") {
-            if let Some((content_type, bytes)) = read_package_file(parts[1], parts[2]) {
+            if let Some((content_type, bytes)) = read_package_file(parts[1], &relative) {
                 return HttpResponse {
                     status: 200,
                     body: ResponseBody::File {
@@ -1332,7 +1415,7 @@ pub fn route_http_with_headers(
                     },
                 };
             }
-        } else if read_package_file(parts[1], parts[2]).is_some() {
+        } else if read_package_file(parts[1], &relative).is_some() {
             return HttpResponse::json(405, json!({ "error": "method not allowed" }));
         }
     }
@@ -1435,6 +1518,7 @@ fn parse_channel_details(obj: &Map<String, Value>) -> Result<ChannelDetails, Str
         video_stream: channel_detail_string(obj, "video_stream")?,
         audio_stream: channel_detail_string(obj, "audio_stream")?,
         captioning,
+        caption_cues: Vec::new(),
         package: channel_detail_string(obj, "package")?,
         outputs: channel_detail_string(obj, "outputs")?,
         source_url: channel_detail_string(obj, "source_url")?,
@@ -1827,7 +1911,7 @@ fn copy_program(state: &mut AppState, id_text: &str) -> (u16, Value) {
 }
 
 /// Validate one segment trigger condition (`{type, value?, offset_ms?, ...}`).
-fn normalize_condition(value: &Value, field: &str) -> Result<Value, String> {
+pub(crate) fn normalize_condition(value: &Value, field: &str) -> Result<Value, String> {
     match value {
         Value::Null => Ok(Value::Null),
         Value::Object(obj) => {
@@ -1988,7 +2072,7 @@ fn set_segment_conditions(
 }
 
 /// Validate and normalize a rendition audio-track list.
-fn normalize_audio_tracks(value: &Value) -> Result<Vec<Value>, String> {
+pub(crate) fn normalize_audio_tracks(value: &Value) -> Result<Vec<Value>, String> {
     let items = value
         .as_array()
         .ok_or_else(|| "field 'audio_tracks' must be an array".to_string())?;
@@ -2603,6 +2687,21 @@ fn apply_schedule_fields(
             value => store::parse_weekdays_value(value)?,
         };
     }
+    if let Some(raw) = obj.get("month_day") {
+        schedule.month_day = match raw {
+            Value::Null => None,
+            value => Some(
+                value
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|day| (1..=31).contains(day))
+                    .ok_or_else(|| "field 'month_day' must be an integer in 1..=31".to_string())?,
+            ),
+        };
+    }
+    if schedule.recurrence == "monthly" && schedule.month_day.is_none() {
+        schedule.month_day = Some(store::utc_day_of_month(schedule.start_ms));
+    }
     if let Some(raw) = obj.get("end_ms") {
         schedule.end_ms = store::parse_optional_epoch(Some(raw), "end_ms")?;
     }
@@ -2652,7 +2751,12 @@ fn update_schedule(state: &mut AppState, id_text: &str, body: &str) -> (u16, Val
     }
     if let Some(raw) = obj.get("start_ms") {
         match store::parse_start_ms(raw) {
-            Ok(start_ms) => candidate.start_ms = start_ms,
+            Ok(start_ms) => {
+                if start_ms != candidate.start_ms {
+                    candidate.start_ms = start_ms;
+                    candidate.month_day = None;
+                }
+            }
             Err(message) => return (400, json!({ "error": message })),
         }
     }
@@ -3137,24 +3241,39 @@ pub fn is_safe_package_file(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
 }
 
-/// Scan `<packages dir>/<id>/` for materialized files: `(directory, [{name,size}])`.
+/// Recursively collect materialized files under `<packages dir>/<id>/`,
+/// including per-variant outputs below `variants/<variant id>/`. Returns the
+/// package directory and `[{name (relative, '/'-separated), size}]` sorted by
+/// name.
 fn package_files_on_disk(id: u32) -> (String, Vec<Value>) {
-    let dir = packages::packages_dir().join(id.to_string());
-    let mut names: Vec<(String, u64)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64)>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             let name = entry.file_name().to_string_lossy().to_string();
             if !is_safe_package_file(&name) {
                 continue;
             }
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            names.push((name, size));
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_text = relative.to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                walk(root, &path, depth + 1, out);
+            } else if path.is_file() {
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                out.push((rel_text, size));
+            }
         }
     }
+    let dir = packages::packages_dir().join(id.to_string());
+    let mut names: Vec<(String, u64)> = Vec::new();
+    walk(&dir, &dir, 0, &mut names);
     names.sort();
     let files: Vec<Value> = names
         .iter()
@@ -3169,13 +3288,89 @@ fn package_file_entry<'a>(files: &'a [Value], name: &str) -> Option<&'a Value> {
         .find(|file| file.get("name").and_then(Value::as_str) == Some(name))
 }
 
-fn package_status_json(package: &packages::Package) -> Value {
-    let (directory, files) = package_files_on_disk(package.id);
-    let manifest_name = match package.package_type {
+fn package_manifest_name(package_type: packages::PackageType) -> &'static str {
+    match package_type {
         packages::PackageType::Hls => "index.m3u8",
         packages::PackageType::Dash => "manifest.mpd",
         _ => "descriptor.json",
+    }
+}
+
+/// Status (files + URLs) of one package variant below `variants/<vid>/`.
+fn package_variant_status(
+    package: &packages::Package,
+    variant: &packages::PackageVariant,
+    directory: &str,
+    files: &[Value],
+) -> Value {
+    let base = format!("variants/{}", variant.id);
+    let manifest_name = package_manifest_name(package.package_type);
+    let manifest_rel = format!("{base}/{manifest_name}");
+    let manifest = package_file_entry(files, &manifest_rel).cloned();
+    let materialized = manifest
+        .as_ref()
+        .and_then(|entry| entry.get("size"))
+        .and_then(Value::as_u64)
+        .is_some_and(|size| size > 0);
+    let prefix = format!("{base}/");
+    let variant_files: Vec<Value> = files
+        .iter()
+        .filter_map(|file| {
+            let name = file.get("name").and_then(Value::as_str)?;
+            let stripped = name.strip_prefix(&prefix)?;
+            Some(json!({ "name": stripped, "size": file.get("size").cloned().unwrap_or(json!(0)) }))
+        })
+        .collect();
+    let mut candidates: Vec<String> = Vec::new();
+    match package.package_type {
+        packages::PackageType::Hls => candidates.push("index.m3u8".into()),
+        packages::PackageType::Dash => candidates.push("manifest.mpd".into()),
+        _ => {}
+    }
+    if let Some(mp4) = variant_files.iter().find_map(|file| {
+        let name = file.get("name").and_then(Value::as_str)?;
+        if name.ends_with(".mp4") {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    }) {
+        candidates.push(mp4);
+    }
+    candidates.push("descriptor.json".into());
+    let stream_url = candidates.into_iter().find_map(|name| {
+        let rel = format!("{base}/{name}");
+        package_file_entry(files, &rel).map(|_| format!("/packages/{}/{base}/{name}", package.id))
+    });
+    let preview_page = match (&package.package_type, &stream_url) {
+        (packages::PackageType::Hls, Some(url)) => {
+            Some(format!("/preview/hls.html?stream={url}"))
+        }
+        (packages::PackageType::Dash, Some(url)) => {
+            Some(format!("/preview/dash.html?stream={url}"))
+        }
+        _ => None,
     };
+    json!({
+        "id": variant.id,
+        "name": variant.name,
+        "rendition": variant.rendition,
+        "video_stream": variant.video_stream,
+        "audio_stream": variant.audio_stream,
+        "config": variant.config,
+        "directory": format!("{directory}/{base}"),
+        "materialized": materialized,
+        "manifest": manifest_name,
+        "manifest_file": manifest,
+        "files": variant_files,
+        "stream_url": stream_url,
+        "preview_page": preview_page,
+    })
+}
+
+fn package_status_json(package: &packages::Package) -> Value {
+    let (directory, files) = package_files_on_disk(package.id);
+    let manifest_name = package_manifest_name(package.package_type);
     let manifest = package_file_entry(&files, manifest_name).cloned();
     let materialized = manifest
         .as_ref()
@@ -3215,6 +3410,20 @@ fn package_status_json(package: &packages::Package) -> Value {
         )),
         _ => None,
     };
+    let variants: Vec<Value> = package
+        .variants
+        .iter()
+        .map(|variant| package_variant_status(package, variant, &directory, &files))
+        .collect();
+    let master_present = package_file_entry(&files, "master.m3u8").is_some();
+    let master_url = if master_present {
+        Some(format!("/packages/{}/master.m3u8", package.id))
+    } else {
+        None
+    };
+    let master_preview = master_url
+        .as_ref()
+        .map(|url| format!("/preview/hls.html?stream={url}"));
     json!({
         "id": package.id,
         "package_type": package.package_type.as_str(),
@@ -3227,6 +3436,9 @@ fn package_status_json(package: &packages::Package) -> Value {
         "preview_page": preview_page,
         "hls_preview": format!("/preview/hls.html?stream=/packages/{}/index.m3u8", package.id),
         "dash_preview": format!("/preview/dash.html?stream=/packages/{}/manifest.mpd", package.id),
+        "master_url": master_url,
+        "master_preview": master_preview,
+        "variants": variants,
     })
 }
 
@@ -3256,15 +3468,29 @@ fn package_preview(state: &AppState, id_text: &str) -> (u16, Value) {
     (200, status)
 }
 
-/// Resolve `GET /packages/{id}/{name}` to bytes + content type for a
-/// materialized file. Returns `None` when the path is not a package file.
-fn read_package_file(id_text: &str, name: &str) -> Option<(String, Vec<u8>)> {
+/// Resolve `GET /packages/{id}/<relative path>` (for example `index.m3u8`,
+/// `master.m3u8` or `variants/1/index.m3u8`) to bytes + content type for a
+/// materialized file. Every path segment must be an allow-listed file name
+/// (no `.`, `..`, hidden names or separators inside a segment); returns `None`
+/// for anything else.
+fn read_package_file(id_text: &str, relative: &str) -> Option<(String, Vec<u8>)> {
     let id: u32 = id_text.parse().ok().filter(|id| *id > 0)?;
-    if !is_safe_package_file(name) {
+    let segments: Vec<&str> = relative.split('/').collect();
+    if segments.is_empty() || segments.len() > 3 {
         return None;
     }
-    let path = packages::packages_dir().join(id.to_string()).join(name);
+    if !segments.iter().all(|segment| is_safe_package_file(segment)) {
+        return None;
+    }
+    let mut path = packages::packages_dir().join(id.to_string());
+    for segment in &segments {
+        path.push(segment);
+    }
+    if !path.is_file() {
+        return None;
+    }
     let bytes = fs::read(&path).ok()?;
+    let name = *segments.last()?;
     let content_type = if name.ends_with(".m3u8") {
         "application/vnd.apple.mpegurl"
     } else if name.ends_with(".mpd") {
@@ -4037,37 +4263,215 @@ fn channel_action(state: &mut AppState, id_text: &str, action: &str) -> (u16, Va
 /// a few representative caption cues derived from the channel metadata so the
 /// preview dialog and `/live/captions/local/<id>` screen have real content
 /// without any external caption service.
+fn parse_channel_id_arg(id_text: &str) -> Result<u32, (u16, Value)> {
+    id_text
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| (400, json!({ "error": "invalid channel id" })))
+}
+
+/// `GET /api/channels/{id}/captions`: stored cues for a channel.
+fn get_channel_captions(state: &AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_channel_id_arg(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    let Some(channel) = state.channels.get(id) else {
+        return (404, json!({ "error": format!("channel {id} not found") }));
+    };
+    (
+        200,
+        json!({
+            "ok": true,
+            "channel_id": id,
+            "captioning": channel.captioning,
+            "count": channel.caption_cues.len(),
+            "cues": captions::cues_to_json(&channel.caption_cues),
+        }),
+    )
+}
+
+/// `PUT|POST /api/channels/{id}/captions`: import captions from WebVTT/SRT/
+/// inline text (`{content, format?}`) or a JSON cue array (`{cues:[...]}`).
+fn put_channel_captions(state: &mut AppState, id_text: &str, body: &str) -> (u16, Value) {
+    let id = match parse_channel_id_arg(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    if state.channels.get(id).is_none() {
+        return (404, json!({ "error": format!("channel {id} not found") }));
+    }
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let cues: Vec<captions::CaptionCue> = if let Some(raw_cues) = obj.get("cues") {
+        match captions::cues_from_json(raw_cues).and_then(captions::validate_cues) {
+            Ok(cues) => cues,
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    } else {
+        let content = match obj.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => return (400, json!({ "error": "field 'content' must be a string" })),
+            None => {
+                return (
+                    400,
+                    json!({ "error": "field 'content' or 'cues' is required" }),
+                )
+            }
+        };
+        let format = match obj.get("format") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => return (400, json!({ "error": "field 'format' must be a string" })),
+        };
+        match captions::parse_captions(&content, format.as_deref()) {
+            Ok(cues) => cues,
+            Err(message) => return (400, json!({ "error": message })),
+        }
+    };
+    let update = ChannelUpdate {
+        caption_cues: Some(cues.clone()),
+        ..Default::default()
+    };
+    match state.channels.update(id, update) {
+        Ok(()) => {
+            let channel = state
+                .channels
+                .get(id)
+                .map(|channel| channel.to_json())
+                .unwrap_or(Value::Null);
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "channel_id": id,
+                    "count": cues.len(),
+                    "cues": captions::cues_to_json(&cues),
+                    "channel": channel,
+                }),
+            )
+        }
+        Err(ChannelError::NotFound(missing)) => (
+            404,
+            json!({ "error": format!("channel {missing} not found") }),
+        ),
+        Err(err) => (400, json!({ "error": err.to_string() })),
+    }
+}
+
+/// `DELETE /api/channels/{id}/captions`: clear stored cues.
+fn delete_channel_captions(state: &mut AppState, id_text: &str) -> (u16, Value) {
+    let id = match parse_channel_id_arg(id_text) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    if state.channels.get(id).is_none() {
+        return (404, json!({ "error": format!("channel {id} not found") }));
+    }
+    let update = ChannelUpdate {
+        caption_cues: Some(Vec::new()),
+        ..Default::default()
+    };
+    match state.channels.update(id, update) {
+        Ok(()) => {
+            let channel = state
+                .channels
+                .get(id)
+                .map(|channel| channel.to_json())
+                .unwrap_or(Value::Null);
+            (
+                200,
+                json!({ "ok": true, "channel_id": id, "count": 0, "cues": [], "channel": channel }),
+            )
+        }
+        Err(ChannelError::NotFound(missing)) => (
+            404,
+            json!({ "error": format!("channel {missing} not found") }),
+        ),
+        Err(err) => (400, json!({ "error": err.to_string() })),
+    }
+}
+
+/// `POST /api/qr`: encode `{"text": "..."}` as a standards-compliant QR Code
+/// (byte mode, ECC level L, versions 1..=10) and return its module matrix and SVG.
+fn qr_route(body: &str) -> (u16, Value) {
+    let obj = match parse_body_object(body) {
+        Ok(obj) => obj,
+        Err(err) => return err,
+    };
+    let text = match obj.get("text") {
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return (400, json!({ "error": "field 'text' must be a string" })),
+        None => return (400, json!({ "error": "field 'text' is required" })),
+    };
+    match crate::qr::encode_text(&text) {
+        Ok(code) => (
+            200,
+            json!({
+                "ok": true,
+                "payload": text,
+                "ecc": crate::qr::ECC_LEVEL,
+                "version": code.version,
+                "size": code.size,
+                "mask": code.mask,
+                "modules": code.to_matrix_strings(),
+                "svg": code.to_svg(),
+            }),
+        ),
+        Err(err) => (400, json!({ "error": err.to_string() })),
+    }
+}
+
+/// `POST /api/channels/{id}/preview` (captioning preview descriptor).
+///
+/// Read-only: reports the channel's captioning state, configured streams and
+/// the in-app caption preview route. Stored `caption_cues` (imported WebVTT /
+/// SRT / inline cues) are returned as-is; when a captioning-enabled channel has
+/// no cues yet, a few informational sample cues derived from the channel
+/// metadata are returned so the preview still has timeline content.
 fn channel_preview(state: &AppState, id: u32) -> (u16, Value) {
     let Some(channel) = state.channels.get(id) else {
         return (404, json!({ "error": format!("channel {id} not found") }));
     };
-    let mut captions = Vec::new();
-    if channel.captioning {
+    let (captions, cue_source) = if !channel.caption_cues.is_empty() {
+        (
+            captions::cues_to_json(&channel.caption_cues),
+            "channel",
+        )
+    } else if channel.captioning {
+        let mut samples = Vec::new();
         let title = if channel.name.trim().is_empty() {
             format!("Channel {id}")
         } else {
             channel.name.clone()
         };
-        captions.push(json!({
+        samples.push(json!({
             "start_ms": 0,
             "end_ms": 4000,
             "text": format!("[Captioning preview] {title}"),
         }));
         if !channel.description.trim().is_empty() {
-            captions.push(json!({
+            samples.push(json!({
                 "start_ms": 4000,
                 "end_ms": 8000,
                 "text": channel.description.clone(),
             }));
         }
         if !channel.program.trim().is_empty() {
-            captions.push(json!({
+            samples.push(json!({
                 "start_ms": 8000,
                 "end_ms": 12000,
                 "text": format!("Program: {}", channel.program),
             }));
         }
-    }
+        (Value::Array(samples), "generated")
+    } else {
+        (json!([]), "none")
+    };
+    let cue_count = captions.as_array().map(|items| items.len()).unwrap_or(0);
     let path = format!("/live/captions/local/{id}");
     (
         200,
@@ -4084,6 +4488,8 @@ fn channel_preview(state: &AppState, id: u32) -> (u16, Value) {
                 "source": channel.source,
                 "path": path,
                 "hash": format!("#{path}"),
+                "cue_source": cue_source,
+                "cue_count": cue_count,
                 "captions": captions,
             },
         }),

@@ -636,6 +636,10 @@ pub struct ScheduledChannel {
     pub recurrence: String,
     /// Weekday numbers, 0 = Sunday .. 6 = Saturday, sorted and deduplicated.
     pub weekdays: Vec<u8>,
+    /// Anchor day-of-month (1..=31) for monthly recurrences so month-end
+    /// clamping (for example the 31st -> Feb 28/29 -> Mar 31) stays stable
+    /// across re-arms. Defaults to the day of `start_ms` for legacy loads.
+    pub month_day: Option<u8>,
     /// Optional event end (epoch ms); must be after `start_ms`.
     pub end_ms: Option<u64>,
     /// Optional recurrence range start (epoch ms).
@@ -661,6 +665,7 @@ impl ScheduledChannel {
             fired: false,
             recurrence: "once".into(),
             weekdays: Vec::new(),
+            month_day: None,
             end_ms: None,
             range_start_ms: None,
             range_end_ms: None,
@@ -679,6 +684,7 @@ impl ScheduledChannel {
             "fired": self.fired,
             "recurrence": self.recurrence,
             "weekdays": self.weekdays,
+            "month_day": self.month_day,
             "end_ms": self.end_ms,
             "range_start_ms": self.range_start_ms,
             "range_end_ms": self.range_end_ms,
@@ -727,6 +733,19 @@ impl ScheduledChannel {
             None | Some(Value::Null) => Vec::new(),
             Some(raw) => parse_weekdays_value(raw).map_err(|err| format!("schedule: {err}"))?,
         };
+        let mut month_day = match obj.get("month_day") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|day| (1..=31).contains(day))
+                .map(Some)
+                .ok_or_else(|| "schedule: month_day must be an integer in 1..=31".to_string())?,
+            Some(_) => return Err("schedule: month_day must be an integer in 1..=31".into()),
+        };
+        if recurrence == "monthly" && month_day.is_none() {
+            month_day = Some(utc_day_of_month(start_ms));
+        }
         let end_ms = parse_optional_epoch(obj.get("end_ms"), "end_ms")
             .map_err(|err| format!("schedule: {err}"))?;
         let range_start_ms = parse_optional_epoch(obj.get("range_start_ms"), "range_start_ms")
@@ -746,6 +765,7 @@ impl ScheduledChannel {
             fired,
             recurrence,
             weekdays,
+            month_day,
             end_ms,
             range_start_ms,
             range_end_ms,
@@ -782,35 +802,178 @@ impl ScheduledChannel {
                 return Err("weekdays entries must be integers in 0..=6".into());
             }
         }
+        if let Some(day) = self.month_day {
+            if !(1..=31).contains(&day) {
+                return Err("month_day must be an integer in 1..=31".into());
+            }
+        }
         Ok(())
     }
 
-    /// Next occurrence after `now_ms` for recurring schedules, or `None` when
-    /// the schedule is one-off or its end/range bound is exhausted.
-    pub fn next_occurrence_after(&self, now_ms: u64) -> Option<u64> {
-        if self.recurrence == "once" {
-            return None;
+    /// Time-of-day (ms since UTC midnight) at which occurrences of this
+    /// schedule start: `time_start` when configured, otherwise the clock time
+    /// of `start_ms`.
+    fn occurrence_tod_ms(&self) -> u64 {
+        if let Some(minutes) = self.time_start.as_deref().and_then(clock_minutes) {
+            return u64::from(minutes) * 60_000;
         }
-        let limit = match (self.end_ms, self.range_end_ms) {
+        self.start_ms % DAY_MS
+    }
+
+    /// The occurrence on the same UTC calendar day as `start_ms`, normalized to
+    /// the schedule's occurrence time-of-day.
+    pub(crate) fn normalized_occurrence_start(&self) -> u64 {
+        let day_start = (self.start_ms / DAY_MS).saturating_mul(DAY_MS);
+        day_start.saturating_add(self.occurrence_tod_ms())
+    }
+
+    /// Inclusive end (epoch ms) of the occurrence's event-time window, when
+    /// `time_end` is configured. A window whose end is at or before its start
+    /// wraps past midnight (for example 22:00–02:00).
+    pub fn window_end_ms(&self, occurrence_start_ms: u64) -> Option<u64> {
+        let end_minutes = self.time_end.as_deref().and_then(clock_minutes)?;
+        let end_tod = u64::from(end_minutes) * 60_000;
+        let day_start = (occurrence_start_ms / DAY_MS).saturating_mul(DAY_MS);
+        let start_tod = occurrence_start_ms % DAY_MS;
+        let end = if end_tod > start_tod {
+            day_start.saturating_add(end_tod)
+        } else {
+            day_start.saturating_add(DAY_MS).saturating_add(end_tod)
+        };
+        Some(end)
+    }
+
+    /// Whether a UTC day number satisfies the recurrence rule and weekday
+    /// filter (`weekdays` applies to daily/weekly recurrences; empty means
+    /// every day for daily and the weekday of `start_ms` for weekly).
+    pub(crate) fn matches_day(&self, day: u64) -> bool {
+        let start_day = self.start_ms / DAY_MS;
+        let weekday = weekday_of_day(day);
+        match self.recurrence.as_str() {
+            "daily" => self.weekdays.is_empty() || self.weekdays.contains(&weekday),
+            "weekly" => {
+                if self.weekdays.is_empty() {
+                    weekday == weekday_of_day(start_day)
+                } else {
+                    self.weekdays.contains(&weekday)
+                }
+            }
+            "monthly" => {
+                let (year, month, dom) = civil_from_days(day as i64);
+                let (_, _, sdom) = civil_from_days(start_day as i64);
+                let anchor = self
+                    .month_day
+                    .map(u32::from)
+                    .unwrap_or(sdom.clamp(1, 31) as u32);
+                u32::try_from(dom).ok() == Some(anchor.min(days_in_month(year, month) as u32))
+            }
+            _ => false,
+        }
+    }
+
+    /// Find the first occurrence at or after (`inclusive`) / strictly after
+    /// `from_ms`, honoring recurrence, weekdays, time-of-day, and the
+    /// `range_start_ms` / `range_end_ms` / `end_ms` bounds.
+    fn find_occurrence(&self, from_ms: u64, inclusive: bool) -> Option<u64> {
+        if self.recurrence == "once" {
+            let after_ok = if inclusive {
+                self.start_ms >= from_ms
+            } else {
+                self.start_ms > from_ms
+            };
+            if !after_ok {
+                return None;
+            }
+            if let Some(rs) = self.range_start_ms {
+                if self.start_ms < rs {
+                    return None;
+                }
+            }
+            if let Some(end_ms) = self.end_ms {
+                if self.start_ms > end_ms {
+                    return None;
+                }
+            }
+            if let Some(re) = self.range_end_ms {
+                if self.start_ms > re {
+                    return None;
+                }
+            }
+            return Some(self.start_ms);
+        }
+        let tod = self.occurrence_tod_ms();
+        let hard_limit = match (self.end_ms, self.range_end_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let mut next = self.start_ms;
-        for _ in 0..100_000 {
-            next = advance_occurrence(next, &self.recurrence)?;
-            if next > now_ms && next > self.start_ms {
-                if let Some(limit) = limit {
-                    if next > limit {
-                        return None;
-                    }
+        let mut day = from_ms / DAY_MS;
+        // Searching day by day is simple and exact for all three recurrences
+        // (including month-end clamping). 100 years is a generous upper bound.
+        for _ in 0..36_600 {
+            let candidate = day.checked_mul(DAY_MS)?.checked_add(tod)?;
+            if let Some(limit) = hard_limit {
+                if candidate > limit {
+                    return None;
                 }
-                return Some(next);
             }
+            let after_ok = if inclusive {
+                candidate >= from_ms
+            } else {
+                candidate > from_ms
+            };
+            if after_ok && self.matches_day(day) {
+                let range_ok = self
+                    .range_start_ms
+                    .map_or(true, |start| candidate >= start);
+                if range_ok {
+                    return Some(candidate);
+                }
+            }
+            day = day.checked_add(1)?;
         }
         None
     }
+
+    /// Next occurrence strictly after `now_ms` for recurring schedules, or
+    /// `None` when the schedule is one-off or its bounds are exhausted.
+    pub fn next_occurrence_after(&self, now_ms: u64) -> Option<u64> {
+        if self.recurrence == "once" {
+            return None;
+        }
+        self.find_occurrence(now_ms, false)
+    }
+
+    /// First occurrence at or after `from_ms`, honoring bounds (used to skip
+    /// to `range_start_ms` when a schedule's stored start precedes its range).
+    pub fn first_occurrence_at_or_after(&self, from_ms: u64) -> Option<u64> {
+        self.find_occurrence(from_ms, true)
+    }
+}
+
+/// UTC day-of-month (1..=31) of an epoch-millisecond timestamp.
+pub fn utc_day_of_month(ms: u64) -> u8 {
+    let (_, _, dom) = civil_from_days((ms / DAY_MS) as i64);
+    dom.clamp(1, 31) as u8
+}
+
+/// Milliseconds in one UTC day.
+const DAY_MS: u64 = 86_400_000;
+
+/// Weekday (0 = Sunday .. 6 = Saturday) of a UTC day number since 1970-01-01
+/// (which was a Thursday).
+fn weekday_of_day(day: u64) -> u8 {
+    ((day % 7 + 4) % 7) as u8
+}
+
+/// Parse `HH:MM` (24h clock) into minutes since midnight.
+fn clock_minutes(text: &str) -> Option<u32> {
+    let normalized = normalize_clock(text)?;
+    let mut parts = normalized.split(':');
+    let hours: u32 = parts.next()?.parse().ok()?;
+    let minutes: u32 = parts.next()?.parse().ok()?;
+    Some(hours * 60 + minutes)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian civil date.

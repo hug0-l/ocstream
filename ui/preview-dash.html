@@ -37,6 +37,14 @@
         <a href="/#/live/packages">Back to control room</a>
       </div>
       <p class="preview-fallback" id="preview-fallback">No stream given. Append <code>?stream=/packages/&lt;id&gt;/manifest.mpd</code> (a same-origin manifest path) to preview it here.</p>
+      <div class="preview-details-wrap" id="preview-details-wrap" hidden>
+        <h2>Manifest details</h2>
+        <dl class="preview-kv" id="preview-details"></dl>
+      </div>
+      <div class="preview-segments-wrap" id="preview-segments-wrap" hidden>
+        <h2 id="preview-segments-title">Segments / representations</h2>
+        <ul class="preview-segments" id="preview-segments"></ul>
+      </div>
       <pre id="preview-manifest" class="preview-manifest" hidden></pre>
     </section>
   </main>

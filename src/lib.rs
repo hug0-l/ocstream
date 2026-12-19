@@ -22,6 +22,7 @@
 //!   WebSocket command protocol ([`protocol`], [`ws`]);
 //! - the embedded Web GUI assets ([`ui`]).
 
+pub mod captions;
 pub mod channel;
 pub mod cred_store;
 pub mod encoders;
@@ -39,6 +40,7 @@ pub mod outputs;
 pub mod packages;
 pub mod preview;
 pub mod protocol;
+pub mod qr;
 pub mod push_daemon;
 pub mod push_policy;
 pub mod rtmp;

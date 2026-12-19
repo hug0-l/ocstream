@@ -155,3 +155,36 @@ code {
   font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
   color: var(--warm);
 }
+
+.preview-details-wrap h2,
+.preview-segments-wrap h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.preview-details-wrap .preview-kv { margin-bottom: 0; }
+
+.preview-segments {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.preview-segments li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font: 12px/1.45 Consolas, "Cascadia Mono", "Courier New", monospace;
+  word-break: break-all;
+}
+
+.preview-segments li small { color: var(--muted); font-size: 11px; }

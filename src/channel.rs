@@ -36,6 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::captions::{self, CaptionCue};
 use crate::media_pipeline::{
     MediaPipelineConfig, MediaPipelines, DEFAULT_SEGMENT_SECS, MAX_SEGMENT_SECS, MIN_SEGMENT_SECS,
 };
@@ -249,6 +250,9 @@ pub struct ChannelDetails {
     pub video_stream: String,
     pub audio_stream: String,
     pub captioning: bool,
+    /// Uploaded/imported caption cues (WebVTT, SRT, inline or JSON parsed into
+    /// `{start_ms, end_ms, text}`).
+    pub caption_cues: Vec<CaptionCue>,
     pub package: String,
     pub outputs: String,
     /// Optional media pipeline input (`lavfi:<graph>`, file path or URL). When
@@ -273,6 +277,7 @@ pub struct ChannelUpdate {
     pub video_stream: Option<String>,
     pub audio_stream: Option<String>,
     pub captioning: Option<bool>,
+    pub caption_cues: Option<Vec<CaptionCue>>,
     pub package: Option<String>,
     pub outputs: Option<String>,
     pub source_url: Option<String>,
@@ -294,6 +299,7 @@ pub struct Channel {
     pub video_stream: String,
     pub audio_stream: String,
     pub captioning: bool,
+    pub caption_cues: Vec<CaptionCue>,
     pub package: String,
     pub outputs: String,
     pub source_url: String,
@@ -327,6 +333,7 @@ impl Channel {
             video_stream: details.video_stream,
             audio_stream: details.audio_stream,
             captioning: details.captioning,
+            caption_cues: details.caption_cues,
             package: details.package,
             outputs: details.outputs,
             source_url: details.source_url,
@@ -419,6 +426,7 @@ impl Channel {
             "video_stream": self.video_stream,
             "audio_stream": self.audio_stream,
             "captioning": self.captioning,
+            "caption_cues": captions::cues_to_json(&self.caption_cues),
             "package": self.package,
             "outputs": self.outputs,
             "source_url": self.source_url,
@@ -478,6 +486,11 @@ impl Channel {
             video_stream: optional_string(obj, "video_stream", "channel")?,
             audio_stream: optional_string(obj, "audio_stream", "channel")?,
             captioning: optional_bool(obj, "captioning", "channel")?,
+            caption_cues: match obj.get("caption_cues") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(value) => captions::cues_from_json(value)
+                    .map_err(|err| format!("channel.caption_cues: {err}"))?,
+            },
             package: optional_string(obj, "package", "channel")?,
             outputs: optional_string(obj, "outputs", "channel")?,
             source_url: optional_string(obj, "source_url", "channel")?,
@@ -834,6 +847,9 @@ impl ChannelManager {
         }
         if let Some(captioning) = update.captioning {
             channel.captioning = captioning;
+        }
+        if let Some(caption_cues) = update.caption_cues {
+            channel.caption_cues = caption_cues;
         }
         if let Some(package) = update.package {
             channel.package = package.trim().to_string();

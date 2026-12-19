@@ -569,21 +569,67 @@ fn package_variants_preview_materialization_and_standalone_pages() {
     assert_eq!(value["preview_page"], "/preview/hls.html?stream=/packages/1/index.m3u8");
     assert_eq!(value["stream_url"], Value::Null);
 
-    // Materialize + status + preview.
+    // Materialize + status + preview. Variant 1 also produces its own
+    // playlist/segment under variants/1/ plus a master playlist.
     let (status, value) = route(&mut state, "POST", "/api/packages/1/materialize", "");
     ok_json(status, &value);
-    assert_eq!(value["files"].as_array().unwrap().len(), 2);
+    let written_files = value["files"].as_array().unwrap();
+    assert_eq!(written_files.len(), 5, "top-level 2 + variant 2 + master playlist");
+    let written_text: Vec<String> = written_files
+        .iter()
+        .map(|entry| entry.as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert!(written_text.iter().any(|path| path.ends_with("1/index.m3u8")));
+    assert!(written_text.iter().any(|path| path.ends_with("1/master.m3u8")));
+    assert!(written_text.iter().any(|path| path.ends_with("1/variants/1/index.m3u8")));
+    assert!(written_text.iter().any(|path| path.ends_with("1/variants/1/seg000000.ts")));
     let (status, value) = route(&mut state, "GET", "/api/packages/1/materialization", "");
     ok_json(status, &value);
     assert_eq!(value["materialized"], true);
     assert_eq!(value["manifest"], "index.m3u8");
-    assert_eq!(value["files"].as_array().unwrap().len(), 2);
+    assert_eq!(value["files"].as_array().unwrap().len(), 5);
     assert_eq!(value["stream_url"], "/packages/1/index.m3u8");
+    assert_eq!(value["master_url"], "/packages/1/master.m3u8");
+    assert_eq!(value["master_preview"], "/preview/hls.html?stream=/packages/1/master.m3u8");
+    let variant_status = &value["variants"][0];
+    assert_eq!(variant_status["id"], 1);
+    assert_eq!(variant_status["name"], "1080p HD");
+    assert_eq!(variant_status["materialized"], true);
+    assert_eq!(variant_status["manifest"], "index.m3u8");
+    assert_eq!(variant_status["files"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        variant_status["stream_url"],
+        "/packages/1/variants/1/index.m3u8"
+    );
+    assert_eq!(
+        variant_status["preview_page"],
+        "/preview/hls.html?stream=/packages/1/variants/1/index.m3u8"
+    );
     let (status, value) = route(&mut state, "GET", "/api/packages/1/preview", "");
     ok_json(status, &value);
     assert_eq!(value["materialized"], true);
     assert_eq!(value["package"]["variants"][0]["name"], "1080p HD");
     assert_eq!(value["preview_page"], "/preview/hls.html?stream=/packages/1/index.m3u8");
+    // Served per-variant playlist, variant segment and master playlist.
+    let master = route_http(&mut state, "GET", "/packages/1/master.m3u8", "");
+    assert_eq!(master.status, 200);
+    match &master.body {
+        ResponseBody::File { content_type, bytes } => {
+            assert_eq!(content_type, "application/vnd.apple.mpegurl");
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            assert!(text.starts_with("#EXTM3U"));
+            assert!(text.contains("#EXT-X-STREAM-INF:"));
+            assert!(text.contains("variants/1/index.m3u8"));
+            assert!(text.contains("NAME=\"1080p HD\""));
+        }
+        other => panic!("expected File, got {other:?}"),
+    }
+    let variant_playlist = route_http(&mut state, "GET", "/packages/1/variants/1/index.m3u8", "");
+    assert_eq!(variant_playlist.status, 200);
+    assert!(matches!(&variant_playlist.body, ResponseBody::File { content_type, bytes } if content_type == "application/vnd.apple.mpegurl" && String::from_utf8_lossy(bytes).contains("#EXT-X-ENDLIST")));
+    let variant_segment = route_http(&mut state, "GET", "/packages/1/variants/1/seg000000.ts", "");
+    assert_eq!(variant_segment.status, 200);
+    assert!(matches!(&variant_segment.body, ResponseBody::File { content_type, bytes } if content_type == "video/mp2t" && bytes.len() == 188 && bytes[0] == 0x47));
 
     // Copy package carries configuration + variants.
     let (status, value) = route(&mut state, "POST", "/api/packages/1/copy", "");

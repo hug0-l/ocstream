@@ -3112,3 +3112,44 @@ a.btn[hidden] { display: none !important; }
 .caption-cues li { display: flex; gap: 10px; padding: 5px 8px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--panel-2); font-size: 12.5px; }
 .caption-cues li.is-current { border-color: var(--accent); }
 .caption-cues time { color: var(--accent); font-family: var(--mono); flex: 0 0 auto; }
+
+/* ===================== Real QR + caption track editor/timeline ===================== */
+.package-preview-code #package-preview-code {
+  image-rendering: pixelated;
+}
+.caption-import {
+  margin-bottom: 12px;
+}
+.caption-import textarea {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.caption-timeline {
+  position: relative;
+  height: 22px;
+  margin: 10px 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel-3);
+  overflow: hidden;
+}
+.caption-timeline-cue {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  min-width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  opacity: 0.85;
+}
+.caption-timeline-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 11px;
+}
+.caption-cues li { cursor: pointer; }
+.caption-cues li.is-current { background: rgba(255, 180, 84, 0.08); }
