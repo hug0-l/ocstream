@@ -61,6 +61,10 @@ use crate::ui::{self, UiAsset};
 pub const STATE_PATH_ENV: &str = "OCSTREAM_STATE_PATH";
 /// Default state file path (relative to the process working directory).
 pub const DEFAULT_STATE_PATH: &str = "./data/ocstream-state.json";
+/// Optional etcd v3 gateway endpoint; when set, state is saved/loaded there
+/// (key [`ETCD_STATE_KEY`]) before falling back to the local JSON file.
+pub const ETCD_ENDPOINT_ENV: &str = "OCSTREAM_ETCD_ENDPOINT";
+pub const ETCD_STATE_KEY: &str = "OpenCaptureStream\u{0}State";
 /// Idle poll interval of [`serve`]: the accept loop wakes at least this often to
 /// run the schedule executor.
 pub const SERVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -128,6 +132,14 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn etcd_client() -> Option<crate::etcd_v3::EtcdV3Client> {
+    std::env::var(ETCD_ENDPOINT_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(crate::etcd_v3::EtcdV3Client::new)
+}
+
 impl AppState {
     /// New empty in-memory state using the built-in output and SNMP defaults.
     pub fn new() -> Self {
@@ -162,6 +174,22 @@ impl AppState {
     /// are ignored on load.
     pub fn load_or_new(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
+        if let Some(client) = etcd_client() {
+            match client.range(ETCD_STATE_KEY, "") {
+                Ok(kvs) if !kvs.is_empty() => {
+                    let value: Value = serde_json::from_slice(&kvs[0].value)
+                        .map_err(|err| format!("etcd state is not valid JSON: {err}"))?;
+                    let mut state = Self::from_persist_json(&value)
+                        .map_err(|err| format!("etcd state is not a valid state document: {err}"))?;
+                    state.state_path = Some(path.to_path_buf());
+                    return Ok(state);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("ocstream: etcd load failed ({err}); falling back to file");
+                }
+            }
+        }
         if !path.exists() {
             return Ok(Self::new().with_state_path(path));
         }
@@ -308,12 +336,18 @@ impl AppState {
     /// The write is atomic: a temporary file in the same directory is written,
     /// synced and renamed over the target.
     pub fn save(&self) -> Result<(), String> {
-        let Some(path) = self.state_path.as_deref() else {
-            return Ok(());
-        };
         let mut text = serde_json::to_string_pretty(&self.to_persist_json())
             .map_err(|err| format!("cannot serialize state: {err}"))?;
         text.push('\n');
+        if let Some(client) = etcd_client() {
+            match client.put(ETCD_STATE_KEY, text.as_bytes(), None) {
+                Ok(()) => return Ok(()),
+                Err(err) => eprintln!("ocstream: etcd save failed ({err}); falling back to file"),
+            }
+        }
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
         atomic_write(path, text.as_bytes())
     }
 

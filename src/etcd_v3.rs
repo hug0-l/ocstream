@@ -7,6 +7,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -41,6 +43,32 @@ pub fn cascade_range_end(key: &str) -> String {
         }
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body into its raw bytes as text.
+fn decode_chunked(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_end) = body[pos..].find("\r\n") else { break };
+        let line = &body[pos..pos + rel_end];
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_text, 16) else { break };
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > bytes.len() {
+            break;
+        }
+        out.extend_from_slice(&bytes[pos..pos + size]);
+        pos += size;
+        if body[pos..].starts_with("\r\n") {
+            pos += 2;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +140,34 @@ impl EtcdV3Client {
         if !(200..300).contains(&status) {
             return Err(format!("etcd HTTP {status}: {}", body.trim()));
         }
-        let value: Value = serde_json::from_str(body).map_err(|e| format!("etcd invalid JSON: {e}; body={body}"))?;
+        let decoded;
+        let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            decoded = decode_chunked(body);
+            decoded.as_str()
+        } else {
+            body
+        };
+        // Streaming gateway endpoints (e.g. keepalive) may emit newline-delimited
+        // JSON values; parse the first complete JSON value we see.
+        let value: Value = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(first_err) => {
+                let mut parsed = None;
+                for line in body.lines() {
+                    let line = line.trim();
+                    if line.starts_with('{') {
+                        if let Ok(v) = serde_json::from_str::<Value>(line) {
+                            parsed = Some(v);
+                            break;
+                        }
+                    }
+                }
+                match parsed {
+                    Some(v) => v,
+                    None => return Err(format!("etcd invalid JSON: {first_err}; body={body}")),
+                }
+            }
+        };
         if let Some(err) = value.get("error").and_then(Value::as_str) {
             return Err(format!("etcd error: {err}"));
         }
@@ -169,7 +224,7 @@ impl EtcdV3Client {
         Ok(out)
     }
 
-    /// Load every item in a collection (`context + TypeName` range).
+/// Load every item in a collection (`context + TypeName` range).
     pub fn load_collection(&self, context: &str, type_name: &str) -> Result<Vec<KvEntry>, String> {
         let (start, end) = range_bounds(context, type_name);
         self.range(&start, &end)
@@ -317,6 +372,79 @@ impl EtcdV3Client {
         Ok(None)
     }
 }
+
+/// Background lease renewer: calls `/v3/lease/keepalive` every `interval` until
+/// dropped or `stop()` is called. Keeps a 5 s lease alive in the background.
+pub struct LeaseKeeper {
+stop: Arc<AtomicBool>,
+handle: Option<std::thread::JoinHandle<()>>,
+pub lease_id: i64,
+pub renewals: Arc<std::sync::atomic::AtomicU64>,
+pub last_error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl LeaseKeeper {
+pub fn spawn(endpoint: &str, lease_id: i64, interval: Duration) -> Self {
+    let stop = Arc::new(AtomicBool::new(false));
+    let renewals = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_error = Arc::new(std::sync::Mutex::new(None));
+    let stop_t = Arc::clone(&stop);
+    let renewals_t = Arc::clone(&renewals);
+    let err_t = Arc::clone(&last_error);
+    let client = EtcdV3Client::new(endpoint);
+    let handle = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::SeqCst) {
+            match client.lease_keep_alive(lease_id) {
+                Ok(ttl) if ttl >= 0 => {
+                    renewals_t.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut guard) = err_t.lock() {
+                        *guard = None;
+                    }
+                }
+                Ok(ttl) => {
+                    if let Ok(mut guard) = err_t.lock() {
+                        *guard = Some(format!("lease expired or unknown (TTL {ttl})"));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut guard) = err_t.lock() {
+                        *guard = Some(e);
+                    }
+                }
+            }
+            let mut slept = Duration::ZERO;
+            while slept < interval && !stop_t.load(Ordering::SeqCst) {
+                let step = Duration::from_millis(50).min(interval - slept);
+                std::thread::sleep(step);
+                slept += step;
+            }
+        }
+    });
+    Self { stop, handle: Some(handle), lease_id, renewals, last_error }
+}
+
+pub fn stop(&mut self) {
+    self.stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = self.handle.take() {
+        let _ = handle.join();
+    }
+}
+
+pub fn renewals(&self) -> u64 {
+    self.renewals.load(Ordering::SeqCst)
+}
+
+pub fn last_error(&self) -> Option<String> {
+    self.last_error.lock().ok().and_then(|g| g.clone())
+}
+}
+
+impl Drop for LeaseKeeper {
+fn drop(&mut self) {
+    self.stop();
+}
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -471,5 +599,28 @@ mod tests {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         assert!(EtcdV3Client::new(format!("http://127.0.0.1:{port}")).watch_first_put("k", "", 50).is_err());
+    }
+
+    /// Real etcd integration test: set `OCSTREAM_TEST_ETCD=http://127.0.0.1:<port>`
+    /// to run (skipped otherwise).
+    #[test]
+    fn lease_keeper_keeps_key_alive_on_real_etcd() {
+        let Ok(endpoint) = std::env::var("OCSTREAM_TEST_ETCD") else {
+            return;
+        };
+        let client = EtcdV3Client::new(&endpoint);
+        let lease = client.lease_grant(2).unwrap();
+        let mut keeper = LeaseKeeper::spawn(&endpoint, lease, Duration::from_millis(400));
+        let key = format!("OcStreamRound7\u{0}{}", std::process::id());
+        client.put(&key, b"alive", Some(lease)).unwrap();
+        std::thread::sleep(Duration::from_millis(3200));
+        assert!(keeper.renewals() >= 4, "renewals {} err {:?}", keeper.renewals(), keeper.last_error());
+        let got = client.range(&key, "").unwrap();
+        assert_eq!(got.len(), 1, "key should survive beyond its 2 s TTL");
+        assert_eq!(got[0].value_text(), "alive");
+        keeper.stop();
+        client.lease_revoke(lease).unwrap();
+        let gone = client.range(&key, "").unwrap();
+        assert!(gone.is_empty(), "revoking the lease deletes attached keys");
     }
 }
